@@ -45,3 +45,5 @@ For offline preparation, the same model objects can be downloaded on a connected
 The build places compiler, tinygrad and dependency-download caches under .c4op on /data. AGNOS has a small writable /home overlay. Use the documented entry point so model compilation and dependency extraction have the space available on the data partition.
 
 The build report keeps hardware_installation_verified false until a separate installed-device check has actually completed.
+
+AGNOS provides Clang for native package extensions. The dependency bootstrap selects clang and clang++ when CC/CXX are unset, so Python packages such as spidev can build even when Python's recorded aarch64-linux-gnu-gcc executable is absent. The panda firmware still uses its pinned ARM cross-compiler.

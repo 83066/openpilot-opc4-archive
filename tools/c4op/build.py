@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -53,6 +54,12 @@ def run_build(firmware_only, jobs, proxy, sync_dependencies):
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
       environment[name] = proxy
   if sync_dependencies:
+    for variable, executable in (("CC", "clang"), ("CXX", "clang++")):
+      if variable not in environment:
+        compiler = shutil.which(executable, path=environment["PATH"])
+        if compiler is None:
+          raise RuntimeError("Missing native dependency compiler " + executable)
+        environment[variable] = compiler
     dependency_log = output / "dependency-sync.log"
     print("Installing dependencies from uv.lock into the checkout virtual environment", flush=True)
     command = ["uv", "sync", "--frozen", "--all-extras", "--all-groups", "--python", sys.executable]
