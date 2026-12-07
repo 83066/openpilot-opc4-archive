@@ -14,4 +14,10 @@ An earlier experimental handoff image with SHA256 0fab1ce0f971f69bd775cf1078f18b
 
 interruptRateCan2 and startup CAN1 error spikes remain unresolved. Removing P4CAN was followed by stable counters during an observation, but the fault recurred after restart. P4CAN's causal role remains unconfirmed.
 
-Fresh-source build and installation verification for c4op are in progress. Update this file with commands, results and artifact hashes when those checks complete.
+The fresh-source application build completed successfully on comma four under AGNOS 20.6 using source commit b0416043b907dc1d0025346649841891d9585fe8 and the frozen uv.lock environment. The full minimal SCons target reached 100% and exited successfully. Model resources were verified against their pinned sizes and SHA256.
+
+The rebuilt panda H7 image is 81,124 bytes with SHA256 785e30a1e10737c87df72d46eaa5761a07d95fdcad5d4235d57dc1166402cb8b. The build record, log and image are saved under artifacts/c4op/b041604. This image was compiled from the restored real self-test implementation and differs from the archived vehicle image.
+
+At the owner's request, compilation success is the delivery criterion for this upload. Further tests and installed-device validation were not completed. The build record keeps hardware_installation_verified false. The owner's previous OP/Autopark road feedback applies to the archived vehicle version.
+
+The device validation checkout was isolated from the running application. The running application and its firmware were not switched to the newly built image during this publication task.

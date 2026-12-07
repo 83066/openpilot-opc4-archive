@@ -47,3 +47,11 @@ The build places compiler, tinygrad and dependency-download caches under .c4op o
 The build report keeps hardware_installation_verified false until a separate installed-device check has actually completed.
 
 AGNOS provides Clang for native package extensions. The dependency bootstrap selects clang and clang++ when CC/CXX are unset, so Python packages such as spidev can build even when Python's recorded aarch64-linux-gnu-gcc executable is absent. The panda firmware still uses its pinned ARM cross-compiler.
+
+## Delivered build
+
+The full source build at commit b0416043b907dc1d0025346649841891d9585fe8 succeeded on comma four with the frozen dependency environment. See artifacts/c4op/b041604/build.json, build.log and panda_h7.bin.signed for the exact output and hashes.
+
+The uploaded rebuilt firmware is separate from panda/board/obj/panda_h7.bin.signed, which preserves the owner's archived vehicle snapshot. Select an artifact using its recorded source and validation status.
+
+The upstream startup scripts retain their existing environment selection. Align the runtime dependency environment with the checkout virtual environment when installing a source build. Editable dependencies and build outputs can contain absolute paths, so retain the checkout at its build location. Automatic activation and startup-environment integration have not been verified in this delivery.
