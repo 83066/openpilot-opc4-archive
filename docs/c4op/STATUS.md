@@ -2,7 +2,7 @@
 
 This branch originates from the owner's comma four installation of zoompilot main at 62258a0d7ca1cbcf2267013bf2f77319fddb3ba0. That deployment identifies its source commit as f628686b278675501933c8b9aba9efcb43534648.
 
-The owner's vehicle is a 2023 China-market Tesla Model Y, HW3, with EAP purchased and enabled. The underlying OS is AGNOS 20.6. Results for this vehicle describe the owner's observations. Other model years, regions, hardware generations and vehicle software versions require separate validation.
+The owner's vehicle is a 2023 China-market Tesla Model Y, HW3, equipped with EAP. The underlying OS is AGNOS 20.6. Results for this vehicle describe the owner's observations. Other model years, regions, hardware generations and vehicle software versions require separate validation.
 
 The owner reported OP and original Autopark working after the card crash was fixed. The corrected field access is CS.out.invalidLkasSetting. EAP continues to report auxiliary steering unavailable. OP/EAP/Autopark coexistence is unfinished.
 

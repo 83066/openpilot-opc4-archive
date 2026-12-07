@@ -10,12 +10,13 @@ import platform
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def run_build(firmware_only, jobs):
+def run_build(firmware_only, jobs, proxy):
   if sys.version_info[:2] != (3, 12):
     raise RuntimeError("Use Python 3.12 from the AGNOS dependency environment")
   if platform.system() != "Linux" or platform.machine() != "aarch64":
@@ -40,6 +41,12 @@ def run_build(firmware_only, jobs):
   environment = os.environ.copy()
   environment["PYTHONPATH"] = str(ROOT)
   environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
+  if proxy:
+    parsed_proxy = urlsplit(proxy)
+    if parsed_proxy.scheme not in ("http", "https") or not parsed_proxy.hostname:
+      raise RuntimeError("Proxy must be an HTTP or HTTPS proxy URL")
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+      environment[name] = proxy
   imports = "import SCons, opendbc" if firmware_only else "import SCons, numpy, nanobind, eigen, opendbc"
   subprocess.run([sys.executable, "-c", imports],
                  cwd=ROOT, env=environment, check=True)
@@ -50,6 +57,30 @@ def run_build(firmware_only, jobs):
 
   output = ROOT / ".c4op"
   output.mkdir(exist_ok=True)
+  model_hashes = {}
+  if not firmware_only:
+    resources = json.loads((ROOT / "tools/c4op/source_pins.json").read_text())["model_resources"]
+    pointers = []
+    for resource in resources:
+      model = ROOT / resource["path"]
+      with model.open("rb") as source:
+        if source.read(128).startswith(b"version https://git-lfs.github.com/spec/v1"):
+          pointers.append(model)
+    if pointers:
+      print("Fetching and verifying model resources before compilation", flush=True)
+      resource_log = output / "resource-download.log"
+      with resource_log.open("w") as log:
+        result = subprocess.run([sys.executable, "lfs.py", "pull"], cwd=ROOT, env=environment,
+                                stdout=log, stderr=subprocess.STDOUT)
+      if result.returncode:
+        raise RuntimeError("Model resource download failed, see " + str(resource_log))
+    for resource in resources:
+      model = ROOT / resource["path"]
+      with model.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+      if digest != resource["sha256"] or model.stat().st_size != resource["size"]:
+        raise RuntimeError("Model resource integrity check failed for " + resource["path"])
+      model_hashes[resource["path"]] = digest
   scope = "firmware" if firmware_only else "application"
   log_path = output / (scope + "-build.log")
   command = [sys.executable, "-m", "SCons", "-j", str(jobs)]
@@ -74,6 +105,7 @@ def run_build(firmware_only, jobs):
     "firmware_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
     "firmware_size": artifact.stat().st_size,
     "source_self_tests": "real CPU/FPU assembly and boot RAM cookie check",
+    "model_sha256": model_hashes,
     "hardware_installation_verified": False,
   }
   (output / (scope + "-build.json")).write_text(json.dumps(record, indent=2) + "\n")
@@ -85,10 +117,11 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--firmware-only", action="store_true")
   parser.add_argument("--jobs", type=int, default=2, choices=range(1, 5))
+  parser.add_argument("--proxy", help="HTTP proxy URL used only by this build and its resource downloads")
   arguments = parser.parse_args()
   try:
-    run_build(arguments.firmware_only, arguments.jobs)
-  except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+    run_build(arguments.firmware_only, arguments.jobs, arguments.proxy)
+  except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
     print("c4op build failed", str(error), file=sys.stderr)
     return 1
   return 0
