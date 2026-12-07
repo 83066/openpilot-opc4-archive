@@ -8,7 +8,7 @@ Keep a precise distinction between the archived vehicle snapshot, a newly compil
 
 Use the pinned source versions in tools/c4op/source_pins.json. This repository vendors dependencies as ordinary directories. Build them from this checkout. Preserve the upstream licenses and attribution.
 
-Use tools/c4op/build.py as the build entry point. Check exit codes. Preserve failure logs and fix the reported dependency or source mismatch. Resolve model LFS pointers before compiling ONNX. For a Mac loopback proxy, use the documented loopback SSH reverse tunnel and --proxy argument. Keep CPU, FPU, RAM, flash and CAN safety checks operational. Never replace a self-test with a fixed passing result or suppress a hardware fault to make installation succeed.
+Use tools/c4op/build.py --sync-deps as the initial build entry point. Keep caches on /data through the entry point's .c4op paths. Check exit codes. Preserve failure logs and fix the reported dependency or source mismatch. Resolve model LFS pointers before compiling ONNX. For a Mac loopback proxy, use the documented loopback SSH reverse tunnel and --proxy argument. Keep CPU, FPU, RAM, flash and CAN safety checks operational. Never replace a self-test with a fixed passing result or suppress a hardware fault to make installation succeed.
 
 Keep account tokens, SSH keys, VINs, device identifiers, routes and parameter-directory dumps outside commits. Use the user's existing Git credential provider for authentication. Put only the documented feature settings in an installation profile.
 

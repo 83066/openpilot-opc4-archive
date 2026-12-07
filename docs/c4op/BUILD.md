@@ -11,12 +11,11 @@ cd /data/c4op
 
 The deployment base had its SCons files stripped. This branch restores those files from the exact source versions listed in tools/c4op/source_pins.json. Dependencies are vendored in the repository. The upstream project dependency lock is uv.lock.
 
-Use the project's Python 3.12 dependency environment. The build checks required imports before invoking SCons. Resolve dependency failures with the pinned project configuration and retain the log. The device's existing /usr/local/venv is the initial validation environment.
+Use --sync-deps to create the checkout virtual environment from uv.lock with uv sync --frozen. The build checks required imports before invoking SCons. Resolve dependency failures with the pinned project configuration and retain the log. AGNOS provides the initial Python 3.12 interpreter.
 
 ```sh
-/usr/local/venv/bin/python3 tools/c4op/build.py --firmware-only
-/usr/local/venv/bin/python3 lfs.py pull
-/usr/local/venv/bin/python3 tools/c4op/build.py
+/usr/local/venv/bin/python3 tools/c4op/build.py --sync-deps --firmware-only
+/data/c4op/.venv/bin/python3 tools/c4op/build.py
 ```
 
 Build logs and artifact hashes are written under .c4op. The firmware-only target builds panda_h7 from source, including real startup RAM, CPU and FPU self-tests. The full target builds the application's normal minimal SCons targets.
@@ -34,9 +33,15 @@ The full build fetches missing model resources before compilation and verifies t
 ```sh
 C4_HOST=172.20.10.4
 ssh -o ExitOnForwardFailure=yes -R 127.0.0.1:16152:127.0.0.1:6152 "comma@$C4_HOST" \
-  'cd /data/c4op && /usr/local/venv/bin/python3 tools/c4op/build.py --proxy http://127.0.0.1:16152'
+  'cd /data/c4op && /usr/local/venv/bin/python3 tools/c4op/build.py --sync-deps --proxy http://127.0.0.1:16152'
 ```
 
 The reverse tunnel binds to the c4 loopback interface and closes when this SSH command exits. Proxy variables apply to the build subprocesses. Existing system proxy settings remain governed by their current configuration.
 
 For offline preparation, the same model objects can be downloaded on a connected machine, verified against their LFS SHA256 and copied into the target checkout's .git/lfs/objects cache. Run lfs.py pull to materialize the verified cached objects before compilation.
+
+## Cache placement
+
+The build places compiler, tinygrad and dependency-download caches under .c4op on /data. AGNOS has a small writable /home overlay. Use the documented entry point so model compilation and dependency extraction have the space available on the data partition.
+
+The build report keeps hardware_installation_verified false until a separate installed-device check has actually completed.

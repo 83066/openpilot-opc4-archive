@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def run_build(firmware_only, jobs, proxy):
+def run_build(firmware_only, jobs, proxy, sync_dependencies):
   if sys.version_info[:2] != (3, 12):
     raise RuntimeError("Use Python 3.12 from the AGNOS dependency environment")
   if platform.system() != "Linux" or platform.machine() != "aarch64":
@@ -41,12 +41,32 @@ def run_build(firmware_only, jobs, proxy):
   environment = os.environ.copy()
   environment["PYTHONPATH"] = str(ROOT)
   environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
+  output = ROOT / ".c4op"
+  output.mkdir(exist_ok=True)
+  environment["XDG_CACHE_HOME"] = str(output / "cache")
+  environment["CACHEDB"] = str(output / "cache/tinygrad/cache.db")
+  environment["UV_CACHE_DIR"] = str(output / "uv-cache")
   if proxy:
     parsed_proxy = urlsplit(proxy)
     if parsed_proxy.scheme not in ("http", "https") or not parsed_proxy.hostname:
       raise RuntimeError("Proxy must be an HTTP or HTTPS proxy URL")
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
       environment[name] = proxy
+  if sync_dependencies:
+    dependency_log = output / "dependency-sync.log"
+    print("Installing dependencies from uv.lock into the checkout virtual environment", flush=True)
+    command = ["uv", "sync", "--frozen", "--all-extras", "--all-groups", "--python", sys.executable]
+    with dependency_log.open("w") as log:
+      result = subprocess.run(command, cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+      raise RuntimeError("Dependency installation failed, see " + str(dependency_log))
+    command = [str(ROOT / ".venv/bin/python3"), str(Path(__file__).resolve()), "--jobs", str(jobs)]
+    if firmware_only:
+      command.append("--firmware-only")
+    if proxy:
+      command.extend(["--proxy", proxy])
+    subprocess.run(command, cwd=ROOT, env=environment, check=True)
+    return
   imports = "import SCons, opendbc" if firmware_only else "import SCons, numpy, nanobind, eigen, opendbc"
   subprocess.run([sys.executable, "-c", imports],
                  cwd=ROOT, env=environment, check=True)
@@ -55,8 +75,6 @@ def run_build(firmware_only, jobs, proxy):
                   "assert HARDWARE.get_device_type() == 'mici', 'This profile targets comma four (mici)'"],
                  cwd=ROOT, env=environment, check=True)
 
-  output = ROOT / ".c4op"
-  output.mkdir(exist_ok=True)
   model_hashes = {}
   if not firmware_only:
     resources = json.loads((ROOT / "tools/c4op/source_pins.json").read_text())["model_resources"]
@@ -118,9 +136,10 @@ def main():
   parser.add_argument("--firmware-only", action="store_true")
   parser.add_argument("--jobs", type=int, default=2, choices=range(1, 5))
   parser.add_argument("--proxy", help="HTTP proxy URL used only by this build and its resource downloads")
+  parser.add_argument("--sync-deps", action="store_true", help="Install uv.lock into .venv before building")
   arguments = parser.parse_args()
   try:
-    run_build(arguments.firmware_only, arguments.jobs, arguments.proxy)
+    run_build(arguments.firmware_only, arguments.jobs, arguments.proxy, arguments.sync_deps)
   except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
     print("c4op build failed", str(error), file=sys.stderr)
     return 1
