@@ -44,8 +44,8 @@ def run_build(firmware_only, jobs):
   subprocess.run([sys.executable, "-c", imports],
                  cwd=ROOT, env=environment, check=True)
   subprocess.run([sys.executable, "-c",
-                  "from openpilot.common.hardware import COMMA_HARDWARE; "
-                  "assert COMMA_HARDWARE.get_device_type() == 'mici', 'This profile targets comma four (mici)'"],
+                  "from openpilot.common.hardware import HARDWARE; "
+                  "assert HARDWARE.get_device_type() == 'mici', 'This profile targets comma four (mici)'"],
                  cwd=ROOT, env=environment, check=True)
 
   output = ROOT / ".c4op"
