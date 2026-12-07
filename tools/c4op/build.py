@@ -40,7 +40,8 @@ def run_build(firmware_only, jobs):
   environment = os.environ.copy()
   environment["PYTHONPATH"] = str(ROOT)
   environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
-  subprocess.run([sys.executable, "-c", "import SCons, numpy, nanobind, eigen, opendbc"],
+  imports = "import SCons, opendbc" if firmware_only else "import SCons, numpy, nanobind, eigen, opendbc"
+  subprocess.run([sys.executable, "-c", imports],
                  cwd=ROOT, env=environment, check=True)
   subprocess.run([sys.executable, "-c",
                   "from openpilot.common.hardware import COMMA_HARDWARE; "
@@ -52,13 +53,15 @@ def run_build(firmware_only, jobs):
   scope = "firmware" if firmware_only else "application"
   log_path = output / (scope + "-build.log")
   command = [sys.executable, "-m", "SCons", "-j", str(jobs)]
+  build_directory = ROOT
   if firmware_only:
-    command.append("panda/board/obj/panda_h7.bin.signed")
+    build_directory = ROOT / "panda"
+    command.append("board/obj/panda_h7.bin.signed")
   else:
     command.append("--minimal")
 
   with log_path.open("w") as log:
-    result = subprocess.run(command, cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT)
+    result = subprocess.run(command, cwd=build_directory, env=environment, stdout=log, stderr=subprocess.STDOUT)
   if result.returncode:
     print(log_path.read_text(errors="replace")[-12000:], file=sys.stderr)
     raise RuntimeError("Build failed, see " + str(log_path))
