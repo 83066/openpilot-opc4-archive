@@ -2,7 +2,7 @@
 
 The supported native build environment for this branch is comma four, AGNOS 20.6 and Python 3.12. Build in a separate checkout while the vehicle remains parked. Preserve the current running installation for rollback.
 
-The repository is private during validation. Clone it using an authorized GitHub account and its configured credential provider.
+Clone the public op branch over HTTPS.
 
 ```sh
 git -c filter.lfs.process= -c filter.lfs.smudge=cat -c filter.lfs.required=false clone --branch op --single-branch https://github.com/83066/c4op.git /data/c4op
