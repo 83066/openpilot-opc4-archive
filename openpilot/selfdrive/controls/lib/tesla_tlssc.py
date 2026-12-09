@@ -58,6 +58,7 @@ HIGHWAY_SPEED_KPH = 90.0        # Never trigger TLSSC braking at >= 90 kph
 HIGHWAY_LIMIT_KPH = 90.0        # Suppress on roads with >= 90 kph speed limit
 HIGHWAY_CLASS1_LIMIT_KPH = 80.0 # Suppress on UI_roadClass=1 (CLASS_1_MAJOR) with >= 80 kph limit
 SHM_STALE_S = 1.10              # Allows one missed 2 Hz source frame plus observed CAN jitter
+MAP_DATA_STALE_S = 3.0          # 0x238 UI_driverAssistMapData (~1 Hz); expire stale highway flag after 3 s
 CAN_FUTURE_TOLERANCE_S = 0.05   # Source frame can arrive just after this cycle reads the clock
 
 # Green-light launch assist: the driving model at a standstill often asks only ~+0.1 m/s^2 with a flickering
@@ -283,8 +284,13 @@ class TeslaTlsscController:
       return ACCEL_MAX, False
 
     # 1. Highway / closed-access suppression (0x238 + speed limit + speed)
-    ctrl_access = int(data.get("ctrl_access", 0))
-    road_class = int(data.get("road_class", 0))
+    if "map_ts" in data:
+      map_ts = float(data.get("map_ts", 0.0))
+      map_ok = map_ts > 0.0 and -CAN_FUTURE_TOLERANCE_S <= can_now - map_ts <= MAP_DATA_STALE_S
+    else:
+      map_ok = True
+    ctrl_access = int(data.get("ctrl_access", 0)) if map_ok else 0
+    road_class = int(data.get("road_class", 0)) if map_ok else 0
     fused_lim_kph = float(data.get("fused_lim_kph", 0.0))
 
     map_lim_kph = 0.0

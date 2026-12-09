@@ -282,15 +282,16 @@ class CarState(CarStateBase, CarStateExt):
         veh = can_parsers.get(Bus.adas)
         if veh is not None:
           map_data = veh.vl["UI_driverAssistMapData"]
-          if 0x238 in veh.message_states:
-            veh.message_states[0x238].ignore_alive = True
+          map_ts = veh.ts_nanos["UI_driverAssistMapData"]["UI_controlledAccess"] * 1e-9
           ctrl_access = int(map_data["UI_controlledAccess"])
           road_class = int(map_data["UI_roadClass"])
         else:
+          map_ts = 0.0
           ctrl_access = 0
           road_class = 0
         payload = {
           "ts": cp_ap_party.ts_nanos["DAS_road"]["DAS_stopLineDist"] * 1e-9,
+          "map_ts": map_ts,
           "sm": int(das_road["DAS_tcStateMachine"]),
           "ctype": int(das_road["DAS_tcControlType"]),
           # Vehicle logs on the supported HW3 Model Y match 1 m/count, while the DBC decodes 0.5 m/count.

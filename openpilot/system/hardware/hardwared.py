@@ -70,10 +70,15 @@ class Chestnut:
     self.flashed = ret.returncode == 0
 
   def update(self, offroad: bool, usb_state: list[dict]) -> None:
+    present = any(is_chestnut_usb_id(d["vendorId"], d["productId"], include_bootloader=True) for d in usb_state)
     self.mismatch = any(is_chestnut_usb_id(d["vendorId"], d["productId"], include_bootloader=True) and
                         d["product"] != CHESTNUT_USB_PRODUCT for d in usb_state)
     if not self.mismatch:
       self.flashed = False
+      # Reset retry budget only on a true physical unplug (when no flash thread is running,
+      # so firmware self-reenumeration mid-flash does not reset the retry counter).
+      if not present and (self.thread is None or not self.thread.is_alive()):
+        self.attempts = 0
       return
 
     if not offroad or self.flashed or self.attempts >= self.MAX_ATTEMPTS:
