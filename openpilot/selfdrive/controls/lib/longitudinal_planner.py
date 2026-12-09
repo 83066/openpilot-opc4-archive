@@ -121,12 +121,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
     prev_output_a_target = self.output_a_target  # the cruise law's lower bound, before update_targets reseeds it
+    v_cruise_driver = v_cruise
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
     try:
       _sla_lim_ms = float(sm['carStateSP'].speedLimit)
     except KeyError:
       _sla_lim_ms = 0.0
-    v_cruise = self.tesla_sla.update(v_ego, v_cruise, _sla_lim_ms, not long_control_off and not sm['controlsState'].forceDecel, sm['carState'].gasPressed, self.dt)
+    v_cruise = self.tesla_sla.update(
+      v_ego, v_cruise, _sla_lim_ms,
+      not long_control_off and not sm['controlsState'].forceDecel,
+      sm['carState'].gasPressed, self.dt, v_cruise_driver=v_cruise_driver,
+    )
 
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:

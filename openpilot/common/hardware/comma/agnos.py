@@ -111,6 +111,10 @@ def probe_mirrors(mirrors: list[str], sample_url: str, timeout: float = 5.0) -> 
   return ordered
 
 
+class _RangeNotSatisfiableError(requests.exceptions.RequestException):
+  """Raised when a mirror returns HTTP 416 before the XZ stream reaches EOF."""
+
+
 class StreamingDecompressor:
   """Streaming XZ downloader with HTTP Range resume and automatic mirror failover."""
 
@@ -155,10 +159,15 @@ class StreamingDecompressor:
             f"Unexpected Content-Range '{content_range}', expected '{expected_prefix}...'"
           )
       elif req.status_code == 416:
-        # Already at EOF
+        content_range = req.headers.get('Content-Range', '')
         req.close()
-        self.eof = True
-        return
+        if self.decompressor.eof:
+          self.eof = True
+          return
+        raise _RangeNotSatisfiableError(
+          f"Server at {url} returned HTTP 416 (Content-Range: '{content_range}') "
+          f"at offset {self.bytes_downloaded} before XZ EOF"
+        )
       else:
         status = req.status_code
         req.close()
@@ -185,12 +194,26 @@ class StreamingDecompressor:
           return chunk
         # Empty keep-alive chunk, continue loop
       except StopIteration:
-        self.eof = True
         self._close_stream()
-        return b""
+        if self.decompressor.eof or not self.decompressor.needs_input:
+          self.eof = True
+          return b""
+        # Stream closed before XZ footer was received: resume or fail over to backup source
+        consecutive_url_errors += 1
+        cur_url = self.urls[self.url_idx]
+        logging.warning(
+          f"AGNOS stream ended prematurely at {self.bytes_downloaded} bytes on {cur_url} "
+          f"(XZ EOF not reached, attempt {attempt + 1}/{self.MAX_RESUME_RETRIES})"
+        )
+        if len(self.urls) > 1 and consecutive_url_errors >= self.FAILOVER_THRESHOLD:
+          self.url_idx = (self.url_idx + 1) % len(self.urls)
+          consecutive_url_errors = 0
+          logging.info(f"AGNOS switching download source to: {self.urls[self.url_idx]}")
+        time.sleep(min(2 * (attempt + 1), 10))
       except (requests.exceptions.RequestException, OSError) as e:
         self._close_stream()
-        consecutive_url_errors += 1
+        immediate_failover = isinstance(e, _RangeNotSatisfiableError)
+        consecutive_url_errors = self.FAILOVER_THRESHOLD if immediate_failover else (consecutive_url_errors + 1)
         cur_url = self.urls[self.url_idx]
         logging.warning(
           f"AGNOS stream interrupted at {self.bytes_downloaded} bytes on {cur_url} "
@@ -200,7 +223,8 @@ class StreamingDecompressor:
           self.url_idx = (self.url_idx + 1) % len(self.urls)
           consecutive_url_errors = 0
           logging.info(f"AGNOS switching download source to: {self.urls[self.url_idx]}")
-        time.sleep(min(2 * (attempt + 1), 10))
+        if not immediate_failover:
+          time.sleep(min(2 * (attempt + 1), 10))
 
     raise requests.exceptions.RequestException(
       f"Exceeded {self.MAX_RESUME_RETRIES} resume attempts at {self.bytes_downloaded} bytes"
@@ -221,6 +245,11 @@ class StreamingDecompressor:
         self.eof = True
         self._close_stream()
         break
+
+    if self.eof and not self.decompressor.eof:
+      raise requests.exceptions.RequestException(
+        f"AGNOS XZ stream terminated before EOF at {self.bytes_downloaded} bytes"
+      )
 
     result = self.buf[:length]
     self.buf = self.buf[length:]

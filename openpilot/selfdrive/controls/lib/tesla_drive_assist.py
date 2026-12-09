@@ -131,7 +131,8 @@ class TeslaSpeedLimitAssist:
       return lim_kph * 1.10
     return lim_kph
 
-  def update(self, v_ego: float, v_cruise: float, lim_ms: float, enabled: bool, gas_pressed: bool, dt: float = DT_MDL) -> float:
+  def update(self, v_ego: float, v_cruise: float, lim_ms: float, enabled: bool, gas_pressed: bool,
+             dt: float = DT_MDL, v_cruise_driver: float | None = None) -> float:
     self._refresh_config()
     if self._mode == 0 or not enabled or gas_pressed:
       self.reset()
@@ -142,10 +143,12 @@ class TeslaSpeedLimitAssist:
       self.reset()
       return v_cruise
 
-    # If driver manually scrolls v_cruise UP, immediately yield SLA until road speed limit changes
-    if self._prev_v_cruise is not None and v_cruise > self._prev_v_cruise + 0.1:
+    # Use the raw driver set speed (before curve speed reduction) to detect manual scroll-up
+    # so exiting a curve and restoring cruise speed never falsely overrides the road speed limit.
+    driver_v_cruise = v_cruise if v_cruise_driver is None else v_cruise_driver
+    if self._prev_v_cruise is not None and driver_v_cruise > self._prev_v_cruise + 0.1:
       self._override_lim_kph = self._confirmed_lim_kph
-    self._prev_v_cruise = v_cruise
+    self._prev_v_cruise = driver_v_cruise
 
     # Immediate upward update, debounced downward update (avoids exit-ramp sign false reads)
     if self._confirmed_lim_kph <= 0.0 or lim_kph >= self._confirmed_lim_kph:
