@@ -14,6 +14,7 @@ from openpilot.common.realtime import DT_CTRL
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.locationd.speed_bin_learner import LIVE_TORQUE_PARAMETERS_SP_SERVICE
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_change_smoothing import LaneChangeSmoothing, clip_curvature_rate
+from openpilot.selfdrive.controls.lib.tesla_drive_assist import SideAvoidanceOffsetController
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v2 import LatControlTorque as LatControlTorqueV2
 from openpilot.sunnypilot.selfdrive.controls.lib.steer_limit import classify
@@ -31,6 +32,7 @@ class ControlsLateralZP:
 
   def __init__(self, CP: structs.CarParams):
     self.lane_change_smoothing = LaneChangeSmoothing()
+    self.side_avoid = SideAvoidanceOffsetController()
 
     # steer-limit classifier (lib/steer_limit.py): None on brands without carcontroller rate
     # limits and on angle-steered cars, where controlsd's flag is left untouched
@@ -121,7 +123,9 @@ class ControlsLateralZP:
     if sm.valid['lateralManeuverPlan']:
       # a lane-change unwind armed before maneuver mode must not resume stale after it
       self.lane_change_smoothing.reset()
+      self.side_avoid.reset()
       return new_desired_curvature
+    new_desired_curvature = self.side_avoid.update(sm['carState'], sm['modelV2'], lat_active, new_desired_curvature)
     jerk_factor = self.lane_change_smoothing.update(sm['carState'], sm['modelV2'], lat_active, new_desired_curvature, prev_desired_curvature)
     return clip_curvature_rate(v_ego, prev_desired_curvature, new_desired_curvature, jerk_factor)
 

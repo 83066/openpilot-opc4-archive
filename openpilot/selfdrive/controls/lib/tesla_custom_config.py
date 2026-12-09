@@ -4,20 +4,33 @@ import os
 CONFIG_PATH = "/data/tesla_custom_config.json"
 TLSSC_FLAG_PATH = "/data/tesla_tlssc"
 COEXIST_FLAG_PATH = "/data/tesla_coexist"
+LC_ABORT_FLAG_PATH = "/data/tesla_lc_abort"
+AUTO_PERS_FLAG_PATH = "/data/tesla_auto_personality"
+AUTO_LCS_FLAG_PATH = "/data/tesla_auto_lc_smooth"
+CUTIN_FLAG_PATH = "/data/tesla_cutin_assist"
+TLSSC_ALERT_FLAG_PATH = "/data/tesla_tlssc_alert"
+COOP_STEER_FLAG_PATH = "/data/tesla_coop_steer"
+SIDE_AVOID_FLAG_PATH = "/data/tesla_side_avoid"
+BLINKER_PAUSE_FLAG_PATH = "/data/tesla_blinker_pause_lat"
+CEM_FLAG_PATH = "/data/tesla_cem"
 
 LEVEL_LABELS = ["柔和", "标准", "积极"]
+SLA_MODE_LABELS = ["关闭", "原限速", "+5", "+10%"]
+COOP_MODE_LABELS = ["关闭", "微调", "标准", "大角", "自由"]
+PRESET_LABELS = ["城区丝滑", "高速巡航", "拥堵防塞", "自定义"]
+CONTROL_MODE_LABELS = ["全控", "混控"]
 
-# 0=柔和, 1=标准 (default), 2=积极
+# 0=柔和, 1=标准, 2=积极 (tuned from 00000094 manual city driving logs)
 LAUNCH_PROFILES = {
   0: {"a_start": 0.35, "a_max": 1.00, "jerk": 1.2},
   1: {"a_start": 0.50, "a_max": 1.35, "jerk": 1.6},
-  2: {"a_start": 0.65, "a_max": 1.65, "jerk": 2.0},
+  2: {"a_start": 0.65, "a_max": 1.85, "jerk": 2.1},
 }
 
 TLSSC_BRAKE_PROFILES = {
-  0: {"max_dist": 150.0, "a_onset": -0.65, "a_min": -2.0, "j_comfort": 1.0, "j_urgent": 1.8},
-  1: {"max_dist": 135.0, "a_onset": -0.75, "a_min": -2.4, "j_comfort": 1.2, "j_urgent": 2.2},
-  2: {"max_dist": 110.0, "a_onset": -0.90, "a_min": -2.8, "j_comfort": 1.5, "j_urgent": 2.8},
+  0: {"max_dist": 155.0, "a_onset": -0.60, "a_min": -1.75, "j_comfort": 0.9, "j_urgent": 1.6},
+  1: {"max_dist": 135.0, "a_onset": -0.75, "a_min": -2.40, "j_comfort": 1.2, "j_urgent": 2.2},
+  2: {"max_dist": 110.0, "a_onset": -0.90, "a_min": -2.80, "j_comfort": 1.5, "j_urgent": 2.8},
 }
 
 LOW_SPEED_FOLLOW_PROFILES = {
@@ -33,17 +46,47 @@ GAS_COAST_PROFILES = {
 }
 
 DEFAULT_CONFIG = {
-  "launch_level": 1,
-  "brake_level": 1,
-  "follow_level": 1,
-  "coast_level": 1,
+  "preset_mode": 0,   # 0=城区丝滑 (default tailored to 00000094), 1=高速巡航, 2=拥堵防塞, 3=自定义
+  "control_mode": 0,  # 0=全控(默认), 1=混控(100%原厂物理单踏板 + MADS横向OP)
+  "launch_level": 2,  # 积极 (0.65->1.85 m/s^2)
+  "brake_level": 0,   # 柔和 (-1.75 m/s^2, 155m)
+  "follow_level": 1,  # 标准 (9~20 km/h)
+  "coast_level": 1,   # 标准 (-0.20 m/s^2)
+  "sla_mode": 0,      # 关闭 (manual opt-in)
+  "coop_mode": 3,     # 大角 (2.8 m/s^2, ~31.8deg @ 30kph)
+}
+
+CONFIG_VALID_RANGES = {
+  "preset_mode": (0, 1, 2, 3),
+  "control_mode": (0, 1),
+  "launch_level": (0, 1, 2),
+  "brake_level": (0, 1, 2),
+  "follow_level": (0, 1, 2),
+  "coast_level": (0, 1, 2),
+  "sla_mode": (0, 1, 2, 3),
+  "coop_mode": (0, 1, 2, 3, 4),
+}
+
+PRESET_DEFINITIONS = {
+  0: {  # 城区丝滑 (100% matched to 00000094 manual driving)
+    "levels": {"launch_level": 2, "brake_level": 0, "follow_level": 1, "coast_level": 1, "coop_mode": 3},
+    "flags": {"auto_pers": True, "cutin": True, "lc_abort": True, "auto_lcs": True, "side_avoid": True, "blinker_pause": True, "cem": True},
+  },
+  1: {  # 高速巡航
+    "levels": {"launch_level": 1, "brake_level": 0, "follow_level": 0, "coast_level": 0, "coop_mode": 1},
+    "flags": {"auto_pers": True, "cutin": True, "lc_abort": True, "auto_lcs": True, "side_avoid": True, "blinker_pause": True, "cem": True},
+  },
+  2: {  # 拥堵防塞
+    "levels": {"launch_level": 2, "brake_level": 1, "follow_level": 2, "coast_level": 1, "coop_mode": 3},
+    "flags": {"auto_pers": True, "cutin": True, "lc_abort": True, "auto_lcs": True, "side_avoid": True, "blinker_pause": True, "cem": True},
+  },
 }
 
 
-def _clamp_level(val, default: int = 1) -> int:
+def _clamp_level(val, default: int = 1, valid: tuple[int, ...] = (0, 1, 2)) -> int:
   try:
     iv = int(val)
-    return iv if iv in (0, 1, 2) else default
+    return iv if iv in valid else default
   except (TypeError, ValueError):
     return default
 
@@ -55,14 +98,14 @@ def load_config(path: str = CONFIG_PATH) -> dict[str, int]:
       raw = json.load(f)
     if isinstance(raw, dict):
       for k, default in DEFAULT_CONFIG.items():
-        cfg[k] = _clamp_level(raw.get(k, default), default)
+        cfg[k] = _clamp_level(raw.get(k, default), default, CONFIG_VALID_RANGES[k])
   except (OSError, ValueError):
     pass
   return cfg
 
 
 def save_config(cfg: dict[str, int], path: str = CONFIG_PATH) -> None:
-  clean = {k: _clamp_level(cfg.get(k, default), default) for k, default in DEFAULT_CONFIG.items()}
+  clean = {k: _clamp_level(cfg.get(k, default), default, CONFIG_VALID_RANGES[k]) for k, default in DEFAULT_CONFIG.items()}
   tmp = f"{path}.tmp"
   try:
     with open(tmp, "w", encoding="utf-8") as f:
@@ -75,7 +118,7 @@ def save_config(cfg: dict[str, int], path: str = CONFIG_PATH) -> None:
 def set_level(key: str, level: int, path: str = CONFIG_PATH) -> dict[str, int]:
   cfg = load_config(path)
   if key in DEFAULT_CONFIG:
-    cfg[key] = _clamp_level(level, DEFAULT_CONFIG[key])
+    cfg[key] = _clamp_level(level, DEFAULT_CONFIG[key], CONFIG_VALID_RANGES[key])
     save_config(cfg, path)
   return cfg
 
@@ -111,3 +154,166 @@ def set_coexist_enabled(enabled: bool, path: str = COEXIST_FLAG_PATH) -> None:
       os.unlink(path)
   except OSError:
     pass
+
+
+def get_lc_abort_enabled(path: str = LC_ABORT_FLAG_PATH) -> bool:
+  """Mid-lane-change blindspot/side-collision/blinker-off abort (enabled by default)."""
+  try:
+    with open(path, "r", encoding="utf-8") as f:
+      return f.read().strip().lower() in ("1", "true", "on", "yes")
+  except OSError:
+    return True
+
+
+def set_lc_abort_enabled(enabled: bool, path: str = LC_ABORT_FLAG_PATH) -> None:
+  tmp = f"{path}.tmp"
+  try:
+    with open(tmp, "w", encoding="utf-8") as f:
+      f.write("1" if enabled else "0")
+    os.replace(tmp, path)
+  except OSError:
+    pass
+
+
+def _get_flag_default_true(path: str) -> bool:
+  try:
+    with open(path, "r", encoding="utf-8") as f:
+      return f.read().strip().lower() in ("1", "true", "on", "yes")
+  except OSError:
+    return True
+
+
+def _set_flag(path: str, enabled: bool) -> None:
+  tmp = f"{path}.tmp"
+  try:
+    with open(tmp, "w", encoding="utf-8") as f:
+      f.write("1" if enabled else "0")
+    os.replace(tmp, path)
+  except OSError:
+    pass
+
+
+def get_auto_personality_enabled(path: str = AUTO_PERS_FLAG_PATH) -> bool:
+  return _get_flag_default_true(path)
+
+
+def set_auto_personality_enabled(enabled: bool, path: str = AUTO_PERS_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
+
+
+def get_auto_lc_smooth_enabled(path: str = AUTO_LCS_FLAG_PATH) -> bool:
+  return _get_flag_default_true(path)
+
+
+def set_auto_lc_smooth_enabled(enabled: bool, path: str = AUTO_LCS_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
+
+
+def get_cutin_assist_enabled(path: str = CUTIN_FLAG_PATH) -> bool:
+  return _get_flag_default_true(path)
+
+
+def set_cutin_assist_enabled(enabled: bool, path: str = CUTIN_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
+
+
+def get_tlssc_alert_enabled(path: str = TLSSC_ALERT_FLAG_PATH) -> bool:
+  return _get_flag_default_true(path)
+
+
+def set_tlssc_alert_enabled(enabled: bool, path: str = TLSSC_ALERT_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
+
+
+def get_coop_steer_enabled(path: str = COOP_STEER_FLAG_PATH) -> bool:
+  return _get_flag_default_true(path)
+
+
+def set_coop_steer_enabled(enabled: bool, path: str = COOP_STEER_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
+
+
+def get_side_avoid_enabled(path: str = SIDE_AVOID_FLAG_PATH) -> bool:
+  return _get_flag_default_true(path)
+
+
+def set_side_avoid_enabled(enabled: bool, path: str = SIDE_AVOID_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
+
+
+def get_blinker_pause_lat_enabled(path: str = BLINKER_PAUSE_FLAG_PATH) -> bool:
+  return _get_flag_default_true(path)
+
+
+def set_blinker_pause_lat_enabled(enabled: bool, path: str = BLINKER_PAUSE_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
+
+
+def get_cem_enabled(path: str = CEM_FLAG_PATH) -> bool:
+  return _get_flag_default_true(path)
+
+
+def set_cem_enabled(enabled: bool, path: str = CEM_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
+
+
+def set_control_mode(mode: int, path: str = CONFIG_PATH) -> dict[str, int]:
+  """Switch between 0=全控 (Mads=False) and 1=混控 (Mads=True, DISENGAGE on brake, 100% native Tesla one-pedal)."""
+  cfg = set_level("control_mode", mode, path)
+  try:
+    from openpilot.common.params import Params
+    p = Params()
+    if cfg["control_mode"] == 1:
+      p.put_bool("Mads", True)
+      p.put("MadsSteeringMode", 2)  # DISENGAGE lateral on mechanical brake (Scheme A)
+      p.put_bool("MadsUnifiedEngagementMode", True)
+      p.put("TeslaMadsScreenButton", 2)  # 4-finger screen tap toggles MADS directly
+    else:
+      p.put_bool("Mads", False)
+  except Exception:
+    pass
+  return cfg
+
+
+def apply_preset(preset_idx: int, path: str = CONFIG_PATH) -> dict[str, int]:
+  """Apply a 1-tap driving preset (0=城区丝滑, 1=高速巡航, 2=拥堵防塞, 3=自定义)."""
+  cfg = load_config(path)
+  preset_idx = _clamp_level(preset_idx, 0, CONFIG_VALID_RANGES["preset_mode"])
+  cfg["preset_mode"] = preset_idx
+  pdef = PRESET_DEFINITIONS.get(preset_idx)
+  if pdef:
+    cfg.update(pdef["levels"])
+    fl = pdef["flags"]
+    set_auto_personality_enabled(fl["auto_pers"])
+    set_cutin_assist_enabled(fl["cutin"])
+    set_lc_abort_enabled(fl["lc_abort"])
+    set_auto_lc_smooth_enabled(fl["auto_lcs"])
+    set_side_avoid_enabled(fl["side_avoid"])
+    set_blinker_pause_lat_enabled(fl["blinker_pause"])
+    set_cem_enabled(fl["cem"])
+  save_config(cfg, path)
+  return cfg
+
+
+def get_tesla_health_text() -> str:
+  """Lightweight core_alive health check for Tesla custom modules."""
+  import time
+  parts = []
+  # 1. Config integrity
+  try:
+    load_config()
+    parts.append("配置正常")
+  except Exception:
+    parts.append("配置异常")
+  # 2. TLSSC CAN shm freshness
+  if get_tlssc_enabled():
+    try:
+      with open("/dev/shm/tesla_tlssc.json", "r", encoding="utf-8") as f:
+        d = json.load(f)
+      age = time.monotonic() - float(d.get("ts", -1e9))
+      parts.append("红绿灯CAN在线" if age < 3.0 else "红绿灯CAN待机")
+    except (OSError, ValueError):
+      parts.append("红绿灯CAN待机")
+  else:
+    parts.append("红绿灯已关")
+  return " · ".join(parts)

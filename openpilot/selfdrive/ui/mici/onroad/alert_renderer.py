@@ -1,4 +1,7 @@
+import json
+import subprocess
 import time
+from openpilot.selfdrive.controls.lib.tesla_custom_config import get_tlssc_alert_enabled
 from enum import StrEnum
 from typing import NamedTuple
 import raylib_nb as rl
@@ -65,6 +68,11 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
                                            letter_spacing=0.025)
 
     self._prev_alert: Alert | None = None
+    self._tlssc_last_read = 0.0
+    self._tlssc_cached_alert: Alert | None = None
+    self._tlssc_last_chime_seq = 0
+    self._tlssc_alert_enabled = get_tlssc_alert_enabled()
+    self._tlssc_cfg_last = 0.0
     self._text_gen_time = 0
     self._alert_text2_gen = ''
 
@@ -83,6 +91,8 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
   def _offroad_transition(self):
     # Don't fade out an alert from the previous onroad session
     self._prev_alert = None
+    self._tlssc_last_chime_seq = 0
+    self._tlssc_cached_alert = None
 
   def _load_icons(self):
     self._txt_turn_signal_left = gui_app.texture('icons_mici/onroad/turn_signal_left.png', 104, 96)
@@ -90,8 +100,52 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._txt_blind_spot_left = gui_app.texture('icons_mici/onroad/blind_spot_left.png', 134, 150)
     self._txt_blind_spot_right = gui_app.texture('icons_mici/onroad/blind_spot_left.png', 134, 150, flip_x=True)
 
+  def _get_tlssc_alert(self) -> Alert | None:
+    now = time.monotonic()
+    if now - self._tlssc_cfg_last >= 1.0:
+      self._tlssc_cfg_last = now
+      self._tlssc_alert_enabled = get_tlssc_alert_enabled()
+    if not self._tlssc_alert_enabled:
+      self._tlssc_cached_alert = None
+      return None
+    if now - self._tlssc_last_read < 0.2:
+      return self._tlssc_cached_alert
+    self._tlssc_last_read = now
+    try:
+      with open("/dev/shm/tesla_tlssc_ui.json", "r", encoding="utf-8") as f:
+        d = json.load(f)
+    except (OSError, ValueError):
+      self._tlssc_cached_alert = None
+      return None
+    if now - float(d.get("ts", -1e9)) > 1.0:
+      self._tlssc_cached_alert = None
+      return None
+    chime_seq = int(d.get("chime_seq", 0))
+    if chime_seq < self._tlssc_last_chime_seq:
+      self._tlssc_last_chime_seq = 0
+    if chime_seq > self._tlssc_last_chime_seq:
+      self._tlssc_last_chime_seq = chime_seq
+      try:
+        subprocess.Popen(["aplay", "-q", "/data/openpilot/openpilot/selfdrive/assets/sounds/prompt_single_high.wav"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+      except OSError:
+        pass
+    st = d.get("state", "IDLE")
+    dist = int(d.get("dist", 0))
+    if st == "STOPPING":
+      self._tlssc_cached_alert = Alert(f"红灯减速 {dist}m", "", "tlssc/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+    elif st == "STOPPED_LATCH":
+      self._tlssc_cached_alert = Alert("红灯等待", "绿灯请轻点油门", "tlssc/normal", log.SelfdriveState.AlertSize.mid, AlertStatus.normal)
+    elif st == "STOPPED_RED":
+      self._tlssc_cached_alert = Alert("红灯等待", "", "tlssc/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+    elif st == "LAUNCH":
+      self._tlssc_cached_alert = Alert("绿灯起步", "", "tlssc/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+    else:
+      self._tlssc_cached_alert = None
+    return self._tlssc_cached_alert
+
   def will_render(self) -> tuple[Alert | None, bool]:
-    alert = get_alert(ui_state.sm)
+    alert = get_alert(ui_state.sm) or self._get_tlssc_alert()
     return alert or self._prev_alert, alert is None
 
   def _icon_helper(self, alert: Alert) -> AlertLayout:
@@ -162,7 +216,7 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     return AlertLayout(text_rect, icon_layout)
 
   def _render(self, rect: rl.Rectangle) -> bool:
-    alert = get_alert(ui_state.sm)
+    alert = get_alert(ui_state.sm) or self._get_tlssc_alert()
 
     # Animate fade and slide in/out
     self._alert_y_filter.update(self._rect.y - 50 if alert is None else self._rect.y)

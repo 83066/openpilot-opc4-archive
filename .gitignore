@@ -109,6 +109,3 @@ SKILL.md
 
 # Screenshot output stays untracked because PNG files use an LFS remote unavailable to installers.
 openpilot/sunnypilot/selfdrive/ui/tests/screenshots/
-
-# c4op local validation output
-/.c4op/

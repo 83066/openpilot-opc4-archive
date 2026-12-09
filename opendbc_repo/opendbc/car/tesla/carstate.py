@@ -46,6 +46,8 @@ class CarState(CarStateBase, CarStateExt):
     self.eap_exit_cancel_tacc = False
     self.stock_acc_off = False
     self.stalk_down_prev = False
+    self.stalk_up_prev = False
+    self.stalk_up_mads_exit = False
     self.last_stalk_down_ts = -10.0
     self.eap_handoff_until = -10.0
     self.eap_handoff_disengaging = False
@@ -230,9 +232,11 @@ class CarState(CarStateBase, CarStateExt):
     # Seatbelt
     ret.seatbeltUnlatched = cp_party.vl["UI_warning"]["buckleStatus"] != 1
 
-    # Blindspot
-    ret.leftBlindspot = cp_ap_party.vl["DAS_status"]["DAS_blindSpotRearLeft"] != 0
-    ret.rightBlindspot = cp_ap_party.vl["DAS_status"]["DAS_blindSpotRearRight"] != 0
+    # Blindspot + side collision warning (exclude 3=SNA; do NOT use DAS_sideCollisionAvoid which is 2=standby on 2023 HW3)
+    das_status = cp_ap_party.vl["DAS_status"]
+    side_warn = int(das_status["DAS_sideCollisionWarning"])
+    ret.leftBlindspot = (int(das_status["DAS_blindSpotRearLeft"]) in (1, 2)) or (side_warn in (1, 3))
+    ret.rightBlindspot = (int(das_status["DAS_blindSpotRearRight"]) in (1, 2)) or (side_warn in (2, 3))
 
     # AEB
     ret.stockAeb = cp_ap_party.vl["DAS_control"]["DAS_aebEvent"] == 1
@@ -251,6 +255,22 @@ class CarState(CarStateBase, CarStateExt):
     self.das_control = copy.copy(cp_ap_party.vl["DAS_control"])
 
     CarStateExt.update(self, ret, ret_sp, can_parsers)
+
+    # In native physical one-pedal 混控 (pure MADS lateral active, DI cruise already STANDBY),
+    # pushing right stalk UP (UP_1/UP_2) exits MADS immediately via ButtonType.lkas.
+    # Never emits on stalk-up when MADS is inactive, so stalk-up can never accidentally turn MADS ON.
+    if self.coexist:
+      _stalk_up = stalk_status in (1, 2)
+      _stalk_up_events = []
+      if _stalk_up and not self.stalk_up_prev and op_steering_active and not cruise_enabled and not stock_active:
+        self.stalk_up_mads_exit = True
+        _stalk_up_events.append(structs.CarState.ButtonEvent(pressed=True, type=ButtonType.lkas))
+      elif not _stalk_up and self.stalk_up_mads_exit:
+        self.stalk_up_mads_exit = False
+        _stalk_up_events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.lkas))
+      self.stalk_up_prev = _stalk_up
+      if _stalk_up_events:
+        ret.buttonEvents = [*ret.buttonEvents, *_stalk_up_events]
 
     # Publish live Tesla 0x25D TLSSC + 0x238 road environment state to /dev/shm at 20Hz for longitudinal_planner
     now_tlssc = time.monotonic()

@@ -1,0 +1,375 @@
+"""Tesla Model Y custom driving assist controllers (hot-reloadable, zero-regression).
+
+Includes:
+1. AutoPersonalityController: speed-based following personality with hysteresis
+   (City <55 kph -> aggressive, Medium 60..85 kph -> standard, Highway >=90 kph -> relaxed)
+2. TeslaSpeedLimitAssist: smooth downward cruise cap using Tesla fused visual/map speedLimit
+   with configurable offset (0=off, 1=+0, 2=+5 kph, 3=+10%)
+3. CutinPreDecelController: early gentle pre-deceleration on sudden close cut-in leads
+   (uses radarState.leadOne sudden appearance / dRel jump; never overrides MPC emergency braking)
+4. AutoLaneChangeSmoothController: speed-based lane-change smoothing
+   (City <65 kph -> crisp, Highway >=75 kph -> smooth; never switches mid-maneuver)
+"""
+from openpilot.cereal import log
+from openpilot.common.constants import CV
+from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.controls.lib.tesla_custom_config import (
+  get_auto_lc_smooth_enabled,
+  get_auto_personality_enabled,
+  get_cem_enabled,
+  get_cutin_assist_enabled,
+  get_side_avoid_enabled,
+  load_config,
+)
+
+LongitudinalPersonality = log.LongitudinalPersonality
+
+# 1. Auto Personality speed thresholds (kph, with hysteresis to prevent chatter)
+# Matched to 00000094 manual headway (1.5-2.3s city -> standard; >=80 kph -> relaxed; aggressive only when follow_level==2)
+PERS_CITY_EXIT_KPH = 58.0
+PERS_CITY_ENTER_KPH = 52.0
+PERS_HWY_ENTER_KPH = 80.0
+PERS_HWY_EXIT_KPH = 72.0
+
+# 2. Tesla Visual Speed Limit Assist (SLA)
+SLA_MIN_VALID_KPH = 30.0
+SLA_MAX_VALID_KPH = 130.0
+SLA_DROP_DEBOUNCE_S = 0.5
+SLA_DECEL_RAMP_MS2 = 1.2  # smooth downward ramp rate on v_cruise cap
+
+# 4. Cut-in Pre-Decel parameters
+CUTIN_MIN_V_EGO = 3.0       # m/s (~11 kph)
+CUTIN_MIN_D_REL = 4.0       # m
+CUTIN_MAX_D_REL = 32.0      # m
+CUTIN_MAX_V_REL = -1.2      # m/s (closing speed)
+CUTIN_D_JUMP_M = 5.0        # m sudden drop in dRel between frames
+CUTIN_WINDOW_S = 1.5        # max pre-decel window before MPC fully takes over
+CUTIN_A_MIN = -1.2          # m/s^2 gentle cap (never harsh)
+CUTIN_A_MAX = -0.5          # m/s^2
+CUTIN_JERK = 1.5            # m/s^3
+
+# 5. Auto Lane-Change Smoothing thresholds (kph, with hysteresis)
+LCS_HWY_ENTER_KPH = 75.0
+LCS_HWY_EXIT_KPH = 65.0
+
+
+class AutoPersonalityController:
+  def __init__(self):
+    self._enabled = get_auto_personality_enabled()
+    self._follow_level = load_config().get("follow_level", 1)
+    self._cfg_cnt = 0
+    self._tier = 1  # 0=aggressive, 1=standard, 2=relaxed
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._enabled = get_auto_personality_enabled()
+      self._follow_level = load_config().get("follow_level", 1)
+    self._cfg_cnt += 1
+
+  def update(self, v_ego: float, user_personality):
+    self._refresh_config()
+    if not self._enabled:
+      return user_personality
+
+    v_kph = v_ego * CV.MS_TO_KPH
+    if self._tier == 0:
+      if v_kph >= PERS_HWY_ENTER_KPH:
+        self._tier = 2
+      elif v_kph >= PERS_CITY_EXIT_KPH:
+        self._tier = 1
+    elif self._tier == 1:
+      if v_kph < PERS_CITY_ENTER_KPH:
+        self._tier = 0
+      elif v_kph >= PERS_HWY_ENTER_KPH:
+        self._tier = 2
+    else:  # tier == 2
+      if v_kph < PERS_CITY_ENTER_KPH:
+        self._tier = 0
+      elif v_kph < PERS_HWY_EXIT_KPH:
+        self._tier = 1
+
+    if self._tier == 2:
+      return LongitudinalPersonality.relaxed
+    # Only drop to tight aggressive (<1.2s) in 拥堵防塞 (follow_level == 2);
+    # in 城区丝滑 (follow_level <= 1), keep comfortable ~1.5s standard headway in city!
+    if self._tier == 0 and self._follow_level >= 2:
+      return LongitudinalPersonality.aggressive
+    return LongitudinalPersonality.standard
+
+
+class TeslaSpeedLimitAssist:
+  """Smoothly caps v_cruise downward using Tesla fused visual/map speedLimit."""
+
+  def __init__(self):
+    self._mode = load_config().get("sla_mode", 0)  # 0=off, 1=+0, 2=+5, 3=+10%
+    self._cfg_cnt = 0
+    self._confirmed_lim_kph = 0.0
+    self._pending_lim_kph = 0.0
+    self._pending_timer = 0.0
+    self._v_cap = None  # ramped speed cap in m/s
+    self._prev_v_cruise = None
+    self._override_lim_kph = 0.0
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._mode = load_config().get("sla_mode", 0)
+    self._cfg_cnt += 1
+
+  def reset(self):
+    self._v_cap = None
+    self._pending_timer = 0.0
+    self._prev_v_cruise = None
+    self._override_lim_kph = 0.0
+
+  @staticmethod
+  def apply_offset_kph(lim_kph: float, mode: int) -> float:
+    if mode == 1:
+      return lim_kph
+    if mode == 2:
+      return lim_kph + 5.0
+    if mode == 3:
+      return lim_kph * 1.10
+    return lim_kph
+
+  def update(self, v_ego: float, v_cruise: float, lim_ms: float, enabled: bool, gas_pressed: bool, dt: float = DT_MDL) -> float:
+    self._refresh_config()
+    if self._mode == 0 or not enabled or gas_pressed:
+      self.reset()
+      return v_cruise
+
+    lim_kph = float(lim_ms) * CV.MS_TO_KPH
+    if not (SLA_MIN_VALID_KPH <= lim_kph <= SLA_MAX_VALID_KPH):
+      self.reset()
+      return v_cruise
+
+    # If driver manually scrolls v_cruise UP, immediately yield SLA until road speed limit changes
+    if self._prev_v_cruise is not None and v_cruise > self._prev_v_cruise + 0.1:
+      self._override_lim_kph = self._confirmed_lim_kph
+    self._prev_v_cruise = v_cruise
+
+    # Immediate upward update, debounced downward update (avoids exit-ramp sign false reads)
+    if self._confirmed_lim_kph <= 0.0 or lim_kph >= self._confirmed_lim_kph:
+      if abs(lim_kph - self._confirmed_lim_kph) >= 1.0:
+        self._override_lim_kph = 0.0
+      self._confirmed_lim_kph = lim_kph
+      self._pending_lim_kph = lim_kph
+      self._pending_timer = 0.0
+    else:
+      if abs(lim_kph - self._pending_lim_kph) < 1.0:
+        self._pending_timer += dt
+        if self._pending_timer >= SLA_DROP_DEBOUNCE_S:
+          self._confirmed_lim_kph = lim_kph
+          self._override_lim_kph = 0.0
+          self._pending_timer = 0.0
+      else:
+        self._pending_lim_kph = lim_kph
+        self._pending_timer = 0.0
+
+    if self._override_lim_kph > 0.0 and abs(self._confirmed_lim_kph - self._override_lim_kph) < 1.0:
+      self._v_cap = v_cruise
+      return v_cruise
+
+    target_ms = self.apply_offset_kph(self._confirmed_lim_kph, self._mode) * CV.KPH_TO_MS
+    if target_ms >= v_cruise:
+      self._v_cap = v_cruise
+      return v_cruise
+
+    # Smooth downward ramp from current speed/cap toward target_ms
+    if self._v_cap is None:
+      self._v_cap = max(v_ego, target_ms)
+    self._v_cap = max(target_ms, self._v_cap - SLA_DECEL_RAMP_MS2 * dt)
+    return min(v_cruise, self._v_cap)
+
+
+class CutinPreDecelController:
+  """Gentle early pre-deceleration on sudden close cut-in leads."""
+
+  def __init__(self):
+    self._enabled = get_cutin_assist_enabled()
+    self._cfg_cnt = 0
+    self._prev_status = False
+    self._prev_d_rel = 150.0
+    self._active_timer = 0.0
+    self._a_cmd = 0.0
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._enabled = get_cutin_assist_enabled()
+    self._cfg_cnt += 1
+
+  def reset(self):
+    self._active_timer = 0.0
+    self._a_cmd = 0.0
+
+  def update(self, v_ego: float, enabled: bool, gas_pressed: bool, lead_status: bool, d_rel: float, v_rel: float, dt: float = DT_MDL) -> tuple[bool, float]:
+    self._refresh_config()
+    if not self._enabled or not enabled or gas_pressed or v_ego < CUTIN_MIN_V_EGO:
+      self._prev_status = bool(lead_status)
+      self._prev_d_rel = float(d_rel) if lead_status else 150.0
+      self.reset()
+      return False, 0.0
+
+    sudden_cutin = False
+    if lead_status and CUTIN_MIN_D_REL < d_rel < CUTIN_MAX_D_REL and v_rel < CUTIN_MAX_V_REL:
+      if (not self._prev_status) or (self._prev_d_rel - d_rel >= CUTIN_D_JUMP_M):
+        sudden_cutin = True
+
+    self._prev_status = bool(lead_status)
+    self._prev_d_rel = float(d_rel) if lead_status else 150.0
+
+    if sudden_cutin:
+      self._active_timer = CUTIN_WINDOW_S
+
+    if self._active_timer > 0.0 and lead_status and d_rel < CUTIN_MAX_D_REL and v_rel < -0.3:
+      self._active_timer = max(0.0, self._active_timer - dt)
+      a_des = max(CUTIN_A_MIN, min(CUTIN_A_MAX, v_rel * 0.35))
+      max_step = CUTIN_JERK * dt
+      if a_des < self._a_cmd:
+        self._a_cmd = max(a_des, self._a_cmd - max_step)
+      else:
+        self._a_cmd = min(a_des, self._a_cmd + max_step)
+      return True, self._a_cmd
+
+    self.reset()
+    return False, 0.0
+
+
+class AutoLaneChangeSmoothController:
+  """Selects crisp city vs smooth highway lane-change jerk factor with hysteresis."""
+
+  def __init__(self):
+    self._enabled = get_auto_lc_smooth_enabled()
+    self._cfg_cnt = 0
+    self._highway = False
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 50 == 0:
+      self._enabled = get_auto_lc_smooth_enabled()
+    self._cfg_cnt += 1
+
+  def get_auto_jerk_factor(self, v_ego: float, in_maneuver: bool) -> float | None:
+    self._refresh_config()
+    if not self._enabled:
+      self._highway = False
+      return None
+
+    if not in_maneuver:
+      v_kph = v_ego * CV.MS_TO_KPH
+      if not self._highway and v_kph >= LCS_HWY_ENTER_KPH:
+        self._highway = True
+      elif self._highway and v_kph < LCS_HWY_EXIT_KPH:
+        self._highway = False
+
+    # Highway: LEVEL_MEDIUM (0.15) for smooth composed lane changes; City: None (stock crisp)
+    return 0.15 if self._highway else None
+
+
+# 6. Side-Vehicle / Truck Gentle Lane Offset (inspired by xpilot lat_corrections)
+SIDE_AVOID_MIN_V_KPH = 60.0        # highway / expressway only
+SIDE_AVOID_MAX_BASE_CURV = 0.004   # straight / gentle curve only
+SIDE_AVOID_CURV_BIAS = 0.00045     # subtle ~15-20 cm nudge away from occupied adjacent lane
+SIDE_AVOID_RAMP_RATE = 0.00035     # m^-1 / s (smooth ~1.3s ramp in/out)
+
+
+class SideAvoidanceOffsetController:
+  """Subtle, rate-limited lateral curvature offset away from a vehicle in one adjacent blindspot."""
+
+  def __init__(self):
+    self._enabled = get_side_avoid_enabled()
+    self._cfg_cnt = 0
+    self._bias = 0.0
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 50 == 0:
+      self._enabled = get_side_avoid_enabled()
+    self._cfg_cnt += 1
+
+  def reset(self):
+    self._bias = 0.0
+
+  def update(self, CS, model_v2, lat_active: bool, base_curvature: float, dt: float = 0.01) -> float:
+    self._refresh_config()
+    if not self._enabled or not lat_active:
+      self._bias = 0.0
+      return base_curvature
+
+    v_kph = CS.vEgo * CV.MS_TO_KPH
+    lc_off = (model_v2.meta.laneChangeState == log.LaneChangeState.off)
+    no_blinker = (not CS.leftBlinker) and (not CS.rightBlinker)
+    one_side_only = (CS.leftBlindspot != CS.rightBlindspot)
+
+    target_bias = 0.0
+    if (v_kph >= SIDE_AVOID_MIN_V_KPH and lc_off and no_blinker and
+        not CS.steeringPressed and one_side_only and abs(base_curvature) < SIDE_AVOID_MAX_BASE_CURV):
+      # In openpilot curvature convention: +curvature = left, -curvature = right
+      # Car on LEFT blindspot -> nudge slightly RIGHT (-bias); car on RIGHT -> nudge slightly LEFT (+bias)
+      target_bias = -SIDE_AVOID_CURV_BIAS if CS.leftBlindspot else SIDE_AVOID_CURV_BIAS
+
+    max_step = SIDE_AVOID_RAMP_RATE * dt
+    if target_bias > self._bias:
+      self._bias = min(target_bias, self._bias + max_step)
+    elif target_bias < self._bias:
+      self._bias = max(target_bias, self._bias - max_step)
+
+    return base_curvature + self._bias
+
+
+# 7. Conditional Experimental Mode (CEM) fallback (inspired by FrogPilot)
+CEM_HWY_ENTER_KPH = 70.0   # switch to pure MPC+Cruise above 70 kph when highway conditions are clear
+CEM_HWY_EXIT_KPH = 62.0    # hysteresis: return to E2E below 62 kph
+CEM_CURVE_TRIG = 0.05      # m/s^2 curve_offset threshold to keep E2E active
+CEM_LEAD_DIST_M = 40.0     # rapid closing lead distance threshold
+CEM_LEAD_VREL_MS = -3.0    # rapid closing lead relative speed threshold
+
+
+class ConditionalExperimentalController:
+  """Drops E2E longitudinal on clear high-speed highways to prevent phantom braking,
+  while keeping E2E active in city streets, curves, traffic lights, and rapid closing traffic."""
+
+  def __init__(self):
+    self._enabled = get_cem_enabled()
+    self._cfg_cnt = 0
+    self._highway_chill = False
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._enabled = get_cem_enabled()
+    self._cfg_cnt += 1
+
+  def should_use_e2e(self, v_ego: float, curve_offset: float, tlssc_active: bool,
+                     lead_status: bool, d_rel: float, v_rel: float) -> bool:
+    self._refresh_config()
+    if not self._enabled:
+      self._highway_chill = False
+      return True
+
+    v_kph = v_ego * CV.MS_TO_KPH
+    if not self._highway_chill and v_kph >= CEM_HWY_ENTER_KPH:
+      self._highway_chill = True
+    elif self._highway_chill and v_kph < CEM_HWY_EXIT_KPH:
+      self._highway_chill = False
+
+    if not self._highway_chill:
+      return True
+
+    # Even on highway, immediately enable E2E for sharp curves, active TLSSC, or rapid closing lead
+    if tlssc_active or abs(curve_offset) >= CEM_CURVE_TRIG:
+      return True
+    if lead_status and d_rel < CEM_LEAD_DIST_M and v_rel < CEM_LEAD_VREL_MS:
+      return True
+    return False
+
+
+# 8. Hybrid Lat-Only Mode (人纵OP横: driver right-foot one-pedal throttle/regen, OP steers)
+HYBRID_REGEN_ACCEL = -1.50   # m/s^2, matches Model Y stock single-pedal regen (-1.53 m/s^2 in 00000091)
+HYBRID_REGEN_JERK = 2.0      # m/s^3, smooth regen onset on gas release
+HYBRID_HOLD_ACCEL = -0.80    # m/s^2, gentle standstill hold
+
+
+class HybridLatOnlyController:
+  """In native MADS 混控 mode (control_mode == 1), longitudinal is released directly to Tesla DI
+  via 0x2B9 cancel/standby in carcontroller.py for 100% native physical one-pedal driving;
+  no simulated ACC regen is applied here."""
+
+  def update(self, v_ego: float, a_ego: float, enabled: bool, gas_pressed: bool, dt: float = DT_MDL) -> tuple[bool, float, bool]:
+    return False, 0.0, False

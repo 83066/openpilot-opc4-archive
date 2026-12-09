@@ -33,6 +33,7 @@ from openpilot.cereal import log
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import MAX_LATERAL_JERK, MIN_SPEED
+from openpilot.selfdrive.controls.lib.tesla_drive_assist import AutoLaneChangeSmoothController
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -103,6 +104,7 @@ class LaneChangeSmoothing:
     self.release_timer = 0.0
     self.entry_sign = 0.0
     self.jerk_factor = 1.0
+    self.auto_lcs = AutoLaneChangeSmoothController()
     self.get_params()
 
   def get_params(self) -> None:
@@ -117,9 +119,12 @@ class LaneChangeSmoothing:
 
   def update(self, CS, model_v2, lat_active: bool, new_desired_curvature: float, prev_desired_curvature: float) -> float:
     """Returns the jerk factor for clip_curvature_rate (1.0 = stock limits)."""
-    if not self.enabled or not lat_active:
+    auto_jerk = self.auto_lcs.get_auto_jerk_factor(CS.vEgo, in_maneuver=(self.release_timer > 0.0))
+    effective_enabled = self.enabled or (auto_jerk is not None)
+    if not effective_enabled or not lat_active:
       self.reset()
       return 1.0
+    effective_set_jerk = min(self.set_jerk, auto_jerk) if (self.enabled and auto_jerk is not None) else (auto_jerk if auto_jerk is not None else self.set_jerk)
 
     meta = model_v2.meta
     if meta.laneChangeState in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
@@ -134,7 +139,7 @@ class LaneChangeSmoothing:
       return 1.0
 
     release = 1.0 - self.release_timer / SMOOTH_RELEASE_T  # 0 in maneuver -> 1 at the end of the taper
-    jerk_factor = self.set_jerk + (1.0 - self.set_jerk) * release
+    jerk_factor = effective_set_jerk + (1.0 - effective_set_jerk) * release
 
     lag = new_desired_curvature - prev_desired_curvature
     if lag * self.entry_sign < 0.0:

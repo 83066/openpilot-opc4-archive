@@ -11,6 +11,7 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.tesla_custom_config import GAS_COAST_PROFILES, load_config as load_custom_config
 from openpilot.selfdrive.controls.lib.tesla_tlssc import TeslaTlsscController
+from openpilot.selfdrive.controls.lib.tesla_drive_assist import AutoPersonalityController, ConditionalExperimentalController, CutinPreDecelController, HybridLatOnlyController, TeslaSpeedLimitAssist
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -50,8 +51,10 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, gas_coas
     target_accel = float(np.clip(target_accel, a_low, a_cruise_prev + j_cruise * dt))
     return target_accel
 
-  target_accel = smooth_value(v_cruise - v_ego, a_cruise_prev, tau=1.0, dt=dt)
-  target_accel = np.clip(target_accel, A_CRUISE_MIN, ACCEL_MAX)
+  # commaai/openpilot #39589: direct predicted-speed error instead of laggy tau=1.0 filter
+  target_accel = v_cruise - v_ego
+  a_min_eff = float(np.interp(v_ego - v_cruise, [0.5, 4.0], [A_CRUISE_MIN, -1.1])) if v_ego > v_cruise + 0.5 else A_CRUISE_MIN
+  target_accel = np.clip(target_accel, a_min_eff, ACCEL_MAX)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
   return target_accel
@@ -66,6 +69,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.dt = dt
     self.curve_speed = CurveSpeed(dt)
     self.tesla_tlssc = TeslaTlsscController(is_tesla=(CP.brand == "tesla"), dt=dt)
+    self.auto_personality = AutoPersonalityController()
+    self.tesla_sla = TeslaSpeedLimitAssist()
+    self.cutin_pre_decel = CutinPreDecelController()
+    self.tesla_cem = ConditionalExperimentalController()
+    self.hybrid_lat_only = HybridLatOnlyController()
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -85,7 +93,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.update(self, sm)
 
     v_ego = sm['carState'].vEgo
-    personality = sm['selfdriveState'].personality
+    personality = self.auto_personality.update(v_ego, sm['selfdriveState'].personality)
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
     if sm['controlsState'].forceDecel:
@@ -114,6 +122,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
     prev_output_a_target = self.output_a_target  # the cruise law's lower bound, before update_targets reseeds it
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
+    try:
+      _sla_lim_ms = float(sm['carStateSP'].speedLimit)
+    except KeyError:
+      _sla_lim_ms = 0.0
+    v_cruise = self.tesla_sla.update(v_ego, v_cruise, _sla_lim_ms, not long_control_off and not sm['controlsState'].forceDecel, sm['carState'].gasPressed, self.dt)
 
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
@@ -175,7 +188,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.coast_profile = GAS_COAST_PROFILES[load_custom_config()["coast_level"]]
     self._custom_cfg_frame += 1
 
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt,
+    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, prev_output_a_target, self.dt,
                                      gas_coast=self.gas_coast_active, coast_profile=self.coast_profile)
     self.a_cruise = LongitudinalPlannerSP.update_cruise_accel(self, self.a_cruise)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
@@ -188,13 +201,37 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_a_target_e2e = max(output_a_target_e2e, a_launch)
       output_should_stop_e2e = False
 
+    _lead_one = sm['radarState'].leadOne
+    _use_e2e = self.tesla_cem.should_use_e2e(
+      v_ego=v_ego,
+      curve_offset=curve_offset,
+      tlssc_active=(self.tesla_tlssc.braking or self.tesla_tlssc.red_latched or launch_active),
+      lead_status=_lead_one.present,
+      d_rel=_lead_one.dRel,
+      v_rel=_lead_one.vRel,
+    )
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e),
                   (a_tlssc, LongitudinalPlanSource.cruise, should_stop_tlssc)]
+    if _use_e2e:
+      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+    _cutin_on, _a_cutin = self.cutin_pre_decel.update(v_ego, engaged, sm['carState'].gasPressed, _lead_one.present, _lead_one.dRel, _lead_one.vRel, self.dt)
+    if _cutin_on:
+      candidates.append((_a_cutin, LongitudinalPlanSource.cruise, False))
 
-    output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    _hybrid_on, _a_hybrid, _stop_hybrid = self.hybrid_lat_only.update(v_ego, sm['carState'].aEgo, engaged, sm['carState'].gasPressed, self.dt)
+    if _hybrid_on:
+      # 人纵OP横: never auto-accelerate; lift-off produces smooth Tesla single-pedal regen, MPC emergency braking preserved
+      if output_a_target_mpc < _a_hybrid:
+        output_a_target = output_a_target_mpc
+        self.mpc.source = self.mpc.source
+      else:
+        output_a_target = _a_hybrid
+        self.mpc.source = LongitudinalPlanSource.cruise
+      self.output_should_stop = output_should_stop_mpc or _stop_hybrid
+    else:
+      output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+      self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     if launch_active:
       # Only a real stop request (final target still below should_stop()'s threshold, e.g. lead MPC) keeps it stopped
       self.output_should_stop = should_stop(v_ego, output_a_target)

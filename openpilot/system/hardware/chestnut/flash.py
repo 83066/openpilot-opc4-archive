@@ -105,6 +105,37 @@ def open_device(path):
   return os.open(f"/dev/bus/usb/{bus:03d}/{dev:03d}", os.O_RDWR)
 
 
+def set_pcie_power(enabled: bool) -> bool:
+  # F3 is the volatile PCIe rail control: writing 0 powers the eGPU down
+  # without touching persistent state, so the next boot still enumerates.
+  try:
+    path, _, _ = find_chestnut(runtime=True)
+    if path is None:
+      return False
+    fd = open_device(path)
+  except (OSError, RuntimeError):
+    return False
+  try:
+    fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xF3, 1 if enabled else 0, 0, 0, 2000, None))
+    for _ in range(1 if enabled else 4):
+      buf = (ctypes.c_ubyte * 1)()
+      fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0xC0, 0xE4, 0xB450, 0, 1, 1000, ctypes.cast(buf, ctypes.c_void_p)))
+      if enabled:
+        return buf[0] == 0x78  # LTSSM L0
+      if buf[0] != 0x78:
+        return True  # link left L0: the rail is down
+      time.sleep(0.5)
+    return False
+  except OSError:
+    return not enabled
+  finally:
+    os.close(fd)
+
+
+def link_up() -> bool:
+  return set_pcie_power(True)
+
+
 def claim_interface(path, setup=False):
   # unbind usb-storage, which binds to the ROM bootloader
   disable_runtime_pm(path)

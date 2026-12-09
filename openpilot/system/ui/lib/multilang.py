@@ -21,7 +21,6 @@ LANGUAGES_FILE = TRANSLATIONS_DIR.joinpath("languages.json")
 
 FONT_FALLBACK_LANGUAGES = [
   "th",
-  "zh-CHT",
   "zh-CHS",
   "ko",
   "ja",
@@ -38,7 +37,6 @@ PLURAL_SELECTORS = {
   'uk': lambda n: 0 if n % 10 == 1 and n % 100 != 11 else (1 if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else 2),
   'ro': lambda n: 0 if n == 1 else (1 if n == 0 or 0 < n % 100 < 20 else 2),
   'th': lambda n: 0,
-  'zh-CHT': lambda n: 0,
   'zh-CHS': lambda n: 0,
   'ko': lambda n: 0,
   'ja': lambda n: 0,

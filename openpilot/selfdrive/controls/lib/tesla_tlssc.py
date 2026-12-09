@@ -107,6 +107,11 @@ class TeslaTlsscController:
     self.enabled = False
     self.launch_profile = LAUNCH_PROFILES[1]
     self.brake_profile = TLSSC_BRAKE_PROFILES[1]
+    self.ui_shm_path = "/dev/shm/tesla_tlssc_ui.json"
+    self._ui_chime_seq = 0
+    self._ui_last_state = "IDLE"
+    self._ui_last_chime = 0
+    self._ui_last_pub = -10.0
     self.reset()
 
   def reset(self) -> None:
@@ -136,9 +141,44 @@ class TeslaTlsscController:
   def _start_launch(self, now: float) -> None:
     if not self.launch_active:
       self.launch_accel = self.launch_profile["a_start"]
+      self._ui_chime_seq += 1
     self.launch_active = True
     self.launch_armed = False
     self.launch_until = now + LAUNCH_WINDOW_S
+
+  def _publish_ui_state(self, now: float, should_stop: bool) -> None:
+    if self.launch_active:
+      state = "LAUNCH"
+    elif should_stop and self.red_latched and not self.tl_red_visible:
+      state = "STOPPED_LATCH"
+    elif should_stop:
+      state = "STOPPED_RED"
+    elif self.braking:
+      state = "STOPPING"
+    else:
+      state = "IDLE"
+
+    if (state == self._ui_last_state and
+        self._ui_chime_seq == self._ui_last_chime and
+        (state == "IDLE" or (now - self._ui_last_pub) < 0.25)):
+      return
+
+    self._ui_last_state = state
+    self._ui_last_chime = self._ui_chime_seq
+    self._ui_last_pub = now
+    try:
+      payload = {
+        "ts": round(now, 2),
+        "state": state,
+        "dist": int(round(max(0.0, self.last_dist))),
+        "chime_seq": self._ui_chime_seq,
+      }
+      tmp = f"{self.ui_shm_path}.tmp"
+      with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, separators=(",", ":"))
+      os.replace(tmp, self.ui_shm_path)
+    except OSError:
+      pass
 
   def launch_assist(self, v_ego: float, a_e2e: float) -> tuple[bool, float]:
     """Called by the planner after update(): (active, launch accel floor for the e2e candidate)."""
@@ -174,12 +214,16 @@ class TeslaTlsscController:
 
   def update(self, sm, v_ego: float, a_prev: float, reset_state: bool,
              now: float | None = None, tlssc_data: dict | None = None) -> tuple[float, bool]:
+    t_now = time.monotonic() if now is None else now
+    a_cmd, should_stop = self._update_core(sm, v_ego, a_prev, reset_state, t_now, tlssc_data)
+    self._publish_ui_state(t_now, should_stop)
+    return a_cmd, should_stop
+
+  def _update_core(self, sm, v_ego: float, a_prev: float, reset_state: bool,
+                   now: float, tlssc_data: dict | None = None) -> tuple[float, bool]:
     if not self._refresh_enabled():
       self.reset()
       return ACCEL_MAX, False
-
-    if now is None:
-      now = time.monotonic()
 
     cs = sm['carState']
     sd = sm['selfdriveState']

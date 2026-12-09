@@ -77,7 +77,6 @@ NOTO_FONTS = {
   "ko": "NotoSansCJKkr-Regular.otf",
   "th": "NotoSansThai-Regular.ttf",
   "zh-CHS": "NotoSansCJKsc-Regular.otf",
-  "zh-CHT": "NotoSansCJKtc-Regular.otf",
 }
 
 
@@ -678,6 +677,7 @@ class GuiApplication(GuiApplicationExt):
         "selfdrive/ui/sunnypilot/mici/layouts/tesla_custom.py",
         "selfdrive/ui/sunnypilot/mici/layouts/settings.py",
         "selfdrive/controls/lib/tesla_custom_config.py",
+        "selfdrive/ui/mici/onroad/alert_renderer.py",
       ):
         _extra_path = _op_root / _extra_rel
         try:
