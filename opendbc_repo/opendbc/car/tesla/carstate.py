@@ -278,8 +278,6 @@ class CarState(CarStateBase, CarStateExt):
       self.tlssc_last_write = now_tlssc
       try:
         das_road = cp_ap_party.vl["DAS_road"]
-        if 0x25d in cp_ap_party.message_states:
-          cp_ap_party.message_states[0x25d].ignore_alive = True
         veh = can_parsers.get(Bus.adas)
         if veh is not None:
           map_data = veh.vl["UI_driverAssistMapData"]
@@ -291,10 +289,10 @@ class CarState(CarStateBase, CarStateExt):
           ctrl_access = 0
           road_class = 0
         payload = {
-          "ts": now_tlssc,
+          "ts": cp_ap_party.ts_nanos["DAS_road"]["DAS_stopLineDist"] * 1e-9,
           "sm": int(das_road["DAS_tcStateMachine"]),
           "ctype": int(das_road["DAS_tcControlType"]),
-          "dist": int(round(das_road["DAS_stopLineDist"] * 2.0)),
+          "dist": das_road["DAS_stopLineDist"],
           "light": int(das_road["DAS_trafficLightColor"]),
           "vL": int(das_road["DAS_tcVisionLight"]),
           "vLn": int(das_road["DAS_tcVisionLine"]),
@@ -315,6 +313,7 @@ class CarState(CarStateBase, CarStateExt):
   def get_can_parsers(CP, CP_SP):
     return {
       Bus.party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.party),
-      Bus.ap_party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.autopilot_party),
+      # TLSSC can be absent on this bus. Track its timestamp from the first frame without making it required.
+      Bus.ap_party: CANParser(DBC[CP.carFingerprint][Bus.party], [("DAS_road", float("nan"))], CANBUS.autopilot_party),
       **CarStateExt.get_parser(CP, CP_SP),
     }

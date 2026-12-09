@@ -1,0 +1,126 @@
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, mock_open, patch
+
+from opendbc.can import CANPacker
+from opendbc.car import gen_empty_fingerprint
+from opendbc.car.tesla import carstate
+from opendbc.car.tesla.interface import CarInterface
+from opendbc.car.tesla.values import CANBUS, CAR
+from openpilot.cereal import log, messaging
+from openpilot.selfdrive.controls.lib.tesla_drive_assist import SideAvoidanceOffsetController
+from openpilot.selfdrive.controls.lib.tesla_tlssc import ACCEL_MAX, TeslaTlsscController
+from openpilot.sunnypilot.selfdrive.controls.controls_lateral_zp import ControlsLateralZP
+
+
+class TestTrafficLightCAN(unittest.TestCase):
+  def test_stop_line_units_and_source_timestamp(self):
+    fingerprint = gen_empty_fingerprint()
+    cp = CarInterface.get_params(CAR.TESLA_MODEL_Y, fingerprint, [], False, False, False)
+    cp_sp = CarInterface.get_params_sp(cp, CAR.TESLA_MODEL_Y, fingerprint, [], False, False, False)
+    interface = CarInterface(cp, cp_sp)
+    interface.CS.coexist = False
+    packer = CANPacker("tesla_model3_party")
+    frame = packer.make_can_msg("DAS_road", CANBUS.autopilot_party, {"DAS_stopLineDist": 30.5})
+
+    with (patch.object(carstate, "open", mock_open(), create=True),
+          patch.object(carstate.os, "replace"),
+          patch.object(carstate.json, "dump", wraps=json.dump) as dump,
+          patch.object(carstate, "time", SimpleNamespace(monotonic=Mock(side_effect=(100.10, 100.60, 101.10))))):
+      interface.update([(100_000_000_000, [frame])])
+      interface.update([(100_550_000_000, [])])
+      interface.update([(101_000_000_000, [frame])])
+
+    payloads = [call.args[0] for call in dump.call_args_list]
+    self.assertEqual([data["dist"] for data in payloads], [30.5, 30.5, 30.5])
+    self.assertEqual([data["ts"] for data in payloads], [100.0, 100.0, 101.0])
+
+  def make_planner(self):
+    controller = TeslaTlsscController(dt=0.05)
+    controller._refresh_enabled = lambda: True
+    controller._publish_ui_state = Mock()
+    sm = {
+      "carState": SimpleNamespace(gasPressed=False, brakePressed=False),
+      "selfdriveState": SimpleNamespace(enabled=True),
+      "controlsState": SimpleNamespace(forceDecel=False),
+    }
+    data = {"ts": 100.0, "sm": 4, "ctype": 3, "dist": 3.0, "light": 1, "vL": 1}
+    return controller, sm, data
+
+  def test_accepts_jitter_and_one_missing_frame_then_times_out(self):
+    controller, sm, data = self.make_planner()
+    for tick in range(1, 22):
+      now = 100.0 + tick * 0.05
+      accel, stop = controller.update(sm, 0.0, 0.0, False, now=now, tlssc_data=data)
+      if tick >= 5:
+        self.assertLess(accel, 0.0)
+        self.assertTrue(stop)
+    self.assertEqual(controller.update(sm, 0.0, 0.0, False, now=101.15, tlssc_data=data), (ACCEL_MAX, False))
+    self.assertFalse(controller.red_latched)
+
+  def test_rejects_saturated_distance_and_invalid_source_time(self):
+    for update in ({"dist": 127.5}, {"ts": 0.0}, {"ts": 105.0}):
+      with self.subTest(update=update):
+        controller, sm, data = self.make_planner()
+        data.update(update)
+        for tick in range(1, 7):
+          accel, stop = controller.update(sm, 12.0, 0.0, False, now=100.0 + tick * 0.05, tlssc_data=data)
+          self.assertEqual((accel, stop), (ACCEL_MAX, False))
+        self.assertFalse(controller.red_active)
+
+  def test_expired_signal_cancels_green_launch(self):
+    controller, sm, data = self.make_planner()
+    data["light"] = 2
+    for tick in range(1, 7):
+      controller.update(sm, 0.0, 0.0, False, now=100.0 + tick * 0.05, tlssc_data=data)
+    self.assertTrue(controller.launch_assist(0.0, 0.1)[0])
+    controller.update(sm, 0.0, 0.0, False, now=101.15, tlssc_data=data)
+    self.assertFalse(controller.launch_assist(0.0, 0.1)[0])
+
+
+class TestForwardAvoidanceRadar(unittest.TestCase):
+  def test_missing_invalid_timed_out_and_slow_radar_use_vision_fallback(self):
+    ctrl = ControlsLateralZP.__new__(ControlsLateralZP)
+    ctrl._inactive_frames = 0
+    ctrl.lane_change_smoothing = SimpleNamespace(update=lambda *_args: 1.0)
+    ctrl.side_avoid = SideAvoidanceOffsetController()
+    ctrl.side_avoid._enabled = True
+    ctrl.side_avoid._refresh_config = lambda: None
+
+    sm = messaging.SubMaster.__new__(messaging.SubMaster)
+    sm.ignore_alive = sm.ignore_valid = sm.ignore_average_freq = ()
+    sm.valid = {"lateralManeuverPlan": False, "radarState": True}
+    sm.alive = {"radarState": True}
+    sm.freq_ok = {"radarState": True}
+    model = SimpleNamespace(
+      meta=SimpleNamespace(laneChangeState=log.LaneChangeState.off),
+      laneLines=[SimpleNamespace(y=[-2.3]), SimpleNamespace(y=[-1.9]),
+                 SimpleNamespace(y=[1.9]), SimpleNamespace(y=[2.3])],
+      laneLineProbs=[1.0] * 4,
+      leadsV3=[],
+    )
+    radar = SimpleNamespace(leadOne=SimpleNamespace(present=True, dRel=20.0, yRel=-1.0, vRel=-4.0))
+    sm.data = {
+      "carState": SimpleNamespace(vEgo=10.0, leftBlinker=False, rightBlinker=False,
+                                  leftBlindspot=False, rightBlindspot=False, steeringPressed=False),
+      "modelV2": model,
+      "radarState": radar,
+    }
+
+    ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+    self.assertGreater(ctrl.side_avoid._bias, 0.0)
+    for field in (sm.valid, sm.alive, sm.freq_ok):
+      field["radarState"] = False
+      ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+      self.assertEqual(ctrl.side_avoid._bias, 0.0)
+      field["radarState"] = True
+    del sm.data["radarState"]
+    ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+    self.assertEqual(ctrl.side_avoid._bias, 0.0)
+
+    sm.data["radarState"] = radar
+    sm.alive["radarState"] = False
+    model.leadsV3 = [SimpleNamespace(prob=0.9, x=[20.0], y=[-1.0], v=[6.0])]
+    ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+    self.assertLess(ctrl.side_avoid._bias, 0.0)

@@ -31,6 +31,7 @@ SM_CONTINUING = 6
 # Tuning & safety thresholds
 STOP_BUFFER_M = 2.5             # Target stop 2.5m before stop line
 MAX_DIST_M = 135.0              # Act on traffic lights up to 135m ahead for earlier, gentler braking
+STOP_LINE_DISTANCE_SATURATION_M = 127.5  # All-ones distance field, excluded before unit conversion too
 LATCH_DIST_M = 20.0             # Latch red stop below 20m to bridge head-car blindspot (STOP/NONE)
 CONFIRM_RED_S = 0.25            # Continuous red/yellow confirmation before arming
 CONFIRM_GREEN_S = 0.25          # Continuous green confirmation before releasing stop
@@ -52,7 +53,7 @@ HIGHWAY_HOLDOFF_S = 2.50        # Stay suppressed briefly when leaving controlle
 HIGHWAY_SPEED_KPH = 90.0        # Never trigger TLSSC braking at >= 90 kph
 HIGHWAY_LIMIT_KPH = 90.0        # Suppress on roads with >= 90 kph speed limit
 HIGHWAY_CLASS1_LIMIT_KPH = 80.0 # Suppress on UI_roadClass=1 (CLASS_1_MAJOR) with >= 80 kph limit
-SHM_STALE_S = 0.50
+SHM_STALE_S = 1.10              # Allows one missed 2 Hz source frame plus observed CAN jitter
 
 # Green-light launch assist: the driving model at a standstill often asks only ~+0.1 m/s^2 with a flickering
 # shouldStop (should_stop() threshold is a < 0.1), so longcontrol toggles stopping/pid and the car never pulls away.
@@ -133,16 +134,18 @@ class TeslaTlsscController:
     self.launch_until = -10.0
     self.launch_accel = 0.0
     self.launch_active = False
+    self.launch_from_signal = False
     self.launch_armed = True     # one green-trigger per stop; re-armed once the car moves off
     self.tl_red_visible = False
     self.engaged = False
     self.now = 0.0
 
-  def _start_launch(self, now: float) -> None:
+  def _start_launch(self, now: float, *, from_signal: bool = False) -> None:
     if not self.launch_active:
       self.launch_accel = self.launch_profile["a_start"]
       self._ui_chime_seq += 1
     self.launch_active = True
+    self.launch_from_signal = from_signal
     self.launch_armed = False
     self.launch_until = now + LAUNCH_WINDOW_S
 
@@ -240,7 +243,8 @@ class TeslaTlsscController:
       self.launch_armed = True
 
     data = tlssc_data if tlssc_data is not None else read_tlssc_shm(self.shm_path)
-    data_ok = bool(data) and (now - float(data.get("ts", -1e9))) <= SHM_STALE_S
+    source_ts = float(data.get("ts", 0.0)) if data else 0.0
+    data_ok = 0.0 < source_ts <= now and now - source_ts <= SHM_STALE_S
     light_now = int(data.get("light", 0)) if data_ok else LIGHT_NONE
     vl_now = int(data.get("vL", 0)) if data_ok else 0
     ctype_now = int(data.get("ctype", 0)) if data_ok else 0
@@ -257,6 +261,9 @@ class TeslaTlsscController:
 
     if not data_ok:
       self._clear_stop()
+      if self.launch_from_signal:
+        self.launch_active = False
+        self.launch_accel = 0.0
       return ACCEL_MAX, False
 
     # 1. Highway / closed-access suppression (0x238 + speed limit + speed)
@@ -304,7 +311,7 @@ class TeslaTlsscController:
     light = int(data.get("light", 0))
     v_light = int(data.get("vL", 0))
 
-    dist_valid = 0.0 <= dist < self.brake_profile["max_dist"]
+    dist_valid = 0.0 <= dist < min(self.brake_profile["max_dist"], STOP_LINE_DISTANCE_SATURATION_M)
     valid_tl_red_ctx = (ctype == CTYPE_TRAFFIC_LIGHT and v_light == 1 and dist_valid and sm_state in SM_ACTIVE_STATES)
     red_now = valid_tl_red_ctx and light == LIGHT_RED
     yellow_stop_dist = (v_ego ** 2) / (2.0 * A_YELLOW_MAX_COMFORT) + STOP_BUFFER_M
@@ -317,8 +324,8 @@ class TeslaTlsscController:
       self.red_confirm_s = 0.0
       if self.green_confirm_s >= CONFIRM_GREEN_S:
         held = self.red_latched or self.braking
-        if v_ego < LAUNCH_TRIGGER_MAX_V and dist < LAUNCH_GREEN_MAX_DIST_M and (held or self.launch_armed):
-          self._start_launch(now)
+        if v_ego < LAUNCH_TRIGGER_MAX_V and dist_valid and dist < LAUNCH_GREEN_MAX_DIST_M and (held or self.launch_armed):
+          self._start_launch(now, from_signal=True)
         self._clear_stop()
         return ACCEL_MAX, False
     else:
