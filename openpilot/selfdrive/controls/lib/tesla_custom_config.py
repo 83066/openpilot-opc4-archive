@@ -1,5 +1,6 @@
 import json
 import os
+import time
 
 CONFIG_PATH = "/data/tesla_custom_config.json"
 TLSSC_FLAG_PATH = "/data/tesla_tlssc"
@@ -295,9 +296,13 @@ def apply_preset(preset_idx: int, path: str = CONFIG_PATH) -> dict[str, int]:
   return cfg
 
 
+def tlssc_can_time() -> float:
+  # pandad timestamps CAN with nanos_since_boot(), including time spent suspended on Linux.
+  return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
 def get_tesla_health_text() -> str:
   """Lightweight core_alive health check for Tesla custom modules."""
-  import time
   parts = []
   # 1. Config integrity
   try:
@@ -310,8 +315,9 @@ def get_tesla_health_text() -> str:
     try:
       with open("/dev/shm/tesla_tlssc.json", "r", encoding="utf-8") as f:
         d = json.load(f)
-      age = time.monotonic() - float(d.get("ts", -1e9))
-      parts.append("红绿灯CAN在线" if age < 3.0 else "红绿灯CAN待机")
+      source_ts = float(d.get("ts", 0.0))
+      age = tlssc_can_time() - source_ts
+      parts.append("红绿灯CAN在线" if source_ts > 0.0 and 0.0 <= age < 3.0 else "红绿灯CAN待机")
     except (OSError, ValueError):
       parts.append("红绿灯CAN待机")
   else:

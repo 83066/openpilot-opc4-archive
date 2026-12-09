@@ -9,6 +9,7 @@ from opendbc.car.tesla import carstate
 from opendbc.car.tesla.interface import CarInterface
 from opendbc.car.tesla.values import CANBUS, CAR
 from openpilot.cereal import log, messaging
+from openpilot.selfdrive.controls.lib import tesla_tlssc
 from openpilot.selfdrive.controls.lib.tesla_drive_assist import SideAvoidanceOffsetController
 from openpilot.selfdrive.controls.lib.tesla_tlssc import ACCEL_MAX, TeslaTlsscController
 from openpilot.sunnypilot.selfdrive.controls.controls_lateral_zp import ControlsLateralZP
@@ -23,6 +24,9 @@ class TestTrafficLightCAN(unittest.TestCase):
     interface.CS.coexist = False
     packer = CANPacker("tesla_model3_party")
     frame = packer.make_can_msg("DAS_road", CANBUS.autopilot_party, {"DAS_stopLineDist": 30.5})
+    self.assertEqual(frame[1][2], 61)
+    saturated = packer.make_can_msg("DAS_road", CANBUS.autopilot_party, {"DAS_stopLineDist": 127.5})
+    self.assertEqual(saturated[1][2], 0xFF)
 
     with (patch.object(carstate, "open", mock_open(), create=True),
           patch.object(carstate.os, "replace"),
@@ -30,10 +34,10 @@ class TestTrafficLightCAN(unittest.TestCase):
           patch.object(carstate, "time", SimpleNamespace(monotonic=Mock(side_effect=(100.10, 100.60, 101.10))))):
       interface.update([(100_000_000_000, [frame])])
       interface.update([(100_550_000_000, [])])
-      interface.update([(101_000_000_000, [frame])])
+      interface.update([(101_000_000_000, [saturated])])
 
     payloads = [call.args[0] for call in dump.call_args_list]
-    self.assertEqual([data["dist"] for data in payloads], [30.5, 30.5, 30.5])
+    self.assertEqual([data["dist"] for data in payloads], [61.0, 61.0, 255.0])
     self.assertEqual([data["ts"] for data in payloads], [100.0, 100.0, 101.0])
 
   def make_planner(self):
@@ -60,7 +64,7 @@ class TestTrafficLightCAN(unittest.TestCase):
     self.assertFalse(controller.red_latched)
 
   def test_rejects_saturated_distance_and_invalid_source_time(self):
-    for update in ({"dist": 127.5}, {"ts": 0.0}, {"ts": 105.0}):
+    for update in ({"dist": 255.0}, {"ts": 0.0}, {"ts": 105.0}):
       with self.subTest(update=update):
         controller, sm, data = self.make_planner()
         data.update(update)
@@ -68,6 +72,18 @@ class TestTrafficLightCAN(unittest.TestCase):
           accel, stop = controller.update(sm, 12.0, 0.0, False, now=100.0 + tick * 0.05, tlssc_data=data)
           self.assertEqual((accel, stop), (ACCEL_MAX, False))
         self.assertFalse(controller.red_active)
+
+  def test_can_age_uses_boot_time_and_tolerates_a_near_future_frame(self):
+    controller, sm, data = self.make_planner()
+    with (patch.object(tesla_tlssc.time, "monotonic", return_value=40.0),
+          patch.object(tesla_tlssc, "tlssc_can_time", return_value=100.0)):
+      for _ in range(5):
+        controller.update(sm, 0.0, 0.0, False, tlssc_data={**data, "ts": 100.049})
+      self.assertTrue(controller.red_latched)
+      self.assertEqual(controller.now, 40.0)
+      result = controller.update(sm, 0.0, 0.0, False, tlssc_data={**data, "ts": 100.051})
+      self.assertEqual(result, (ACCEL_MAX, False))
+      self.assertFalse(controller.red_latched)
 
   def test_expired_signal_cancels_green_launch(self):
     controller, sm, data = self.make_planner()

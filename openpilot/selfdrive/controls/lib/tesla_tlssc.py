@@ -11,6 +11,7 @@ from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   LAUNCH_PROFILES,
   TLSSC_BRAKE_PROFILES,
   load_config as load_custom_config,
+  tlssc_can_time,
 )
 
 TLSSC_SHM_PATH = "/dev/shm/tesla_tlssc.json"
@@ -31,7 +32,7 @@ SM_CONTINUING = 6
 # Tuning & safety thresholds
 STOP_BUFFER_M = 2.5             # Target stop 2.5m before stop line
 MAX_DIST_M = 135.0              # Act on traffic lights up to 135m ahead for earlier, gentler braking
-STOP_LINE_DISTANCE_SATURATION_M = 127.5  # All-ones distance field, excluded before unit conversion too
+STOP_LINE_DISTANCE_SATURATION_M = 255.0  # Saturated 0xFF at the vehicle's 1 m/count scale
 LATCH_DIST_M = 20.0             # Latch red stop below 20m to bridge head-car blindspot (STOP/NONE)
 CONFIRM_RED_S = 0.25            # Continuous red/yellow confirmation before arming
 CONFIRM_GREEN_S = 0.25          # Continuous green confirmation before releasing stop
@@ -54,6 +55,7 @@ HIGHWAY_SPEED_KPH = 90.0        # Never trigger TLSSC braking at >= 90 kph
 HIGHWAY_LIMIT_KPH = 90.0        # Suppress on roads with >= 90 kph speed limit
 HIGHWAY_CLASS1_LIMIT_KPH = 80.0 # Suppress on UI_roadClass=1 (CLASS_1_MAJOR) with >= 80 kph limit
 SHM_STALE_S = 1.10              # Allows one missed 2 Hz source frame plus observed CAN jitter
+CAN_FUTURE_TOLERANCE_S = 0.05   # Source frame can arrive just after this cycle reads the clock
 
 # Green-light launch assist: the driving model at a standstill often asks only ~+0.1 m/s^2 with a flickering
 # shouldStop (should_stop() threshold is a < 0.1), so longcontrol toggles stopping/pid and the car never pulls away.
@@ -218,12 +220,13 @@ class TeslaTlsscController:
   def update(self, sm, v_ego: float, a_prev: float, reset_state: bool,
              now: float | None = None, tlssc_data: dict | None = None) -> tuple[float, bool]:
     t_now = time.monotonic() if now is None else now
-    a_cmd, should_stop = self._update_core(sm, v_ego, a_prev, reset_state, t_now, tlssc_data)
+    can_now = tlssc_can_time() if now is None else now
+    a_cmd, should_stop = self._update_core(sm, v_ego, a_prev, reset_state, t_now, can_now, tlssc_data)
     self._publish_ui_state(t_now, should_stop)
     return a_cmd, should_stop
 
   def _update_core(self, sm, v_ego: float, a_prev: float, reset_state: bool,
-                   now: float, tlssc_data: dict | None = None) -> tuple[float, bool]:
+                   now: float, can_now: float, tlssc_data: dict | None = None) -> tuple[float, bool]:
     if not self._refresh_enabled():
       self.reset()
       return ACCEL_MAX, False
@@ -244,7 +247,7 @@ class TeslaTlsscController:
 
     data = tlssc_data if tlssc_data is not None else read_tlssc_shm(self.shm_path)
     source_ts = float(data.get("ts", 0.0)) if data else 0.0
-    data_ok = 0.0 < source_ts <= now and now - source_ts <= SHM_STALE_S
+    data_ok = source_ts > 0.0 and -CAN_FUTURE_TOLERANCE_S <= can_now - source_ts <= SHM_STALE_S
     light_now = int(data.get("light", 0)) if data_ok else LIGHT_NONE
     vl_now = int(data.get("vL", 0)) if data_ok else 0
     ctype_now = int(data.get("ctype", 0)) if data_ok else 0

@@ -292,7 +292,8 @@ class CarState(CarStateBase, CarStateExt):
           "ts": cp_ap_party.ts_nanos["DAS_road"]["DAS_stopLineDist"] * 1e-9,
           "sm": int(das_road["DAS_tcStateMachine"]),
           "ctype": int(das_road["DAS_tcControlType"]),
-          "dist": das_road["DAS_stopLineDist"],
+          # Vehicle logs on the supported HW3 Model Y match 1 m/count, while the DBC decodes 0.5 m/count.
+          "dist": das_road["DAS_stopLineDist"] * 2.0,
           "light": int(das_road["DAS_trafficLightColor"]),
           "vL": int(das_road["DAS_tcVisionLight"]),
           "vLn": int(das_road["DAS_tcVisionLine"]),
