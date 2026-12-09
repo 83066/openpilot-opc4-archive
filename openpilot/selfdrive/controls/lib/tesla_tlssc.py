@@ -34,7 +34,8 @@ STOP_BUFFER_M = 2.5             # Target stop 2.5m before stop line
 MAX_DIST_M = 135.0              # Act on traffic lights up to 135m ahead for earlier, gentler braking
 STOP_LINE_DISTANCE_SATURATION_M = 255.0  # Saturated 0xFF at the vehicle's 1 m/count scale
 LATCH_DIST_M = 20.0             # Latch red stop below 20m to bridge head-car blindspot (STOP/NONE)
-CONFIRM_RED_S = 0.25            # Continuous red/yellow confirmation before arming
+CONFIRM_RED_S = 0.25            # Continuous red confirmation before arming
+CONFIRM_YELLOW_S = 0.10         # Fast yellow confirmation (2 frames) for short 3s yellow phase
 CONFIRM_GREEN_S = 0.25          # Continuous green confirmation before releasing stop
 CONFIRM_GREEN_MOVING_S = 0.10
 GREEN_MOVING_MIN_V = 1.5       # m/s
@@ -43,8 +44,9 @@ FAR_DROP_RELEASE_S = 0.60       # Drop unlatched far red after signal disappears
 GAS_OVERRIDE_COOLDOWN_S = 3.5   # Holdoff after driver taps gas to proceed through intersection
 
 A_ONSET = -0.75                 # Start gentle braking earlier when required decel reaches -0.75 m/s^2
-A_YELLOW_MAX_COMFORT = 2.2      # Only stop for yellow if comfortable decel <= 2.2 m/s^2
+A_YELLOW_MAX_COMFORT = 3.0      # Stop for yellow when required decel <= 3.0 m/s^2 (~34.5m @ 50kph)
 A_TLSSC_MIN = -2.4              # Comfortable max TLSSC braking (m/s^2); MPC/E2E retain full emergency braking
+A_TLSSC_URGENT_MIN = -3.0       # Urgent fallback cap when sudden yellow/late red exceeds comfort profile a_min
 A_TLSSC_HOLD = -1.5             # Standstill hold accel when stopped at stop line
 A_TLSSC_FINISH_MAX = -0.35      # Avoid endless creeping once actively braking
 J_TLSSC_COMFORT = 1.2           # m/s^3 comfortable braking onset jerk
@@ -334,10 +336,13 @@ class TeslaTlsscController:
     v_light = int(data.get("vL", 0))
 
     dist_valid = 0.0 <= dist < min(self.brake_profile["max_dist"], STOP_LINE_DISTANCE_SATURATION_M)
-    valid_tl_red_ctx = (ctype == CTYPE_TRAFFIC_LIGHT and v_light == 1 and dist_valid and sm_state in SM_ACTIVE_STATES)
+    valid_tl_red_ctx = (
+      ctype == CTYPE_TRAFFIC_LIGHT and v_light == 1 and dist_valid and
+      sm_state in (*SM_ACTIVE_STATES, SM_CONTINUING)
+    )
     red_now = valid_tl_red_ctx and light == LIGHT_RED
     yellow_stop_dist = (v_ego ** 2) / (2.0 * A_YELLOW_MAX_COMFORT) + STOP_BUFFER_M
-    yellow_now = valid_tl_red_ctx and light == LIGHT_YELLOW and dist >= yellow_stop_dist
+    yellow_now = valid_tl_red_ctx and light == LIGHT_YELLOW and (self.red_active or dist >= yellow_stop_dist)
     green_now = (ctype == CTYPE_TRAFFIC_LIGHT and light == LIGHT_GREEN and (v_light == 1 or sm_state == SM_CONTINUING))
 
     held = self.red_latched or self.braking
@@ -370,7 +375,8 @@ class TeslaTlsscController:
       self.red_confirm_s += self.dt
       self.lost_s = 0.0
       self.last_dist = dist
-      if self.red_confirm_s >= CONFIRM_RED_S:
+      confirm_needed = CONFIRM_YELLOW_S if yellow_now else CONFIRM_RED_S
+      if self.red_confirm_s >= confirm_needed:
         self.red_active = True
       if self.red_active and dist <= LATCH_DIST_M:
         self.red_latched = True
@@ -421,8 +427,9 @@ class TeslaTlsscController:
       self.braking = True
       self.last_accel = min(a_prev, 0.0) if not reset_state else min(cs.aEgo, 0.0)
 
-    a_raw = float(np.clip(a_req * 1.05, self.brake_profile["a_min"], A_TLSSC_FINISH_MAX))
-    j_down = self.brake_profile["j_urgent"] if a_req < -2.0 else self.brake_profile["j_comfort"]
+    a_floor = min(self.brake_profile["a_min"], A_TLSSC_URGENT_MIN) if a_req < self.brake_profile["a_min"] else self.brake_profile["a_min"]
+    a_raw = float(np.clip(a_req * 1.05, a_floor, A_TLSSC_FINISH_MAX))
+    j_down = self.brake_profile["j_urgent"] if a_req < max(-2.0, self.brake_profile["a_min"]) else self.brake_profile["j_comfort"]
     a_cmd = float(np.clip(a_raw, self.last_accel - j_down * self.dt, self.last_accel + J_TLSSC_RELEASE * self.dt))
     self.last_accel = a_cmd
     should_stop = (v_ego < 1.0 and d_eff <= 3.0)

@@ -181,6 +181,59 @@ class TestTrafficLightCAN(unittest.TestCase):
         self.assertEqual(controller.update(sm, 0.0, 0.0, False, now=now, tlssc_data=dark), (ACCEL_MAX, False))
         self.assertEqual(controller.launch_assist(0.0, 0.08)[0], source_age == 0.0)
 
+  def test_continuing_yellow_arms_fast_and_escalates_urgent_braking(self):
+    controller, sm, data = self.make_planner()
+    controller.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[0]  # 柔和: a_min = -1.75
+    v = 50.0 / 3.6
+    dist = 47.0
+    min_accel = 0.0
+    # Replay seg 16: GREEN -> YELLOW while Tesla keeps sm=6 (SM_CONTINUING)
+    for tick in range(1, 140):
+      now = 100.0 + tick * 0.05
+      yellow = {**data, "ts": now, "sm": 6, "ctype": 3, "light": 3, "vL": 1, "dist": max(dist, 0.0)}
+      accel, stop = controller.update(sm, v, 0.0, False, now=now, tlssc_data=yellow)
+      if tick == 2:
+        self.assertTrue(controller.red_active)
+        self.assertLess(accel, 0.0)
+      if accel < ACCEL_MAX:
+        min_accel = min(min_accel, accel)
+        v = max(0.0, v + accel * 0.05)
+      dist = max(0.0, dist - v * 0.05)
+      if stop and v == 0.0:
+        break
+    self.assertEqual(v, 0.0)
+    self.assertGreaterEqual(dist, 1.0)
+    self.assertLess(min_accel, controller.brake_profile["a_min"])
+    self.assertGreaterEqual(min_accel, tesla_tlssc.A_TLSSC_URGENT_MIN - 1e-6)
+
+  def test_too_close_yellow_proceeds_and_early_red_stays_gentle(self):
+    controller, sm, data = self.make_planner()
+    controller.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[0]
+    v = 50.0 / 3.6
+    # Yellow at 25 m @ 50 kph (< 34.65 m) should not slam brakes
+    for tick in range(1, 6):
+      now = 100.0 + tick * 0.05
+      yellow = {**data, "ts": now, "sm": 6, "ctype": 3, "light": 3, "vL": 1, "dist": 25.0}
+      self.assertEqual(controller.update(sm, v, 0.0, False, now=now, tlssc_data=yellow), (ACCEL_MAX, False))
+    self.assertFalse(controller.red_active)
+
+    # Normal early red at 110 m @ 50 kph stays within gentle -1.75 m/s^2 cap
+    controller2, sm2, data2 = self.make_planner()
+    controller2.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[0]
+    v2, dist2, min_accel2 = v, 110.0, 0.0
+    for tick in range(1, 300):
+      now = 100.0 + tick * 0.05
+      red = {**data2, "ts": now, "sm": 4, "ctype": 3, "light": 1, "vL": 1, "dist": max(dist2, 0.0)}
+      accel, stop = controller2.update(sm2, v2, 0.0, False, now=now, tlssc_data=red)
+      if accel < ACCEL_MAX:
+        min_accel2 = min(min_accel2, accel)
+        v2 = max(0.0, v2 + accel * 0.05)
+      dist2 = max(0.0, dist2 - v2 * 0.05)
+      if stop and v2 == 0.0:
+        break
+    self.assertEqual(v2, 0.0)
+    self.assertGreaterEqual(min_accel2, controller2.brake_profile["a_min"] - 1e-6)
+
 
 class TestForwardAvoidanceRadar(unittest.TestCase):
   def test_missing_invalid_timed_out_and_slow_radar_use_vision_fallback(self):
