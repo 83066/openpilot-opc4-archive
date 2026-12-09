@@ -125,7 +125,8 @@ class ControlsLateralZP:
       self.lane_change_smoothing.reset()
       self.side_avoid.reset()
       return new_desired_curvature
-    new_desired_curvature = self.side_avoid.update(sm['carState'], sm['modelV2'], lat_active, new_desired_curvature)
+    _rs = sm['radarState'] if 'radarState' in sm.data else None
+    new_desired_curvature = self.side_avoid.update(sm['carState'], sm['modelV2'], lat_active, new_desired_curvature, radar_state=_rs)
     jerk_factor = self.lane_change_smoothing.update(sm['carState'], sm['modelV2'], lat_active, new_desired_curvature, prev_desired_curvature)
     return clip_curvature_rate(v_ego, prev_desired_curvature, new_desired_curvature, jerk_factor)
 
