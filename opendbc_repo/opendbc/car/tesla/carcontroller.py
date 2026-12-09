@@ -14,6 +14,9 @@ from opendbc.sunnypilot.car.tesla.coop_steering import CoopSteeringCarController
 from opendbc.car.tesla.angle_coop_steering import TeslaAngleCoopController
 
 
+TESLA_CONTROL_CONFIG = "/data/tesla_custom_config.json"
+
+
 def get_safety_CP():
   # We use the TESLA_MODEL_Y platform for lateral limiting to match safety
   # A Model 3 at 40 m/s using the Model Y limits sees a <0.3% difference in max angle (from curvature factor)
@@ -35,6 +38,8 @@ class CarController(CarControllerBase, CoopSteeringCarController):
     self.angle_coop = TeslaAngleCoopController()
     self._blinker_pause_enabled = True
     self._blinker_lat_paused = False
+    self._control_config_revision = None
+    self._control_config_seen = False
     self._lat_only_mode = False
 
     # Scheme A atomic bus ownership tracking
@@ -48,10 +53,41 @@ class CarController(CarControllerBase, CoopSteeringCarController):
     self.last_eac_frame = -10
     self.last_long_frame = -4
 
+  def _read_lat_only_mode(self) -> bool:
+    try:
+      stat = os.stat(TESLA_CONTROL_CONFIG)
+    except FileNotFoundError:
+      # Older installs without a configuration retain the default full-control mode.
+      self._control_config_revision = None
+      self._lat_only_mode = self._control_config_seen
+      return self._lat_only_mode
+    except OSError:
+      self._control_config_seen = True
+      self._control_config_revision = None
+      self._lat_only_mode = True
+      return self._lat_only_mode
+
+    self._control_config_seen = True
+    revision = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+    if revision != self._control_config_revision:
+      try:
+        with open(TESLA_CONTROL_CONFIG, "r", encoding="utf-8") as config:
+          values = json.load(config)
+        mode = values.get("control_mode", 0) if isinstance(values, dict) else None
+        self._lat_only_mode = mode not in (0, "0")
+        self._control_config_revision = revision
+      except (OSError, ValueError):
+        # Retry on the next update and keep longitudinal actuation suppressed meanwhile.
+        self._control_config_revision = None
+        self._lat_only_mode = True
+    return self._lat_only_mode
+
   def update(self, CC, CC_SP, CS, now_nanos):
     CoopSteeringCarController.update(self, self.CP_SP)
     actuators = CC.actuators
     can_sends = []
+    lat_only_mode = self._read_lat_only_mode()
+    op_longitudinal = self.CP.openpilotLongitudinalControl and not lat_only_mode
 
     # Tesla EPS enforces disabling steering on heavy lateral override force.
     # When enabling in a tight curve, we wait until user reduces steering force to start steering.
@@ -62,11 +98,6 @@ class CarController(CarControllerBase, CoopSteeringCarController):
           self._blinker_pause_enabled = _f.read().strip().lower() in ("1", "true", "on", "yes")
       except OSError:
         self._blinker_pause_enabled = True
-      try:
-        with open("/data/tesla_custom_config.json", "r", encoding="utf-8") as _cf:
-          self._lat_only_mode = int(json.load(_cf).get("control_mode", 0)) == 1
-      except (OSError, ValueError, TypeError):
-        self._lat_only_mode = False
     _one_blinker = CS.out.leftBlinker != CS.out.rightBlinker
     _v_kph = CS.out.vEgo * 3.6
     if not self._blinker_pause_enabled or not _one_blinker or (self.coexist and not self.op_owned_prev and not self._blinker_lat_paused):
@@ -83,7 +114,7 @@ class CarController(CarControllerBase, CoopSteeringCarController):
 
     if self.coexist:
       stock_in_control = CS.autopark or CS.out.stockLkas
-      op_want_control = (CC.latActive or CC.longActive or CC.enabled) and not stock_in_control
+      op_want_control = (CC.latActive or (op_longitudinal and CC.longActive) or CC.enabled) and not stock_in_control
 
       if op_want_control:
         entering_op = not self.op_owned_prev
@@ -117,10 +148,9 @@ class CarController(CarControllerBase, CoopSteeringCarController):
 
         if self.CP.openpilotLongitudinalControl:
           if entering_op or (self.frame - self.last_long_frame >= 4):
-            lat_only_active = self._lat_only_mode and (bool(CC_SP.mads.available) if CC_SP is not None else False)
-            if lat_only_active:
+            if lat_only_mode:
               # Native physical one-pedal 混控: silently cancel DI ACC -> STANDBY, then hold zero-actuation idle
-              state = 13 if CS.out.cruiseState.enabled else 4
+              state = 13 if CC.cruiseControl.cancel or CS.out.cruiseState.enabled else 4
               accel = 0.0
               long_active_cmd = False
             else:
@@ -188,9 +218,8 @@ class CarController(CarControllerBase, CoopSteeringCarController):
             self.last_long_frame = self.frame
         self.long_standby_prev = want_long_standby
 
-      _lat_only_now = self._lat_only_mode and (bool(CC_SP.mads.available) if CC_SP is not None else False)
       self.op_owned_prev = op_want_control and (
-        lat_active or self._blinker_lat_paused or (not _lat_only_now and CC.longActive) or (self.op_owned_prev and CC.enabled)
+        lat_active or self._blinker_lat_paused or (op_longitudinal and CC.longActive) or (self.op_owned_prev and CC.enabled)
       )
     else:
       if self.frame % 2 == 0:
@@ -205,7 +234,7 @@ class CarController(CarControllerBase, CoopSteeringCarController):
         can_sends.append(self.tesla_can.create_steering_allowed())
 
       # Longitudinal control
-      if self.CP.openpilotLongitudinalControl:
+      if op_longitudinal:
         if self.frame % 4 == 0:
           state = 13 if CC.cruiseControl.cancel else 4  # 4=ACC_ON, 13=ACC_CANCEL_GENERIC_SILENT
           accel = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
@@ -213,7 +242,7 @@ class CarController(CarControllerBase, CoopSteeringCarController):
           can_sends.append(self.tesla_can.create_longitudinal_command(state, accel, cntr, CS.out.vEgo, CC.longActive))
 
       else:
-        # Increment counter so cancel is prioritized even without openpilot longitudinal
+        # Preserve the explicit driver cancel without active longitudinal control.
         if CC.cruiseControl.cancel:
           cntr = (CS.das_control["DAS_controlCounter"] + 1) % 8
           can_sends.append(self.tesla_can.create_longitudinal_command(13, 0, cntr, CS.out.vEgo, False))
