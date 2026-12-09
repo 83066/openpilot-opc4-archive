@@ -102,9 +102,9 @@ class CarController(CarControllerBase, CoopSteeringCarController):
     _v_kph = CS.out.vEgo * 3.6
     if not self._blinker_pause_enabled or not _one_blinker or (self.coexist and not self.op_owned_prev and not self._blinker_lat_paused):
       self._blinker_lat_paused = False
-    elif not self._blinker_lat_paused and _v_kph < 30.0:
+    elif not self._blinker_lat_paused and _v_kph < 15.0:
       self._blinker_lat_paused = True
-    elif self._blinker_lat_paused and _v_kph >= 32.0:
+    elif self._blinker_lat_paused and _v_kph >= 17.0:
       self._blinker_lat_paused = False
     # Tesla angle signals are filtered - block lateral engagement on high steering rate
     # (> 40 deg/s) to avoid commanding a lagging angle on entry.

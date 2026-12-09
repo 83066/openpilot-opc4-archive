@@ -259,18 +259,16 @@ def set_cem_enabled(enabled: bool, path: str = CEM_FLAG_PATH) -> None:
 
 
 def set_control_mode(mode: int, path: str = CONFIG_PATH) -> dict[str, int]:
-  """Switch between 0=全控 (Mads=False) and 1=混控 (Mads=True, DISENGAGE on brake, 100% native Tesla one-pedal)."""
+  """Switch between 0=全控 and 1=混控 (100% native Tesla one-pedal + OP lateral).
+  Keep Mads=True in both modes so 全控 <-> 混控 hot-switches in 1s without offroad/reboot."""
   cfg = set_level("control_mode", mode, path)
   try:
     from openpilot.common.params import Params
     p = Params()
-    if cfg["control_mode"] == 1:
-      p.put_bool("Mads", True)
-      p.put("MadsSteeringMode", 2)  # DISENGAGE lateral on mechanical brake (Scheme A)
-      p.put_bool("MadsUnifiedEngagementMode", True)
-      p.put("TeslaMadsScreenButton", 2)  # 4-finger screen tap toggles MADS directly
-    else:
-      p.put_bool("Mads", False)
+    p.put_bool("Mads", True)
+    p.put("MadsSteeringMode", 2)  # DISENGAGE lateral on mechanical brake (Scheme A)
+    p.put_bool("MadsUnifiedEngagementMode", True)
+    p.put("TeslaMadsScreenButton", 2)  # 4-finger screen tap toggles MADS directly
   except Exception:
     pass
   return cfg

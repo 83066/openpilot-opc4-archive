@@ -9,7 +9,7 @@ LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
-LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
+LANE_CHANGE_SPEED_MIN = 15.0 * CV.KPH_TO_MS  # 15 km/h: allows city pull-away lane change around slow lead
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
 
@@ -30,6 +30,7 @@ class DesireHelper:
     self.lane_change_direction = LaneChangeDirection.none
     self.lane_change_timer = 0.0
     self.prev_one_blinker = False
+    self.prev_below_lane_change_speed = True
     self.prev_steering_pressed = False
     self.steering_pressed = False
     self.desire = log.Desire.none
@@ -75,7 +76,8 @@ class DesireHelper:
       self._bsm_abort_frames = 0
       self._bsm_aborted_lock = False
     else:
-      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
+      blinker_trigger = (not self.prev_one_blinker) or self.prev_below_lane_change_speed
+      if self.lane_change_state == LaneChangeState.off and one_blinker and blinker_trigger and not below_lane_change_speed:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
         self._bsm_abort_frames = 0
@@ -162,6 +164,7 @@ class DesireHelper:
             self.lane_change_direction = LaneChangeDirection.none
 
     self.prev_one_blinker = one_blinker and lateral_active
+    self.prev_below_lane_change_speed = below_lane_change_speed
 
     if self.lane_turn_direction != TurnDirection.none:
       self.desire = TURN_DESIRES[self.lane_turn_direction]

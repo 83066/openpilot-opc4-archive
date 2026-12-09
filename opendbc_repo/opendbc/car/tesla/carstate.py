@@ -257,13 +257,13 @@ class CarState(CarStateBase, CarStateExt):
 
     CarStateExt.update(self, ret, ret_sp, can_parsers)
 
-    # In native physical one-pedal 混控 (pure MADS lateral active, DI cruise already STANDBY),
-    # pushing right stalk UP (UP_1/UP_2) exits MADS immediately via ButtonType.lkas.
-    # Never emits on stalk-up when MADS is inactive, so stalk-up can never accidentally turn MADS ON.
+    # Pushing right stalk UP (UP_1/UP_2) exits MADS lateral immediately via ButtonType.lkas
+    # in both 全控 (alongside DI cruise cancel) and 混控 (pure MADS).
+    # Never emits on stalk-up when OP steering is inactive, so stalk-up can never accidentally turn MADS ON.
     if self.coexist:
       _stalk_up = stalk_status in (1, 2)
       _stalk_up_events = []
-      if _stalk_up and not self.stalk_up_prev and op_steering_active and not cruise_enabled and not stock_active:
+      if _stalk_up and not self.stalk_up_prev and op_steering_active and not stock_active:
         self.stalk_up_mads_exit = True
         _stalk_up_events.append(structs.CarState.ButtonEvent(pressed=True, type=ButtonType.lkas))
       elif not _stalk_up and self.stalk_up_mads_exit:

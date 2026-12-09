@@ -50,7 +50,7 @@ class TeslaCustomLayoutMici(NavScroller):
       "OP控制模式",
       CONTROL_MODE_LABELS,
       select_callback=self._on_control_mode_select,
-      description="全控：OP 同时控制横纵向（默认）\n混控：100% 特斯拉原厂物理单踏板 + OP 控方向，踩刹车或掰方向盘即退出（需驻车切档/重启生效）。",
+      description="全控：OP 同时控制横纵向（默认）\n混控：100% 特斯拉原厂物理单踏板 + OP 控方向，踩刹车/上拨拨杆/掰方向盘即退（全控 ↔ 混控 1 秒热切换，无需重启）。",
     )
     self._tlssc_toggle = BigToggle(
       "红绿灯辅助",
@@ -110,7 +110,7 @@ class TeslaCustomLayoutMici(NavScroller):
       "低速打灯让权",
       initial_state=get_blinker_pause_lat_enabled(),
       toggle_callback=set_blinker_pause_lat_enabled,
-      description="城区低速（<30 km/h）打转向灯时自动松开横向转向方便自己拐弯，不断开 OP，灭灯后平滑接管。\n修改后 1 秒内生效。",
+      description="城区极低速（<15 km/h）打转向灯拐弯/掉头时自动松开横向转向，≥15 km/h 打灯正常触发自动变道。",
     )
     self._cem_toggle = BigToggle(
       "高速CEM兜底",
