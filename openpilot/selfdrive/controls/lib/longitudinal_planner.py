@@ -10,7 +10,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.tesla_custom_config import GAS_COAST_PROFILES, load_config as load_custom_config
-from openpilot.selfdrive.controls.lib.tesla_tlssc import TeslaTlsscController
+from openpilot.selfdrive.controls.lib.tesla_tlssc import LAUNCH_E2E_ABORT, TeslaTlsscController
 from openpilot.selfdrive.controls.lib.tesla_drive_assist import AutoPersonalityController, ConditionalExperimentalController, CutinPreDecelController, HybridLatOnlyController, TeslaSpeedLimitAssist
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
@@ -199,14 +199,22 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     a_tlssc, should_stop_tlssc = self.tesla_tlssc.update(sm, v_ego, a_prev, reset_state)
+    _lead_one = sm['radarState'].leadOne
+    model_action = sm['modelV2'].action
+    allow_rolling_launch = (
+      sm.all_checks(['radarState', 'modelV2']) and not _lead_one.present
+      and not (model_action.shouldStop or output_should_stop_e2e)
+      and model_action.desiredAcceleration > LAUNCH_E2E_ABORT
+    )
     # Green-light launch assist: lift the e2e candidate out of its ~+0.1 m/s^2 standstill dither so longcontrol
     # leaves 'stopping'. MPC (lead) and cruise still bind through min(); a hard e2e brake aborts the assist.
-    launch_active, a_launch = self.tesla_tlssc.launch_assist(v_ego, output_a_target_e2e)
+    launch_active, a_launch = self.tesla_tlssc.launch_assist(v_ego, output_a_target_e2e, allow_rolling=allow_rolling_launch)
+    standstill_launch_active = launch_active and not self.tesla_tlssc.launch_rolling
     if launch_active:
       output_a_target_e2e = max(output_a_target_e2e, a_launch)
+    if standstill_launch_active:
       output_should_stop_e2e = False
 
-    _lead_one = sm['radarState'].leadOne
     _use_e2e = self.tesla_cem.should_use_e2e(
       v_ego=v_ego,
       curve_offset=curve_offset,
@@ -237,7 +245,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     else:
       output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
       self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
-    if launch_active:
+    if standstill_launch_active:
       # Only a real stop request (final target still below should_stop()'s threshold, e.g. lead MPC) keeps it stopped
       self.output_should_stop = should_stop(v_ego, output_a_target)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)

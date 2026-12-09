@@ -95,6 +95,92 @@ class TestTrafficLightCAN(unittest.TestCase):
     controller.update(sm, 0.0, 0.0, False, now=101.15, tlssc_data=data)
     self.assertFalse(controller.launch_assist(0.0, 0.1)[0])
 
+  def latch_red(self, controller, sm, data, v_ego):
+    for tick in range(5):
+      controller.update(sm, v_ego, 0.0, False, now=100.0 + tick * 0.05, tlssc_data=data)
+    self.assertTrue(controller.red_latched)
+
+  def test_first_moving_green_releases_braking_before_confirmation(self):
+    controller, sm, red = self.make_planner()
+    self.latch_red(controller, sm, red, 2.0)
+    green = {**red, "ts": 100.25, "light": 2}
+    self.assertEqual(controller.update(sm, 2.0, 0.0, False, now=100.25, tlssc_data=green), (ACCEL_MAX, False))
+    self.assertTrue(controller.red_latched)
+    self.assertFalse(controller.launch_assist(2.0, 0.08)[0])
+    self.assertEqual(controller.update(sm, 2.0, 0.0, False, now=100.30, tlssc_data=green), (ACCEL_MAX, False))
+    self.assertFalse(controller.red_latched)
+
+  def test_reappearing_red_restores_braking_and_stopped_green_still_debounces(self):
+    controller, sm, red = self.make_planner()
+    self.latch_red(controller, sm, red, 2.0)
+    green = {**red, "ts": 100.25, "light": 2}
+    controller.update(sm, 2.0, 0.0, False, now=100.25, tlssc_data=green)
+    accel, stop = controller.update(sm, 0.0, 0.0, False, now=100.30, tlssc_data={**red, "ts": 100.30})
+    self.assertLess(accel, 0.0)
+    self.assertTrue(stop)
+    green["ts"] = 100.35
+    for tick in range(4):
+      accel, stop = controller.update(sm, 0.0, 0.0, False, now=100.35 + tick * 0.05, tlssc_data=green)
+      self.assertLess(accel, 0.0)
+      self.assertTrue(stop)
+    self.assertEqual(controller.update(sm, 0.0, 0.0, False, now=100.55, tlssc_data=green), (ACCEL_MAX, False))
+
+  def test_nearby_continuing_releases_latch_but_dark_stop_and_front_car_do_not(self):
+    controller, sm, red = self.make_planner()
+    self.latch_red(controller, sm, red, 0.0)
+    sm["radarState"] = SimpleNamespace(leadOne=SimpleNamespace(present=True, vLead=5.0, aLeadK=1.0, dRel=18.0))
+    dark = {**red, "ts": 100.25, "ctype": 2, "vL": 0, "light": 0}
+    self.assertTrue(controller.update(sm, 0.0, 0.0, False, now=100.25, tlssc_data=dark)[1])
+    continuing = {**dark, "ts": 100.30, "sm": 6}
+    self.assertTrue(controller.update(sm, 0.0, 0.0, False, now=100.30, tlssc_data={**continuing, "light": 1})[1])
+    self.assertEqual(controller.update(sm, 0.0, 0.0, False, now=100.35, tlssc_data=continuing), (ACCEL_MAX, False))
+    self.assertFalse(controller.red_latched)
+
+  def test_rolling_green_coasts_only_with_prior_red_and_no_stop_conflict(self):
+    speed = 15.0 / 3.6
+    for prior_red, allow_rolling, model_accel, expected in (
+      (True, True, -0.4, True),
+      (True, False, -0.4, False),
+      (True, True, -0.6, False),
+      (False, True, -0.4, False),
+    ):
+      with self.subTest(prior_red=prior_red, allow_rolling=allow_rolling, model_accel=model_accel):
+        controller, sm, red = self.make_planner()
+        if prior_red:
+          self.latch_red(controller, sm, red, speed)
+        green = {**red, "ts": 100.25, "light": 2}
+        controller.update(sm, speed, 0.0, False, now=100.25, tlssc_data=green)
+        controller.update(sm, speed, 0.0, False, now=100.30, tlssc_data=green)
+        self.assertEqual(controller.launch_assist(speed, model_accel, allow_rolling=allow_rolling), (expected, 0.0))
+        if expected:
+          self.assertFalse(controller.launch_assist(18.0 / 3.6, model_accel, allow_rolling=True)[0])
+
+  def test_rolling_green_ends_on_signal_loss_or_after_one_second(self):
+    speed = 15.0 / 3.6
+    for signal_lost in (True, False):
+      with self.subTest(signal_lost=signal_lost):
+        controller, sm, red = self.make_planner()
+        self.latch_red(controller, sm, red, speed)
+        green = {**red, "ts": 100.25, "light": 2}
+        controller.update(sm, speed, 0.0, False, now=100.25, tlssc_data=green)
+        controller.update(sm, speed, 0.0, False, now=100.30, tlssc_data=green)
+        self.assertTrue(controller.launch_assist(speed, -0.4, allow_rolling=True)[0])
+        now = 100.35 if signal_lost else 101.35
+        sample = {**green, "ts": now, "light": 0 if signal_lost else 2}
+        controller.update(sm, speed, 0.0, False, now=now, tlssc_data=sample)
+        self.assertFalse(controller.launch_assist(speed, -0.4, allow_rolling=True)[0])
+
+  def test_pedal_override_in_dark_stop_requires_fresh_signal_for_launch_assist(self):
+    for source_age in (0.0, 1.2):
+      with self.subTest(source_age=source_age):
+        controller, sm, red = self.make_planner()
+        self.latch_red(controller, sm, red, 0.0)
+        now = 101.25
+        dark = {**red, "ts": now - source_age, "ctype": 2, "light": 0, "vL": 0}
+        sm["carState"].gasPressed = True
+        self.assertEqual(controller.update(sm, 0.0, 0.0, False, now=now, tlssc_data=dark), (ACCEL_MAX, False))
+        self.assertEqual(controller.launch_assist(0.0, 0.08)[0], source_age == 0.0)
+
 
 class TestForwardAvoidanceRadar(unittest.TestCase):
   def test_missing_invalid_timed_out_and_slow_radar_use_vision_fallback(self):

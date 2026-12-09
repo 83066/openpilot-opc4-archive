@@ -36,6 +36,9 @@ STOP_LINE_DISTANCE_SATURATION_M = 255.0  # Saturated 0xFF at the vehicle's 1 m/c
 LATCH_DIST_M = 20.0             # Latch red stop below 20m to bridge head-car blindspot (STOP/NONE)
 CONFIRM_RED_S = 0.25            # Continuous red/yellow confirmation before arming
 CONFIRM_GREEN_S = 0.25          # Continuous green confirmation before releasing stop
+CONFIRM_GREEN_MOVING_S = 0.10
+GREEN_MOVING_MIN_V = 1.5       # m/s
+CONTINUING_MAX_DIST_M = 12.0
 FAR_DROP_RELEASE_S = 0.60       # Drop unlatched far red after signal disappears
 GAS_OVERRIDE_COOLDOWN_S = 3.5   # Holdoff after driver taps gas to proceed through intersection
 
@@ -62,6 +65,7 @@ CAN_FUTURE_TOLERANCE_S = 0.05   # Source frame can arrive just after this cycle 
 # Once Tesla confirms GREEN (or the driver taps the gas), lift the e2e candidate to a gentle launch ramp until
 # walking pace is passed. MPC (lead) and cruise candidates still bind via min(); a hard e2e brake aborts it.
 LAUNCH_WINDOW_S = 6.0           # max assist duration after trigger
+ROLLING_GREEN_WINDOW_S = 1.0   # brief coast assist after a confirmed red-to-green transition
 LAUNCH_END_V = 18.0 / 3.6       # stop assisting above 18 kph (model has clearly taken over)
 LAUNCH_TRIGGER_MAX_V = 10.0 / 3.6  # only trigger from (near) standstill / crawling
 LAUNCH_GREEN_MAX_DIST_M = 40.0  # green trigger only when the light is right at us
@@ -137,19 +141,21 @@ class TeslaTlsscController:
     self.launch_accel = 0.0
     self.launch_active = False
     self.launch_from_signal = False
+    self.launch_rolling = False
     self.launch_armed = True     # one green-trigger per stop; re-armed once the car moves off
     self.tl_red_visible = False
     self.engaged = False
     self.now = 0.0
 
-  def _start_launch(self, now: float, *, from_signal: bool = False) -> None:
+  def _start_launch(self, now: float, *, from_signal: bool = False, rolling: bool = False) -> None:
     if not self.launch_active:
       self.launch_accel = self.launch_profile["a_start"]
       self._ui_chime_seq += 1
     self.launch_active = True
     self.launch_from_signal = from_signal
+    self.launch_rolling = rolling
     self.launch_armed = False
-    self.launch_until = now + LAUNCH_WINDOW_S
+    self.launch_until = now + (ROLLING_GREEN_WINDOW_S if rolling else LAUNCH_WINDOW_S)
 
   def _publish_ui_state(self, now: float, should_stop: bool) -> None:
     if self.launch_active:
@@ -185,15 +191,18 @@ class TeslaTlsscController:
     except OSError:
       pass
 
-  def launch_assist(self, v_ego: float, a_e2e: float) -> tuple[bool, float]:
+  def launch_assist(self, v_ego: float, a_e2e: float, *, allow_rolling: bool = False) -> tuple[bool, float]:
     """Called by the planner after update(): (active, launch accel floor for the e2e candidate)."""
     if not self.launch_active:
       return False, 0.0
     if (not self.engaged or self.now >= self.launch_until or v_ego >= LAUNCH_END_V or
-        a_e2e <= LAUNCH_E2E_ABORT or self.tl_red_visible or self.highway_suppressed):
+        a_e2e <= LAUNCH_E2E_ABORT or self.tl_red_visible or self.highway_suppressed or
+        (self.launch_rolling and not allow_rolling)):
       self.launch_active = False
       self.launch_accel = 0.0
       return False, 0.0
+    if self.launch_rolling:
+      return True, 0.0
     self.launch_accel = min(self.launch_profile["a_max"], self.launch_accel + self.launch_profile["jerk"] * self.dt)
     return True, self.launch_accel
 
@@ -258,7 +267,9 @@ class TeslaTlsscController:
       # Only treat a gas tap as a TLSSC "go" confirmation when TLSSC was actively holding/braking for a red light,
       # so manual gas taps without a traffic-light stop never trigger spurious launch acceleration.
       had_tl_stop = self.red_latched or self.braking
-      if had_tl_stop and v_ego < LAUNCH_TRIGGER_MAX_V and not self.tl_red_visible:
+      if self.launch_rolling:
+        self.launch_active = False
+      if data_ok and had_tl_stop and v_ego < LAUNCH_TRIGGER_MAX_V and not self.tl_red_visible:
         self._start_launch(now)
       self._clear_stop()
       self.gas_override_until = now + GAS_OVERRIDE_COOLDOWN_S
@@ -323,15 +334,27 @@ class TeslaTlsscController:
     yellow_now = valid_tl_red_ctx and light == LIGHT_YELLOW and dist >= yellow_stop_dist
     green_now = (ctype == CTYPE_TRAFFIC_LIGHT and light == LIGHT_GREEN and (v_light == 1 or sm_state == SM_CONTINUING))
 
-    # 3. Conservative green release (+ launch assist from a standstill at the light)
-    if green_now:
+    held = self.red_latched or self.braking
+    continuing_now = (sm_state == SM_CONTINUING and light in (LIGHT_NONE, LIGHT_GREEN) and
+                      ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid and dist < CONTINUING_MAX_DIST_M)
+    continuing_release = held and continuing_now
+    if self.launch_rolling and not (green_now or continuing_now):
+      self.launch_active = False
+
+    # A moving vehicle drops only the TLSSC constraint on the first valid green.
+    if green_now or continuing_release:
       self.green_confirm_s += self.dt
       self.red_confirm_s = 0.0
-      if self.green_confirm_s >= CONFIRM_GREEN_S:
-        held = self.red_latched or self.braking
-        if v_ego < LAUNCH_TRIGGER_MAX_V and dist_valid and dist < LAUNCH_GREEN_MAX_DIST_M and (held or self.launch_armed):
-          self._start_launch(now, from_signal=True)
+      moving = v_ego >= GREEN_MOVING_MIN_V
+      confirm_time = CONFIRM_GREEN_MOVING_S if moving else CONFIRM_GREEN_S
+      if continuing_release or self.green_confirm_s >= confirm_time:
+        rolling_launch = held and LAUNCH_TRIGGER_MAX_V <= v_ego < LAUNCH_END_V
+        standstill_launch = v_ego < LAUNCH_TRIGGER_MAX_V and (held or self.launch_armed)
+        if dist_valid and dist < LAUNCH_GREEN_MAX_DIST_M and (rolling_launch or standstill_launch):
+          self._start_launch(now, from_signal=True, rolling=rolling_launch)
         self._clear_stop()
+        return ACCEL_MAX, False
+      if moving:
         return ACCEL_MAX, False
     else:
       self.green_confirm_s = 0.0
