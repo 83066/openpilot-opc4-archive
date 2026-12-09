@@ -92,7 +92,7 @@ class Chestnut:
 
 ThermalBand = namedtuple("ThermalBand", ['min_temp', 'max_temp'])
 HardwareState = namedtuple("HardwareState", ['network_type', 'network_info', 'network_strength', 'network_stats',
-                                             'network_metered', 'modem_temps', 'usb_state'])
+                                             'network_metered', 'modem_temps'])
 
 # List of thermal bands. We will stay within this region as long as we are within the bounds.
 # When exiting the bounds, we'll jump to the lower or higher band. Bands are ordered in the dict.
@@ -157,51 +157,60 @@ def touch_thread(end_event):
       time.sleep(DT_HW)
 
 
-def hw_state_thread(end_event, hw_queue):
-  """Handles non critical hardware state, and sends over queue"""
-  count = 0
+def network_state_thread(end_event, hw_queue):
+  """Collect network and modem diagnostics independently of USB hotplug."""
   prev_hw_state = None
-  prev_usb_topology = set()
 
   while not end_event.is_set():
-    usb_topology = get_usb_topology()
-    usb_changed = usb_topology != prev_usb_topology
+    try:
+      network_type = HARDWARE.get_network_type()
+      modem_temps = HARDWARE.get_modem_temperatures()
+      if len(modem_temps) == 0 and prev_hw_state is not None:
+        modem_temps = prev_hw_state.modem_temps
 
-    # these are expensive calls. update every 10s or when USB devices change
-    if (count % int(10. / DT_HW)) == 0 or usb_changed:
-      prev_usb_topology = usb_topology
+      tx, rx = HARDWARE.get_modem_data_usage()
+      hw_state = HardwareState(
+        network_type=network_type,
+        network_info=HARDWARE.get_network_info(),
+        network_strength=HARDWARE.get_network_strength(network_type),
+        network_stats={'wwanTx': tx, 'wwanRx': rx},
+        network_metered=HARDWARE.get_network_metered(network_type),
+        modem_temps=modem_temps,
+      )
       try:
-        network_type = HARDWARE.get_network_type()
-        modem_temps = HARDWARE.get_modem_temperatures()
-        if len(modem_temps) == 0 and prev_hw_state is not None:
-          modem_temps = prev_hw_state.modem_temps
+        hw_queue.put_nowait(hw_state)
+      except queue.Full:
+        pass
+      prev_hw_state = hw_state
+    except Exception:
+      cloudlog.exception("Error getting network state")
 
-        tx, rx = HARDWARE.get_modem_data_usage()
+    end_event.wait(10.0)
 
-        hw_state = HardwareState(
-          network_type=network_type,
-          network_info=HARDWARE.get_network_info(),
-          network_strength=HARDWARE.get_network_strength(network_type),
-          network_stats={'wwanTx': tx, 'wwanRx': rx},
-          network_metered=HARDWARE.get_network_metered(network_type),
-          modem_temps=modem_temps,
-          usb_state=get_usb_state(),
-        )
 
+def usb_state_thread(end_event, usb_queue):
+  prev_usb_topology = None
+  next_refresh = 0.0
+  while not end_event.is_set():
+    now = time.monotonic()
+    usb_topology = get_usb_topology()
+    if usb_topology != prev_usb_topology or now >= next_refresh:
+      try:
+        usb_state = get_usb_state()
+        # One producer and a one-item queue: replace any snapshot the consumer has yet to read.
         try:
-          hw_queue.put_nowait(hw_state)
-        except queue.Full:
+          usb_queue.get_nowait()
+        except queue.Empty:
           pass
-
-        prev_hw_state = hw_state
+        usb_queue.put_nowait(usb_state)
+        prev_usb_topology = usb_topology
+        next_refresh = now + 10.0
       except Exception:
-        cloudlog.exception("Error getting hardware state")
-
-    count += 1
-    time.sleep(DT_HW)
+        cloudlog.exception("Error getting USB state")
+    end_event.wait(DT_HW)
 
 
-def hardware_thread(end_event, hw_queue) -> None:
+def hardware_thread(end_event, hw_queue, usb_queue) -> None:
   system_stats = LinuxSystemStats() if sys.platform == "linux" else None
   pm = messaging.PubMaster(['deviceState'])
   sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState"], poll="pandaStates")
@@ -229,8 +238,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     network_strength=NetworkStrength.unknown,
     network_stats={'wwanTx': -1, 'wwanRx': -1},
     modem_temps=[],
-    usb_state=get_usb_state(),
   )
+  usb_state = get_usb_state()
 
   all_temp_filter = FirstOrderFilter(0., TEMP_TAU, DT_HW, initialized=False)
   offroad_temp_filter = FirstOrderFilter(0., TEMP_TAU, DT_HW, initialized=False)
@@ -301,6 +310,10 @@ def hardware_thread(end_event, hw_queue) -> None:
       last_hw_state = hw_queue.get_nowait()
     except queue.Empty:
       pass
+    try:
+      usb_state = usb_queue.get_nowait()
+    except queue.Empty:
+      pass
 
     memory_usage = system_stats.memory_usage_percent() if system_stats is not None else 0.
     cpu_usage = system_stats.cpu_usage_percent() if system_stats is not None else []
@@ -323,14 +336,14 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     msg.deviceState.screenBrightnessPercent = HARDWARE.get_screen_brightness()
 
-    set_usb_state(msg.deviceState, last_hw_state.usb_state)
-    chestnut.update(started_ts is None, last_hw_state.usb_state)
+    set_usb_state(msg.deviceState, usb_state)
+    chestnut.update(started_ts is None, usb_state)
     chestnut_state = sm["chestnutState"]
     chestnut_valid = sm.alive["chestnutState"] and sm.valid["chestnutState"]
-    chestnut_status.update(started_ts is None or not onroad_conditions["ignition"], branch, last_hw_state.usb_state, chestnut.failed,
+    chestnut_status.update(started_ts is None or not onroad_conditions["ignition"], branch, usb_state, chestnut.failed,
                            params.get_bool("ChestnutLoading"), params.get("ChestnutActive"),
                            chestnut_state if chestnut_valid else None, set_offroad_alert_if_changed)
-    chestnut_ejector.update(started_ts is None, last_hw_state.usb_state, auto_power_down=started_seen)
+    chestnut_ejector.update(started_ts is None, usb_state, auto_power_down=started_seen)
     ext.alerts(set_offroad_alert_if_changed, msg.deviceState)
     # this subset is only used for offroad
     temp_sources = [
@@ -529,11 +542,13 @@ def hardware_thread(end_event, hw_queue) -> None:
 
 def main():
   hw_queue = queue.Queue(maxsize=1)
+  usb_queue = queue.Queue(maxsize=1)
   end_event = threading.Event()
 
   threads = [
-    threading.Thread(target=hw_state_thread, args=(end_event, hw_queue)),
-    threading.Thread(target=hardware_thread, args=(end_event, hw_queue)),
+    threading.Thread(target=network_state_thread, args=(end_event, hw_queue)),
+    threading.Thread(target=usb_state_thread, args=(end_event, usb_queue)),
+    threading.Thread(target=hardware_thread, args=(end_event, hw_queue, usb_queue)),
   ]
 
   if COMMA_HARDWARE:
