@@ -125,17 +125,13 @@ class Uploader:
         yield name, key, fn
 
   def next_file_to_upload(self, metered: bool) -> tuple[str, str, str] | None:
-    upload_files = list(self.list_upload_files(metered))
-
-    for name, key, fn in upload_files:
+    first_priority = None
+    for name, key, fn in self.list_upload_files(metered):
       if any(f in fn for f in self.immediate_folders):
         return name, key, fn
-
-    for name, key, fn in upload_files:
-      if name in self.immediate_priority:
-        return name, key, fn
-
-    return None
+      if first_priority is None and name in self.immediate_priority:
+        first_priority = (name, key, fn)
+    return first_priority
 
   def do_upload(self, key: str, fn: str):
     url_resp = self.api.get("v1.4/" + self.dongle_id + "/upload_url/", timeout=10, path=key, access_token=self.api.get_token())
