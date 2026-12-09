@@ -75,7 +75,7 @@ class ModelsLayout(Widget):
     self.accelerator_link_item = multiple_button_item_sp(
       tr("Jetlink"),
       self._link_description(""),
-      buttons=[lambda m=m: tr(LINK_MODE_TITLES[m]) for m in MODES],
+      buttons=[lambda m=m: tr(LINK_MODE_TITLES[m]) for m in MODES if m != "wifi"],
       param=KEYS.link, button_width=300, inline=False)
 
     self.download_item = download_status_item(lambda: tr("Download") if self._downloading else tr("Model Status"))

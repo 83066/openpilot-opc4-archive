@@ -6,6 +6,7 @@
 #define TESLA_COMMON_RX_CHECKS \
   {.msg = {{0x2b9, 2, 8, 25U, .max_counter = 7U, .ignore_quality_flag = true}, { 0 }, { 0 }}},    /* DAS_control */                                  \
   {.msg = {{0x488, 2, 4, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   /* DAS_steeringControl */                          \
+  {.msg = {{0x39b, 2, 8, 2U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true}, { 0 }, { 0 }}}, /* DAS_status */ \
   {.msg = {{0x257, 0, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   /* DI_speed (speed in kph) */                      \
   {.msg = {{0x155, 0, 8, 50U, .max_counter = 15U}, { 0 }, { 0 }}},                                /* ESP_B (2nd speed in kph) */                     \
   {.msg = {{0x370, 0, 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* EPAS3S_sysStatus (steering angle) */            \
@@ -17,13 +18,38 @@
 #define TESLA_VEHICLE_BUS_ADDR_CHECK \
   {.msg = {{0x3DF, 1, 8, 2U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},    /* UI_status2 */ \
 
-// CUSTOM_TX_ARB: host 最近是否发过转向帧（帧计数近似 200ms）
-static uint32_t tesla_host_own_ticks = 0U;
-static const uint32_t TESLA_HOST_OWN_TICKS = 400U;
+// Scheme A atomic bus ownership: default STOCK_OWNED (passthrough).
+// If OP stops transmitting 0x488/0x2b9 for > 60ms (3x 50Hz steering frames), panda automatically returns to stock passthrough.
+static const uint32_t TESLA_OP_OWN_TIMEOUT_US = 60000U;
+// Low-speed standstill readiness: if OP stops sending zero-actuation 0x2b9 (25Hz) for > 100ms, return 0x2b9 to stock passthrough.
+static const uint32_t TESLA_OP_LONG_STANDBY_TIMEOUT_US = 100000U;
+static const int TESLA_MAX_STEER_ANGLE = 3600;  // 360 deg (1/10 deg units), EPAS faults above this
 
-// COEXIST_YIELD: host 通过 0x3D9 声明「我让位」，窗口内把总线让给原厂 DAS
-static uint32_t tesla_yield_ticks = 0U;
-static const uint32_t TESLA_YIELD_TICKS = 60U;   // 约 3 秒
+static bool tesla_stock_in_control(void) {
+  return safety.tesla_autopark || safety.tesla_stock_lkas || safety.tesla_stock_ap_active;
+}
+
+static bool tesla_is_op_owned(void) {
+  if (tesla_stock_in_control() || !safety.tesla_op_owned) {
+    return false;
+  }
+  return safety_get_ts_elapsed(safety_ts, safety.tesla_last_op_tx_ts) <= TESLA_OP_OWN_TIMEOUT_US;
+}
+
+static bool tesla_is_op_long_standby(void) {
+  if (tesla_stock_in_control() || safety.tesla_stock_aeb || !safety.tesla_stock_acc_off || !safety.tesla_op_long_standby) {
+    return false;
+  }
+  return safety_get_ts_elapsed(safety_ts, safety.tesla_last_op_long_standby_ts) <= TESLA_OP_LONG_STANDBY_TIMEOUT_US;
+}
+
+static void tesla_release_to_stock(void) {
+  safety.tesla_op_owned = false;
+  safety.tesla_op_long_standby = false;
+  safety.controls_allowed = false;
+  safety.m_mads_state.controls_requested_lateral = false;
+  mads_exit_controls(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
+}
 
 static uint8_t tesla_get_counter(const CANPacket_t *msg) {
   // default: 0x257, 0x118, 0x145, 0x286, 0x311
@@ -34,7 +60,6 @@ static uint8_t tesla_get_counter(const CANPacket_t *msg) {
     cnt = msg->data[6] >> 5;
   }
   if (msg->addr == 0x488U) {
-    tesla_host_own_ticks = TESLA_HOST_OWN_TICKS;  // CUSTOM_TX_ARB
     // Signal: DAS_steeringControlCounter
     cnt = msg->data[2] & 0x0FU;
   }
@@ -118,6 +143,11 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
     // Store it 1/10 deg to match steering request
     const int angle_meas_new = from_offset(GET_BYTES_BE(msg, 4, 2) & 0x3FFFU, 8192);
     update_sample(&safety.angle_meas, angle_meas_new);
+    if (!tesla_is_op_owned()) {
+      // Scheme A: OP stops sending idle 0x488 while STOCK_OWNED; keep desired_angle_last synced
+      // to live measured angle so re-engaging OP after turning the wheel never rate-faults.
+      safety.desired_angle_last = safety_clamp_int(angle_meas_new, -TESLA_MAX_STEER_ANGLE, TESLA_MAX_STEER_ANGLE);
+    }
 
     const uint8_t hands_on_level = msg->data[4] >> 6;  // EPAS3S_handsOnLevel
     const uint8_t eac_status = msg->data[6] >> 5;  // EPAS3S_eacStatus
@@ -161,13 +191,19 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
 
   // Cruise and Autopark/Summon state
   if (msg_matches(msg, 0x286U, 0U)) {
-    // Autopark state
+    // Autopark / Summon state
     uint8_t autopark_state = (msg->data[3] >> 1) & 0x0FU;  // DI_autoparkState
-    bool tesla_autopark_now = (autopark_state == 3U) ||  // ACTIVE
+    bool tesla_autopark_now = (autopark_state == 2U) ||  // STARTED
+                              (autopark_state == 3U) ||  // ACTIVE
                               (autopark_state == 4U) ||  // COMPLETE
+                              (autopark_state == 5U) ||  // PAUSED
+                              (autopark_state == 7U) ||  // RESUMED
                               (autopark_state == 9U);    // SELFPARK_STARTED
 
     tesla_latch_rising_edge(tesla_autopark_now, &safety.tesla_autopark_prev, &safety.tesla_autopark, safety.cruise_engaged_prev);
+    if (safety.tesla_autopark) {
+      tesla_release_to_stock();
+    }
 
     // Cruise state
     uint8_t cruise_state = (msg->data[1] >> 4) & 0x07U;
@@ -176,7 +212,7 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
                           (cruise_state == 4U) ||  // OVERRIDE
                           (cruise_state == 6U) ||  // PRE_FAULT
                           (cruise_state == 7U);    // PRE_CANCEL
-    cruise_engaged = cruise_engaged && !safety.tesla_autopark;
+    cruise_engaged = cruise_engaged && !tesla_stock_in_control();
 
     pcm_cruise_check(cruise_engaged);
   }
@@ -189,22 +225,40 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, 0x2b9U, 2U)) {
     // "AEB_ACTIVE"
     safety.tesla_stock_aeb = (msg->data[2] & 0x03U) == 1U;
+    // Track whether stock DAS is reporting ACC_OFF (0, e.g. standstill / <30 kph with no lead)
+    safety.tesla_stock_acc_off = ((msg->data[1] >> 4) & 0x0FU) == 0U;
+    if (!safety.tesla_stock_acc_off || safety.tesla_stock_aeb) {
+      safety.tesla_op_long_standby = false;
+    }
   }
 
   // DAS_steeringControl
   if (msg_matches(msg, 0x488U, 2U)) {
     uint8_t steering_control_type = msg->data[2] >> 5;  // DAS_steeringControlType
-    // COEXIST_FWD: 车端任何非 NONE 的转向请求都算「车端在控」
-    //   ANGLE_CONTROL(1)        = Autopark / 部分 EAP 场景
-    //   LANE_KEEP_ASSIST(2)     = 原厂 Autosteer / EAP
-    // 不做 latch，实时跟随：车端一放手（type 回到 0）openpilot 立刻可接管
+    // Scheme A: any non-NONE stock steering request (Autopark / Summon / EAP / FSD) immediately yields bus to stock.
     safety.tesla_stock_lkas = (steering_control_type != 0U);
+    if (safety.tesla_stock_lkas) {
+      tesla_release_to_stock();
+    }
+  }
+
+  // DAS_status
+  if (msg_matches(msg, 0x39bU, 2U)) {
+    uint8_t ap_state = msg->data[0] & 0x0FU;  // DAS_autopilotState
+    safety.tesla_stock_ap_active = (ap_state == 3U) ||  // ACTIVE_NOMINAL
+                                   (ap_state == 4U) ||  // ACTIVE_RESTRICTED
+                                   (ap_state == 5U) ||  // ACTIVE_NAV (EAP NOA)
+                                   (ap_state == 6U) ||  // ACTIVE_FSD
+                                   (ap_state == 8U);    // ABORTING
+    if (safety.tesla_stock_ap_active) {
+      tesla_release_to_stock();
+    }
   }
 }
 
 static bool tesla_tx_hook(const CANPacket_t *msg) {
   const AngleSteeringLimits TESLA_STEERING_LIMITS = {
-    .max_angle = 3600,  // 360 deg, EPAS faults above this
+    .max_angle = TESLA_MAX_STEER_ANGLE,  // 360 deg, EPAS faults above this
     .angle_deg_to_can = 10.f,
     .frequency = 50U,
   };
@@ -222,19 +276,11 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     .inactive_accel = 375,  // 0. m/s^2
   };
 
-  // COEXIST_YIELD: host 声明让位 -> 开一个放行原厂帧的窗口
-  if (msg->addr == 0x3D9U) {
-    if (msg->data[0] == 1U) {
-      tesla_yield_ticks = TESLA_YIELD_TICKS;
-    }
-    return true;
-  }
-
   bool tx = true;
   bool violation = false;
 
-  // Don't send any messages when Autopark is active
-  if (safety.tesla_autopark) {
+  // Never transmit any OP control frames while stock Autopark, Summon, EAP, or LKAS is active
+  if (tesla_stock_in_control()) {
     violation = true;
   }
 
@@ -259,8 +305,20 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
       violation = true;
     }
 
-    if (safety.tesla_stock_lkas) {
-      // Don't allow any steering commands when stock LKAS is active
+    if (!violation) {
+      if (steer_control_enabled || (tesla_is_op_owned() && safety.controls_allowed)) {
+        safety.tesla_op_owned = true;
+        safety.tesla_last_op_tx_ts = safety_ts;
+      } else {
+        // Clean release frame (type=0 while controls not active): return bus to stock immediately
+        safety.tesla_op_owned = false;
+      }
+    }
+  }
+
+  // APS_eacMonitor: only transmit while OP owns the bus (prevents dual-source collision with stock APS)
+  if (msg->addr == 0x27dU) {
+    if (!tesla_is_op_owned()) {
       violation = true;
     }
   }
@@ -293,6 +351,25 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
       const bool max_accel_violation = longitudinal_accel_checks((int)raw_accel_max, TESLA_LONG_LIMITS);
       const bool min_accel_violation = longitudinal_accel_checks((int)raw_accel_min, TESLA_LONG_LIMITS);
       violation = violation || max_accel_violation || min_accel_violation;
+
+      // Only transmit active OP longitudinal while OP owns bus or controls are allowed;
+      // cancel (13) is allowed for clean handoff, and zero-actuation acc=4 is allowed while stock DAS reports ACC_OFF (0)
+      // so DI_cruiseState stays STANDBY for standstill / low-speed (<30 kph) OP activation without affecting stock EAP/Autopark.
+      const bool zero_actuation = (raw_accel_min == inactive_accel) && (raw_accel_max == inactive_accel);
+      const bool low_speed_standby_ok = (acc_state == 4U) && zero_actuation && safety.tesla_stock_acc_off && !safety.controls_allowed;
+
+      if ((acc_state != 13U) && !tesla_is_op_owned() && !safety.controls_allowed && !low_speed_standby_ok) {
+        violation = true;
+      }
+
+      if (!violation && low_speed_standby_ok) {
+        safety.tesla_op_long_standby = true;
+        safety.tesla_last_op_long_standby_ts = safety_ts;
+      } else if (!violation && (acc_state != 13U) && safety.controls_allowed) {
+        safety.tesla_op_owned = true;
+        safety.tesla_op_long_standby = false;
+        safety.tesla_last_op_tx_ts = safety_ts;
+      }
     } else {
       // Can only send cancel longitudinal messages when not controlling longitudinal
       if (acc_state != 13U) {  // ACC_CANCEL_GENERIC_SILENT
@@ -316,33 +393,25 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
 static bool tesla_fwd_hook(int bus_num, int addr) {
   bool block_msg = false;
 
-  // COEXIST_FWD: 车端在请求转向（EAP / Autopark）时，原厂 DAS 的帧全部放行；
-  // 车端放手时 openpilot 独占，拦掉原厂帧避免双源冲突。
-  const bool stock_in_control = safety.tesla_stock_lkas;
-  // COEXIST_FWD: 车端在请求转向（EAP / Autopark）时放行原厂帧；否则 openpilot 独占。
-  // （openpilot 接管时若放行车端 DAS，车端会自己接管 ACC 再把 openpilot 踢掉，所以默认拦）
-  // COEXIST_YIELD: 让位窗口内放行原厂帧
-  if (tesla_yield_ticks > 0U) {
-    tesla_yield_ticks--;
-  }
-  const bool host_yielding = (tesla_yield_ticks > 0U);
-
-  if ((bus_num == 2) && !stock_in_control && !host_yielding) {
-    if (!safety.tesla_autopark) {
-      if (addr == 0x27d) {
+  // Scheme A atomic bus ownership:
+  //   STOCK_OWNED (default / idle / debounce / EAP / Autopark / Summon): forward all bus 2 stock frames cleanly.
+  //   OP_OWNED (OP actively controlling): block bus 2 stock 0x27d/0x488 (and 0x2b9 for OP long unless AEB).
+  //   Low-speed standby: when stock DAS sends ACC_OFF (0) and OP sends zero-actuation acc=4, block ONLY bus 2 0x2b9.
+  // Pure read of SafetyState + safety_ts so safety_a and safety_b always return identical decisions.
+  if (bus_num == 2) {
+    if (tesla_is_op_owned()) {
+      if ((addr == 0x27d) || (addr == 0x488)) {
         block_msg = true;
       }
-      if (addr == 0x488) {
+      if (safety_setup.tesla_longitudinal && (addr == 0x2b9) && !safety.tesla_stock_aeb) {
         block_msg = true;
       }
-    }
-    if (safety_setup.tesla_longitudinal && (addr == 0x2b9) && !safety.tesla_stock_aeb) {
+    } else if (safety_setup.tesla_longitudinal && (addr == 0x2b9) && tesla_is_op_long_standby()) {
       block_msg = true;
     }
   }
 
   return block_msg;
-
 }
 
 static safety_config tesla_init(uint16_t param) {
@@ -350,7 +419,6 @@ static safety_config tesla_init(uint16_t param) {
     {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},   // DAS_steeringControl
     {0x2b9, 0, 8, .check_relay = false},                                   // DAS_control (for cancel)
     {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},   // APS_eacMonitor
-    {0x3D9, 0, 8, .check_relay = false},                                   // COEXIST_YIELD
   };
 
   static const CanMsg TESLA_M3_Y_LONG_TX_MSGS[] = {

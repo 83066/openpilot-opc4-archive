@@ -17,7 +17,7 @@ from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.jetlink_adapter import KEYS, MODES
 from openpilot.system.ui.lib.multilang import tr
 
-LINK_MODE_TITLES = {"off": "Off", "usb": "USB", "ios": "iOS"}
+LINK_MODE_TITLES = {"off": "Off", "usb": "USB", "ios": "iOS", "wifi": "Wi-Fi"}
 
 
 def link_mode() -> str:

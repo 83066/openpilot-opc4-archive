@@ -672,6 +672,19 @@ class GuiApplication(GuiApplicationExt):
     if language not in self._fallback_fonts:
       chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
       chars.update(TRANSLATIONS_DIR.joinpath(f"app_{language}.po").read_text(encoding="utf-8"))
+      # Include custom Chinese UI strings (Tesla Custom Settings) in fallback font atlas
+      _op_root = Path(__file__).resolve().parents[3]
+      for _extra_rel in (
+        "selfdrive/ui/sunnypilot/mici/layouts/tesla_custom.py",
+        "selfdrive/ui/sunnypilot/mici/layouts/settings.py",
+        "selfdrive/controls/lib/tesla_custom_config.py",
+      ):
+        _extra_path = _op_root / _extra_rel
+        try:
+          if _extra_path.exists():
+            chars.update(ch for ch in _extra_path.read_text(encoding="utf-8") if ord(ch) >= 32)
+        except OSError:
+          pass
       codepoints = sorted(map(ord, chars))
       with as_file(FONT_DIR) as fspath:
         font = rl.load_font_ex((fspath / NOTO_FONTS[language]).as_posix(), 48,

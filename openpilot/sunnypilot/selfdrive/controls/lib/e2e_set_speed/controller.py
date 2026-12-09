@@ -40,6 +40,11 @@ from openpilot.cereal import custom, log
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.selfdrive.controls.lib.tesla_custom_config import (
+  CONFIG_PATH as CUSTOM_CONFIG_PATH,
+  LOW_SPEED_FOLLOW_PROFILES,
+  load_config as load_custom_config,
+)
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 
 Inhibit = custom.LongitudinalPlanZP.E2ESetSpeed.Inhibit
@@ -47,9 +52,10 @@ LaneChangeState = log.LaneChangeState
 
 PARAM = "ExperimentalModeSetSpeed"
 
-# The lift fades in above walking pace: stop-and-go stays the model's.
-MIN_SPEED = 5.0  # m/s
-FULL_SPEED = 8.0  # m/s
+# Lowered from 5.0..8.0 m/s to 2.5..5.5 m/s (9..20 kph) for brisker urban stop-and-go following;
+# MPC lead braking and a_model < -0.3 / planned_slowdown still drop gain to 0 immediately.
+MIN_SPEED = 2.5  # m/s
+FULL_SPEED = 5.5  # m/s
 
 # The model's acceleration wanders +-0.15 m/s^2 below 0.3 Hz in cruise and settles near -0.05..-0.1
 # at the set speed, where it pushes back toward its own pace; the gain ramps below both.
@@ -91,12 +97,15 @@ def planned_slowdown(v_ego: float, plan_v: np.ndarray, lead) -> float:
 
 
 class E2ESetSpeedController:
-  def __init__(self, params=None, dt: float = DT_MDL):
+  def __init__(self, params=None, dt: float = DT_MDL, config_path: str = CUSTOM_CONFIG_PATH):
     self.params = params or Params()
     self.dt = dt
+    self.config_path = config_path
     self.params_frames = int(PARAMS_UPDATE_PERIOD / dt)
     self.frame = -1
     self.enabled = False
+    self.min_speed = MIN_SPEED
+    self.full_speed = FULL_SPEED
     self._reset(Inhibit.disabled)
 
   def _reset(self, reason) -> None:
@@ -111,6 +120,9 @@ class E2ESetSpeedController:
   def _update_params(self) -> None:
     if self.frame % self.params_frames == 0:
       self.enabled = self.params.get_bool(PARAM)
+      prof = LOW_SPEED_FOLLOW_PROFILES[load_custom_config(self.config_path)["follow_level"]]
+      self.min_speed = prof["min_speed"]
+      self.full_speed = prof["full_speed"]
 
   def fill(self, msg) -> None:
     """Report into LongitudinalPlanZP.e2eSetSpeed."""
@@ -157,7 +169,7 @@ class E2ESetSpeedController:
     self.plan_fade = float(np.interp(-planned_slowdown(v_ego, vel, sm['radarState'].leadOne) / HORIZON, GAIN_BP, [0., 1.]))
     # stop-and-go stays the model's: the gain fades in above walking pace
     self.gain = (min(float(np.interp(a_model, GAIN_BP, [0., 1.])), self.plan_fade) *
-                 float(np.interp(v_ego, [MIN_SPEED, FULL_SPEED], [0., 1.])))
+                 float(np.interp(v_ego, [self.min_speed, self.full_speed], [0., 1.])))
     gap = max(0., self.floor - a_model)
     fade = float(np.interp(lat_ahead, FADE_LAT_BP, [1., 0.]))
     self.fade = max(fade, self.fade - FADE_JERK * self.dt / max(gap, MIN_GAP))

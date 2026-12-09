@@ -34,7 +34,8 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
   SAFETY_MODEL = CarParams.SafetyModel.tesla
 
   RELAY_MALFUNCTION_ADDRS = {0: (MSG_DAS_steeringControl, MSG_APS_eacMonitor)}
-  FWD_BLACKLISTED_ADDRS = {2: [MSG_DAS_steeringControl, MSG_APS_eacMonitor]}
+  # Scheme A defaults to STOCK_OWNED passthrough until OP transmits active control frames
+  FWD_BLACKLISTED_ADDRS: dict[int, list[int]] = {}
   TX_MSGS = [[MSG_DAS_steeringControl, 0], [MSG_APS_eacMonitor, 0], [MSG_DAS_Control, 0]]
 
   STANDSTILL_THRESHOLD = 0.1
@@ -63,7 +64,13 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     self.define = CANDefine(TESLA_DBC)
     self.acc_states = {d: v for v, d in self.define.dv["DAS_control"]["DAS_accState"].items()}
     self.autopark_states = {d: v for v, d in self.define.dv["DI_state"]["DI_autoparkState"].items()}
-    self.active_autopark_states = [self.autopark_states[s] for s in ('ACTIVE', 'COMPLETE', 'SELFPARK_STARTED')]
+    self.active_autopark_states = [
+      self.autopark_states[s] for s in ('STARTED', 'ACTIVE', 'COMPLETE', 'PAUSED', 'RESUMED', 'SELFPARK_STARTED')
+    ]
+    self.ap_states = {d: v for v, d in self.define.dv["DAS_status"]["DAS_autopilotState"].items()}
+    self.active_ap_states = [
+      self.ap_states[s] for s in ('ACTIVE_NOMINAL', 'ACTIVE_RESTRICTED', 'ACTIVE_NAV', 'ACTIVE_FSD', 'ABORTING')
+    ]
 
     self.steer_control_types = {d: v for v, d in self.define.dv["DAS_steeringControl"]["DAS_steeringControlType"].items()}
 
@@ -113,6 +120,15 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     }
     return self.packer.make_can_msg_safety("DI_state", 0, values)
 
+  def _das_status_msg(self, ap_state: int = 2):
+    return self.packer.make_can_msg_safety("DAS_status", 2, {"DAS_autopilotState": ap_state})
+
+  def _eac_monitor_msg(self, allow: int = 1, bus: int = 0):
+    return self.packer.make_can_msg_safety("APS_eacMonitor", bus, {"APS_eacAllow": allow})
+
+  def _ignore_frequency_check_msgs(self):
+    return [self._das_status_msg()]
+
   def _long_control_msg(self, set_speed, acc_state=0, jerk_limits=(0, 0), accel_limits=(0, 0), aeb_event=0, bus=0):
     values = {
       "DAS_setSpeed": set_speed,
@@ -135,7 +151,7 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
       # send multiple times to verify counter checks
       for i in range(10):
         if msg_type == "angle":
-          msg = self._angle_cmd_msg(0, True, bus=2)
+          msg = self._angle_cmd_msg(0, False, bus=2)
         elif msg_type == "long":
           msg = self._long_control_msg(0, bus=2)
         elif msg_type == "speed":
@@ -277,20 +293,85 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
       self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(0, state=steer_control_type)))
 
   def test_stock_lkas_passthrough(self):
-    # TODO: make these generic passthrough tests
+    # Scheme A: default STOCK_OWNED passthrough until OP transmits active steering
     no_lkas_msg = self._angle_cmd_msg(0, state=False)
-    no_lkas_msg_cam = self._angle_cmd_msg(0, state=True, bus=2)
+    no_lkas_msg_cam = self._angle_cmd_msg(0, state=False, bus=2)
     lkas_msg_cam = self._angle_cmd_msg(0, state=self.steer_control_types['LANE_KEEP_ASSIST'], bus=2)
 
-    # stock system sends no LKAS -> no forwarding, and OP is allowed to TX
+    # Default idle state -> passthrough (0), APS_eacMonitor TX blocked while STOCK_OWNED
     self.assertEqual(1, self._rx(no_lkas_msg_cam))
-    self.assertEqual(-1, self.safety.safety_fwd_hook(2, no_lkas_msg_cam.addr))
-    self.assertTrue(self._tx(no_lkas_msg))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_APS_eacMonitor))
+    self.assertFalse(self._tx(self._eac_monitor_msg()))
 
-    # stock system sends LKAS -> forwarding, and OP is not allowed to TX
+    # OP engages steering -> transitions to OP_OWNED, blocks bus 2 stock frames, allows 0x27D TX
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, state=True)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_APS_eacMonitor))
+    self.assertTrue(self._tx(self._eac_monitor_msg()))
+
+    # Stock sends LKAS/EAP -> immediately forces STOCK_OWNED, clears controls_allowed, blocks ALL OP TX
     self.assertEqual(1, self._rx(lkas_msg_cam))
-    self.assertEqual(0, self.safety.safety_fwd_hook(2, lkas_msg_cam.addr))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_APS_eacMonitor))
     self.assertFalse(self._tx(no_lkas_msg))
+    self.assertFalse(self._tx(self._eac_monitor_msg()))
+    self.assertFalse(self._tx(self._long_control_msg(0, acc_state=self.acc_states["ACC_CANCEL_GENERIC_SILENT"])))
+
+    # Stock releases LKAS -> OP can re-engage cleanly
+    self.assertEqual(1, self._rx(no_lkas_msg_cam))
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, state=True)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+
+    # 60ms TX timeout -> automatically falls back to STOCK_OWNED passthrough
+    self.safety.set_timer((self.cnt_angle_cmd * int(1e6 / self.LATERAL_FREQUENCY)) + 100000)
+    self.assertEqual(1, self._rx(no_lkas_msg_cam))  # refresh safety_ts
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_APS_eacMonitor))
+
+  def test_stock_eap_status_coexistence(self):
+    # Test DAS_status (0x39B) active EAP states immediately yield to stock and block all OP TX
+    for ap_state in range(16):
+      self._rx(self._das_status_msg(self.ap_states["AVAILABLE"]))
+      self._rx(self._pcm_status_msg(False, 0))
+      self._rx(self._pcm_status_msg(True, 0))
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, state=True)))
+      self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+
+      stock_active = ap_state in self.active_ap_states
+      self.assertEqual(1, self._rx(self._das_status_msg(ap_state)))
+      self.assertEqual(not stock_active, self.safety.get_controls_allowed())
+      self.assertEqual(0 if stock_active else -1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+      self.assertEqual(0 if stock_active else -1, self.safety.safety_fwd_hook(2, MSG_APS_eacMonitor))
+      self.assertEqual(not stock_active, self._tx(self._angle_cmd_msg(0, state=True)))
+      self.assertEqual(not stock_active, self._tx(self._eac_monitor_msg()))
+      self.assertEqual(not stock_active, self._tx(self._long_control_msg(0, acc_state=self.acc_states["ACC_CANCEL_GENERIC_SILENT"])))
+
+  def test_scheme_a_reengage_after_large_angle_turn(self):
+    # Regression test: OP exits at a large steering angle (+43.7 deg), car straightens out while
+    # STOCK_OWNED (no idle OP 0x488 sent), then OP re-engages straight ahead -> must NOT rate-fault.
+    self._reset_speed_measurement(10.0)
+    self._rx(self._angle_meas_msg(43.7))
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._angle_cmd_msg(43.7, state=True)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+
+    # Exit OP cleanly at +43.7 deg -> flips back to STOCK_OWNED
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx(self._angle_cmd_msg(43.7, state=False)))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+
+    # Driver straightens wheel to 0 deg while STOCK_OWNED (no OP 0x488 transmitted)
+    self._rx(self._angle_meas_msg(0.0))
+
+    # Re-engage OP at 0 deg -> desired_angle_last must have tracked 0x370, so first 0x488 + 0x27D pass!
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._angle_cmd_msg(0.0, state=True)))
+    self.assertTrue(self._tx(self._eac_monitor_msg()))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
 
   # Tesla uses get_max_angle_delta_vm and get_max_angle_vm for real lateral accel and jerk limits
   # TODO: integrate this into AngleSteeringSafetyTest
@@ -407,21 +488,24 @@ class TestTeslaLongitudinalSafety(TestTeslaSafetyBase):
   SAFETY_PARAM = TeslaSafetyFlags.LONG_CONTROL
 
   RELAY_MALFUNCTION_ADDRS = {0: (MSG_DAS_steeringControl, MSG_APS_eacMonitor, MSG_DAS_Control)}
-  FWD_BLACKLISTED_ADDRS = {2: [MSG_DAS_steeringControl, MSG_APS_eacMonitor, MSG_DAS_Control]}
+  # Scheme A defaults to STOCK_OWNED passthrough until OP transmits active control frames
+  FWD_BLACKLISTED_ADDRS: dict[int, list[int]] = {}
 
   def test_no_aeb(self):
     for aeb_event in range(4):
+      self.safety.set_controls_allowed(True)
       self.assertEqual(self._tx(self._long_control_msg(10, aeb_event=aeb_event)), aeb_event == 0)
 
   def test_stock_aeb_passthrough(self):
-    no_aeb_msg = self._long_control_msg(10, aeb_event=0)
+    no_aeb_msg = self._long_control_msg(10, acc_state=self.acc_states["ACC_ON"], aeb_event=0)
     no_aeb_msg_cam = self._long_control_msg(10, aeb_event=0, bus=2)
     aeb_msg_cam = self._long_control_msg(10, aeb_event=1, bus=2)
 
-    # stock system sends no AEB -> no forwarding, and OP is allowed to TX
+    # OP engages -> OP_OWNED blocks bus 2 DAS_control when no AEB
+    self.safety.set_controls_allowed(True)
     self.assertEqual(1, self._rx(no_aeb_msg_cam))
-    self.assertEqual(-1, self.safety.safety_fwd_hook(2, no_aeb_msg_cam.addr))
     self.assertTrue(self._tx(no_aeb_msg))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, no_aeb_msg_cam.addr))
 
     # stock system sends AEB -> forwarding, and OP is not allowed to TX
     self.assertEqual(1, self._rx(aeb_msg_cam))
@@ -449,6 +533,43 @@ class TestTeslaLongitudinalSafety(TestTeslaSafetyBase):
     self.assertFalse(self._tx(self._long_control_msg(set_speed=10, accel_limits=(-1.1, -0.6))))
     self.assertFalse(self._tx(self._long_control_msg(set_speed=0, accel_limits=(-0.6, -1.1))))
     self.assertFalse(self._tx(self._long_control_msg(set_speed=0, accel_limits=(-0.1, -0.1))))
+
+  def test_scheme_a_low_speed_standby_passthrough(self):
+    # When stock DAS reports ACC_OFF (0) at standstill/<30kph, OP may send strictly zero-actuation acc=4
+    # to keep DI_cruiseState=STANDBY; blocks ONLY bus 2 0x2b9 (never 0x488/0x27d), and releases immediately
+    # when stock switches to ACC_ON (4), AEB, Autopark, or EAP.
+    self.safety.set_controls_allowed(False)
+    stock_off_cam = self._long_control_msg(0, acc_state=0, aeb_event=0, bus=2)
+    stock_on_cam = self._long_control_msg(10, acc_state=self.acc_states["ACC_ON"], aeb_event=0, bus=2)
+    stock_aeb_cam = self._long_control_msg(0, acc_state=0, aeb_event=1, bus=2)
+    op_standby = self._long_control_msg(0, acc_state=self.acc_states["ACC_ON"], accel_limits=(0, 0))
+    op_nonzero = self._long_control_msg(0, acc_state=self.acc_states["ACC_ON"], accel_limits=(0.5, 0.5))
+
+    # Stock sends ACC_ON (4) -> idle OP acc=4 blocked, bus 2 forwarded
+    self.assertEqual(1, self._rx(stock_on_cam))
+    self.assertFalse(self._tx(op_standby))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control))
+
+    # Stock sends ACC_OFF (0) -> zero-actuation OP acc=4 allowed, non-zero accel still blocked
+    self.assertEqual(1, self._rx(stock_off_cam))
+    self.assertFalse(self._tx(op_nonzero))
+    self.assertTrue(self._tx(op_standby))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_Control))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_APS_eacMonitor))
+
+    # Stock switches back to ACC_ON (4) -> immediate 0ms return to full passthrough
+    self.assertEqual(1, self._rx(stock_on_cam))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control))
+    self.assertFalse(self._tx(op_standby))
+
+    # Re-enter standby, then stock AEB fires -> immediate 0ms return to passthrough
+    self.assertEqual(1, self._rx(stock_off_cam))
+    self.assertTrue(self._tx(op_standby))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, MSG_DAS_Control))
+    self.assertEqual(1, self._rx(stock_aeb_cam))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, MSG_DAS_Control))
+    self.assertFalse(self._tx(op_standby))
 
 
 class TestTeslaFSD14LongitudinalSafety(TestTeslaLongitudinalSafety):
@@ -501,7 +622,7 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
     return self.packer_adas.make_can_msg_safety("UI_status2", CANBUS.vehicle, values)
 
   def _ignore_frequency_check_msgs(self):
-    return [self._lkas_button_msg(False)]
+    return [self._das_status_msg(), self._lkas_button_msg(False)]
 
   def _set_mads_screen_button_config(self, finger_flag):
     param_sp = TeslaSafetyFlagsSP.HAS_VEHICLE_BUS

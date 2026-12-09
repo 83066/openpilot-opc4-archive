@@ -344,6 +344,13 @@ typedef struct {
   // Only Summon is currently supported due to Autopark not setting Autopark state properly
   bool tesla_autopark;
   bool tesla_autopark_prev;
+  // Scheme A OP/EAP coexistence: all mutable state lives in SafetyState for safety_a/safety_b lockstep
+  bool tesla_stock_ap_active;
+  bool tesla_op_owned;
+  uint32_t tesla_last_op_tx_ts;
+  bool tesla_stock_acc_off;
+  bool tesla_op_long_standby;
+  uint32_t tesla_last_op_long_standby_ts;
 
   bool volkswagen_set_button_prev;
   bool volkswagen_resume_button_prev;

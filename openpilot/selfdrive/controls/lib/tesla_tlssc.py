@@ -1,0 +1,344 @@
+import json
+import os
+import time
+import numpy as np
+
+from opendbc.car.interfaces import ACCEL_MAX
+from openpilot.common.constants import CV
+from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.controls.lib.tesla_custom_config import (
+  CONFIG_PATH as CUSTOM_CONFIG_PATH,
+  LAUNCH_PROFILES,
+  TLSSC_BRAKE_PROFILES,
+  load_config as load_custom_config,
+)
+
+TLSSC_SHM_PATH = "/dev/shm/tesla_tlssc.json"
+TLSSC_PARAM_PATH = "/data/tesla_tlssc"
+
+# 0x25D APP_trafficControl / DAS_road constants (verified on China Model Y HW3)
+CTYPE_STOP = 2
+CTYPE_TRAFFIC_LIGHT = 3
+
+LIGHT_NONE = 0
+LIGHT_RED = 1
+LIGHT_GREEN = 2
+LIGHT_YELLOW = 3
+
+SM_ACTIVE_STATES = (1, 2, 3, 4, 5)  # STANDBY, AWARE, WARNING, STOPPING, STOPPED
+SM_CONTINUING = 6
+
+# Tuning & safety thresholds
+STOP_BUFFER_M = 2.5             # Target stop 2.5m before stop line
+MAX_DIST_M = 135.0              # Act on traffic lights up to 135m ahead for earlier, gentler braking
+LATCH_DIST_M = 20.0             # Latch red stop below 20m to bridge head-car blindspot (STOP/NONE)
+CONFIRM_RED_S = 0.25            # Continuous red/yellow confirmation before arming
+CONFIRM_GREEN_S = 0.25          # Continuous green confirmation before releasing stop
+FAR_DROP_RELEASE_S = 0.60       # Drop unlatched far red after signal disappears
+GAS_OVERRIDE_COOLDOWN_S = 3.5   # Holdoff after driver taps gas to proceed through intersection
+
+A_ONSET = -0.75                 # Start gentle braking earlier when required decel reaches -0.75 m/s^2
+A_YELLOW_MAX_COMFORT = 2.2      # Only stop for yellow if comfortable decel <= 2.2 m/s^2
+A_TLSSC_MIN = -2.4              # Comfortable max TLSSC braking (m/s^2); MPC/E2E retain full emergency braking
+A_TLSSC_HOLD = -1.5             # Standstill hold accel when stopped at stop line
+A_TLSSC_FINISH_MAX = -0.35      # Avoid endless creeping once actively braking
+J_TLSSC_COMFORT = 1.2           # m/s^3 comfortable braking onset jerk
+J_TLSSC_URGENT = 2.2            # m/s^3 firm braking onset jerk
+J_TLSSC_RELEASE = 2.0           # m/s^3 jerk when easing off
+
+# Highway / closed-access suppression thresholds
+HIGHWAY_CONFIRM_S = 0.40        # Debounce UI_controlledAccess=1
+HIGHWAY_HOLDOFF_S = 2.50        # Stay suppressed briefly when leaving controlled access
+HIGHWAY_SPEED_KPH = 90.0        # Never trigger TLSSC braking at >= 90 kph
+HIGHWAY_LIMIT_KPH = 90.0        # Suppress on roads with >= 90 kph speed limit
+HIGHWAY_CLASS1_LIMIT_KPH = 80.0 # Suppress on UI_roadClass=1 (CLASS_1_MAJOR) with >= 80 kph limit
+SHM_STALE_S = 0.50
+
+# Green-light launch assist: the driving model at a standstill often asks only ~+0.1 m/s^2 with a flickering
+# shouldStop (should_stop() threshold is a < 0.1), so longcontrol toggles stopping/pid and the car never pulls away.
+# Once Tesla confirms GREEN (or the driver taps the gas), lift the e2e candidate to a gentle launch ramp until
+# walking pace is passed. MPC (lead) and cruise candidates still bind via min(); a hard e2e brake aborts it.
+LAUNCH_WINDOW_S = 6.0           # max assist duration after trigger
+LAUNCH_END_V = 18.0 / 3.6       # stop assisting above 18 kph (model has clearly taken over)
+LAUNCH_TRIGGER_MAX_V = 10.0 / 3.6  # only trigger from (near) standstill / crawling
+LAUNCH_GREEN_MAX_DIST_M = 40.0  # green trigger only when the light is right at us
+LAUNCH_A_START = 0.50           # m/s^2, crisp EV launch well above should_stop()'s 0.1 threshold
+LAUNCH_A_MAX = 1.35             # m/s^2 brisk, linear pull-away (eliminates two-stage feel)
+LAUNCH_JERK = 1.6               # m/s^3 responsive ramp
+LAUNCH_E2E_ABORT = -0.60        # model braking harder than this (pedestrian, crossing traffic) aborts assist
+
+
+def read_tlssc_enabled(param_path: str = TLSSC_PARAM_PATH) -> bool:
+  try:
+    with open(param_path, "r", encoding="utf-8") as f:
+      return f.read().strip().lower() in ("1", "true", "on", "yes")
+  except OSError:
+    return False
+
+
+def read_tlssc_shm(path: str = TLSSC_SHM_PATH) -> dict | None:
+  try:
+    with open(path, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    return data if isinstance(data, dict) else None
+  except (OSError, ValueError):
+    return None
+
+
+class TeslaTlsscController:
+  """Conservative Tesla 0x25D TLSSC red-light smooth stopping controller with 0x238 highway suppression.
+
+  Designed strictly as an additive safety/stopping constraint via min(mpc, cruise, e2e, tlssc):
+  - Never weakens MPC lead braking or E2E braking.
+  - Suppressed on closed-access highways/expressways (0x238 UI_controlledAccess, speed limit, speed).
+  - Latches red stops inside 20m to bridge head-car overhead blindspot (STOP/NONE).
+  - Releases conservatively on confirmed GREEN or driver accelerator tap.
+  """
+
+  def __init__(self, is_tesla: bool = True, dt: float = DT_MDL,
+               param_path: str = TLSSC_PARAM_PATH, shm_path: str = TLSSC_SHM_PATH,
+               config_path: str = CUSTOM_CONFIG_PATH):
+    self.is_tesla = is_tesla
+    self.dt = dt
+    self.param_path = param_path
+    self.shm_path = shm_path
+    self.config_path = config_path
+    self.frame = 0
+    self.enabled = False
+    self.launch_profile = LAUNCH_PROFILES[1]
+    self.brake_profile = TLSSC_BRAKE_PROFILES[1]
+    self.reset()
+
+  def reset(self) -> None:
+    self.red_confirm_s = 0.0
+    self.green_confirm_s = 0.0
+    self.lost_s = 0.0
+    self.red_active = False
+    self.red_latched = False
+    self.braking = False
+    self.last_dist = 254.0
+    self.last_accel = 0.0
+    self.gas_override_until = -10.0
+    self.highway_confirm_s = 0.0
+    self.highway_hold_until = -10.0
+    self.highway_suppressed = False
+    self._reset_launch()
+
+  def _reset_launch(self) -> None:
+    self.launch_until = -10.0
+    self.launch_accel = 0.0
+    self.launch_active = False
+    self.launch_armed = True     # one green-trigger per stop; re-armed once the car moves off
+    self.tl_red_visible = False
+    self.engaged = False
+    self.now = 0.0
+
+  def _start_launch(self, now: float) -> None:
+    if not self.launch_active:
+      self.launch_accel = self.launch_profile["a_start"]
+    self.launch_active = True
+    self.launch_armed = False
+    self.launch_until = now + LAUNCH_WINDOW_S
+
+  def launch_assist(self, v_ego: float, a_e2e: float) -> tuple[bool, float]:
+    """Called by the planner after update(): (active, launch accel floor for the e2e candidate)."""
+    if not self.launch_active:
+      return False, 0.0
+    if (not self.engaged or self.now >= self.launch_until or v_ego >= LAUNCH_END_V or
+        a_e2e <= LAUNCH_E2E_ABORT or self.tl_red_visible or self.highway_suppressed):
+      self.launch_active = False
+      self.launch_accel = 0.0
+      return False, 0.0
+    self.launch_accel = min(self.launch_profile["a_max"], self.launch_accel + self.launch_profile["jerk"] * self.dt)
+    return True, self.launch_accel
+
+  def _clear_stop(self) -> None:
+    self.red_confirm_s = 0.0
+    self.green_confirm_s = 0.0
+    self.lost_s = 0.0
+    self.red_active = False
+    self.red_latched = False
+    self.braking = False
+    self.last_accel = 0.0
+
+  def _refresh_enabled(self) -> bool:
+    if not self.is_tesla:
+      return False
+    if self.frame % max(1, int(round(1.0 / self.dt))) == 0:
+      self.enabled = read_tlssc_enabled(self.param_path)
+      cfg = load_custom_config(self.config_path)
+      self.launch_profile = LAUNCH_PROFILES[cfg["launch_level"]]
+      self.brake_profile = TLSSC_BRAKE_PROFILES[cfg["brake_level"]]
+    self.frame += 1
+    return self.enabled
+
+  def update(self, sm, v_ego: float, a_prev: float, reset_state: bool,
+             now: float | None = None, tlssc_data: dict | None = None) -> tuple[float, bool]:
+    if not self._refresh_enabled():
+      self.reset()
+      return ACCEL_MAX, False
+
+    if now is None:
+      now = time.monotonic()
+
+    cs = sm['carState']
+    sd = sm['selfdriveState']
+    ctrl = sm['controlsState']
+
+    engaged = sd.enabled and not ctrl.forceDecel and not cs.brakePressed
+    self.now = now
+    if not engaged:
+      self.reset()
+      return ACCEL_MAX, False
+    self.engaged = True
+
+    if v_ego > LAUNCH_END_V:
+      self.launch_armed = True
+
+    data = tlssc_data if tlssc_data is not None else read_tlssc_shm(self.shm_path)
+    data_ok = bool(data) and (now - float(data.get("ts", -1e9))) <= SHM_STALE_S
+    light_now = int(data.get("light", 0)) if data_ok else LIGHT_NONE
+    vl_now = int(data.get("vL", 0)) if data_ok else 0
+    ctype_now = int(data.get("ctype", 0)) if data_ok else 0
+    self.tl_red_visible = (ctype_now == CTYPE_TRAFFIC_LIGHT and vl_now == 1 and light_now == LIGHT_RED)
+
+    if cs.gasPressed:
+      # Driver explicitly overrides via accelerator -> release stop/latch immediately and hold off briefly.
+      # A tap from (near) standstill with no red visible is the driver's "go" confirmation: keep pulling away after release.
+      if v_ego < LAUNCH_TRIGGER_MAX_V and not self.tl_red_visible:
+        self._start_launch(now)
+      self._clear_stop()
+      self.gas_override_until = now + GAS_OVERRIDE_COOLDOWN_S
+      return ACCEL_MAX, False
+
+    if not data_ok:
+      self._clear_stop()
+      return ACCEL_MAX, False
+
+    # 1. Highway / closed-access suppression (0x238 + speed limit + speed)
+    ctrl_access = int(data.get("ctrl_access", 0))
+    road_class = int(data.get("road_class", 0))
+    fused_lim_kph = float(data.get("fused_lim_kph", 0.0))
+
+    map_lim_kph = 0.0
+    try:
+      lmd = sm['liveMapDataSP']
+    except KeyError:
+      lmd = None
+    if lmd is not None and getattr(lmd, 'speedLimitValid', False):
+      map_lim_kph = float(lmd.speedLimit) * CV.MS_TO_KPH
+
+    eff_lim_kph = max(fused_lim_kph, map_lim_kph)
+    v_kph = v_ego * CV.MS_TO_KPH
+
+    if ctrl_access == 1:
+      self.highway_confirm_s += self.dt
+      if self.highway_confirm_s >= HIGHWAY_CONFIRM_S:
+        self.highway_hold_until = now + HIGHWAY_HOLDOFF_S
+    else:
+      self.highway_confirm_s = 0.0
+
+    is_highway = (
+      ctrl_access == 1 or
+      now < self.highway_hold_until or
+      v_kph >= HIGHWAY_SPEED_KPH or
+      eff_lim_kph >= HIGHWAY_LIMIT_KPH or
+      (road_class == 1 and eff_lim_kph >= HIGHWAY_CLASS1_LIMIT_KPH)
+    )
+    self.highway_suppressed = is_highway
+    if is_highway:
+      self._clear_stop()
+      return ACCEL_MAX, False
+
+    if now < self.gas_override_until:
+      return ACCEL_MAX, False
+
+    # 2. Parse 0x25D TLSSC signals
+    sm_state = int(data.get("sm", 0))
+    ctype = int(data.get("ctype", 0))
+    dist = float(data.get("dist", 254))
+    light = int(data.get("light", 0))
+    v_light = int(data.get("vL", 0))
+
+    dist_valid = 0.0 <= dist < self.brake_profile["max_dist"]
+    valid_tl_red_ctx = (ctype == CTYPE_TRAFFIC_LIGHT and v_light == 1 and dist_valid and sm_state in SM_ACTIVE_STATES)
+    red_now = valid_tl_red_ctx and light == LIGHT_RED
+    yellow_stop_dist = (v_ego ** 2) / (2.0 * A_YELLOW_MAX_COMFORT) + STOP_BUFFER_M
+    yellow_now = valid_tl_red_ctx and light == LIGHT_YELLOW and dist >= yellow_stop_dist
+    green_now = (ctype == CTYPE_TRAFFIC_LIGHT and light == LIGHT_GREEN and (v_light == 1 or sm_state == SM_CONTINUING))
+
+    # 3. Conservative green release (+ launch assist from a standstill at the light)
+    if green_now:
+      self.green_confirm_s += self.dt
+      self.red_confirm_s = 0.0
+      if self.green_confirm_s >= CONFIRM_GREEN_S:
+        held = self.red_latched or self.braking
+        if v_ego < LAUNCH_TRIGGER_MAX_V and dist < LAUNCH_GREEN_MAX_DIST_M and (held or self.launch_armed):
+          self._start_launch(now)
+        self._clear_stop()
+        return ACCEL_MAX, False
+    else:
+      self.green_confirm_s = 0.0
+
+    # 4. Red / stoppable yellow confirmation + near-line blindspot latch
+    if red_now or yellow_now:
+      self.red_confirm_s += self.dt
+      self.lost_s = 0.0
+      self.last_dist = dist
+      if self.red_confirm_s >= CONFIRM_RED_S:
+        self.red_active = True
+      if self.red_active and dist <= LATCH_DIST_M:
+        self.red_latched = True
+    elif self.red_latched:
+      # Head-car overhead blindspot: 0x25D often switches from TL/RED to STOP/NONE below ~12m while dist keeps counting down
+      if ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid:
+        if dist <= LATCH_DIST_M + 5.0:
+          self.last_dist = dist
+        elif dist > LATCH_DIST_M + 25.0 and v_ego > 2.0:
+          # Clearly moved on to a distant next intersection
+          self._clear_stop()
+          return ACCEL_MAX, False
+      elif v_ego > 3.0:
+        # Moving briskly with no intersection ahead -> release stale latch
+        self.lost_s += self.dt
+        if self.lost_s >= FAR_DROP_RELEASE_S:
+          self._clear_stop()
+          return ACCEL_MAX, False
+    elif self.red_active:
+      # Far unlatched red signal disappeared -> release after debounce
+      self.red_confirm_s = 0.0
+      self.lost_s += self.dt
+      if self.lost_s >= FAR_DROP_RELEASE_S:
+        self._clear_stop()
+        return ACCEL_MAX, False
+    else:
+      self.red_confirm_s = 0.0
+      return ACCEL_MAX, False
+
+    if not (self.red_active or self.red_latched):
+      return ACCEL_MAX, False
+
+    # 5. Smooth stopping acceleration profile targeting STOP_BUFFER_M before stop line
+    d_eff = max(self.last_dist - STOP_BUFFER_M, 0.0)
+
+    # Standstill / final hold at stop line
+    if v_ego < 1.0 and d_eff <= 2.5:
+      self.braking = True
+      self.last_accel = A_TLSSC_HOLD
+      return A_TLSSC_HOLD, True
+
+    a_req = -(v_ego ** 2) / (2.0 * max(d_eff, 0.5))
+
+    if not self.braking:
+      if a_req > self.brake_profile["a_onset"]:
+        # Still far away for current speed -> cruise normally until braking onset point
+        return ACCEL_MAX, False
+      self.braking = True
+      self.last_accel = min(a_prev, 0.0) if not reset_state else min(cs.aEgo, 0.0)
+
+    a_raw = float(np.clip(a_req * 1.05, self.brake_profile["a_min"], A_TLSSC_FINISH_MAX))
+    j_down = self.brake_profile["j_urgent"] if a_req < -2.0 else self.brake_profile["j_comfort"]
+    a_cmd = float(np.clip(a_raw, self.last_accel - j_down * self.dt, self.last_accel + J_TLSSC_RELEASE * self.dt))
+    self.last_accel = a_cmd
+    should_stop = (v_ego < 1.0 and d_eff <= 3.0)
+    return a_cmd, should_stop
