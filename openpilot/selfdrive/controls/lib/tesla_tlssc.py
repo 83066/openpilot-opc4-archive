@@ -44,9 +44,10 @@ FAR_DROP_RELEASE_S = 0.60       # Drop unlatched far red after signal disappears
 GAS_OVERRIDE_COOLDOWN_S = 3.5   # Holdoff after driver taps gas to proceed through intersection
 
 A_ONSET = -0.75                 # Start gentle braking earlier when required decel reaches -0.75 m/s^2
-A_YELLOW_MAX_COMFORT = 3.0      # Stop for yellow when required decel <= 3.0 m/s^2 (~34.5m @ 50kph)
+A_YELLOW_MAX_COMFORT = 2.5      # Stop for yellow when required decel <= 2.5 m/s^2 (~41m @ 50kph)
 A_TLSSC_MIN = -2.4              # Comfortable max TLSSC braking (m/s^2); MPC/E2E retain full emergency braking
-A_TLSSC_URGENT_MIN = -3.0       # Urgent fallback cap when sudden yellow/late red exceeds comfort profile a_min
+A_TLSSC_URGENT_MIN = -2.6       # Moderate urgent fallback cap (gentler than -3.0, enough to stop 50kph in 47m)
+J_TLSSC_URGENT_FALLBACK = 2.5   # m/s^3 responsive ramp when escalating past comfort a_min
 A_TLSSC_HOLD = -1.5             # Standstill hold accel when stopped at stop line
 A_TLSSC_FINISH_MAX = -0.35      # Avoid endless creeping once actively braking
 J_TLSSC_COMFORT = 1.2           # m/s^3 comfortable braking onset jerk
@@ -427,9 +428,13 @@ class TeslaTlsscController:
       self.braking = True
       self.last_accel = min(a_prev, 0.0) if not reset_state else min(cs.aEgo, 0.0)
 
-    a_floor = min(self.brake_profile["a_min"], A_TLSSC_URGENT_MIN) if a_req < self.brake_profile["a_min"] else self.brake_profile["a_min"]
+    urgent_escalate = a_req < self.brake_profile["a_min"]
+    a_floor = min(self.brake_profile["a_min"], A_TLSSC_URGENT_MIN) if urgent_escalate else self.brake_profile["a_min"]
     a_raw = float(np.clip(a_req * 1.05, a_floor, A_TLSSC_FINISH_MAX))
-    j_down = self.brake_profile["j_urgent"] if a_req < max(-2.0, self.brake_profile["a_min"]) else self.brake_profile["j_comfort"]
+    if urgent_escalate:
+      j_down = max(self.brake_profile["j_urgent"], J_TLSSC_URGENT_FALLBACK)
+    else:
+      j_down = self.brake_profile["j_urgent"] if a_req < -2.0 else self.brake_profile["j_comfort"]
     a_cmd = float(np.clip(a_raw, self.last_accel - j_down * self.dt, self.last_accel + J_TLSSC_RELEASE * self.dt))
     self.last_accel = a_cmd
     should_stop = (v_ego < 1.0 and d_eff <= 3.0)

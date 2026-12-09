@@ -277,18 +277,24 @@ SIDE_AVOID_RAMP_RATE = 0.00045     # m^-1 / s (smooth ~1.0-1.3s ramp in/out)
 OBS_MIN_V_KPH = 20.0               # city arterial / expressway
 OBS_MAX_V_KPH = 80.0
 OBS_MIN_DIST_M = 8.0
-OBS_MAX_DIST_M = 38.0
+OBS_MAX_DIST_M = 55.0              # look ahead further (~3.5-5s in city) so we shift early, not last-second
 OBS_MIN_Y_M = 0.75                 # obstacle clearly offset to one side (half-lane intrusion)
-OBS_MAX_Y_M = 1.65                 # still encroaching into our lane
+OBS_MAX_Y_M = 2.05                 # include parked cars hugging or slightly encroaching the lane line
 OBS_MAX_VREL_MS = -1.0             # slower than ego (or absolute speed < 4.0 m/s)
 OBS_SLOW_VLEAD_MS = 4.0
 OBS_HALF_CAR_W_M = 0.96            # Model Y half body width (~1.92 m / 2)
 OBS_LANE_MARGIN_M = 0.30           # minimum clearance to lane line / road edge
 OBS_MIN_OFFSET_M = 0.12            # don't bother nudging if < 12 cm room
 OBS_MAX_OFFSET_M = 0.35            # hard cap: 35 cm max in-lane shift (never cross lane line)
-OBS_MAX_CURV_BIAS = 0.00080        # gentle curvature cap (~1/1250 m)
-OBS_LEAD_MIN_PROB = 0.55
+OBS_MAX_CURV_BIAS = 0.00120        # responsive yet gentle curvature cap (~1/830 m)
+OBS_AVOID_RAMP_RATE = 0.00100      # m^-1 / s (~0.8-1.0s ramp so shift completes well before obstacle)
+OBS_LEAD_MIN_PROB = 0.40
 OBS_LANE_MIN_PROB = 0.35
+OBS_EDGE_MAX_STD = 1.0             # ignore uncertain roadEdge estimates
+OBS_EDGE_LOOKAHEAD_MIN_M = 15.0    # start checking roadEdge pinch 15-45 m ahead
+OBS_EDGE_LOOKAHEAD_MAX_M = 45.0
+OBS_EDGE_PINCH_MIN_M = 0.35        # edge narrows inward by >= 35 cm relative to near baseline
+OBS_EDGE_INTRUDE_MAX_Y_M = 2.25    # narrowed edge must actually encroach near our lane (< 2.25 m)
 
 
 class SideAvoidanceOffsetController:
@@ -312,18 +318,31 @@ class SideAvoidanceOffsetController:
 
   @staticmethod
   def _extract_forward_lead(CS, model_v2, radar_state):
-    """Return (d_rel, y_right, v_rel) in modelV2 device frame (+y = RIGHT, -y = LEFT), or None."""
+    """Return closest qualifying (d_rel, y_right, v_rel) in modelV2 device frame (+y = RIGHT, -y = LEFT), or None."""
+    candidates = []
     if radar_state is not None:
       l1 = getattr(radar_state, "leadOne", None)
       if l1 is not None and getattr(l1, "present", False):
         # radarState.yRel is +LEFT; negate to +RIGHT device convention
-        return float(l1.dRel), float(-l1.yRel), float(l1.vRel)
-    leads = getattr(model_v2, "leadsV3", None)
-    if leads and len(leads) > 0:
-      l0 = leads[0]
-      if getattr(l0, "prob", 0.0) >= OBS_LEAD_MIN_PROB and len(l0.x) > 0 and len(l0.y) > 0 and len(l0.v) > 0:
-        return float(l0.x[0]), float(l0.y[0]), float(l0.v[0]) - float(CS.vEgo)
-    return None
+        candidates.append((float(l1.dRel), float(-l1.yRel), float(l1.vRel)))
+    if not candidates:
+      leads = getattr(model_v2, "leadsV3", None)
+      if leads:
+        for l_item in leads:
+          if getattr(l_item, "prob", 0.0) >= OBS_LEAD_MIN_PROB and len(l_item.x) > 0 and len(l_item.y) > 0 and len(l_item.v) > 0:
+            candidates.append((float(l_item.x[0]), float(l_item.y[0]), float(l_item.v[0]) - float(CS.vEgo)))
+    best = None
+    for d_rel, y_right, v_rel in candidates:
+      if not (OBS_MIN_DIST_M <= d_rel <= OBS_MAX_DIST_M):
+        continue
+      if not (OBS_MIN_Y_M <= abs(y_right) <= OBS_MAX_Y_M):
+        continue
+      v_lead = CS.vEgo + v_rel
+      if v_rel > OBS_MAX_VREL_MS and v_lead >= OBS_SLOW_VLEAD_MS:
+        continue
+      if best is None or d_rel < best[0]:
+        best = (d_rel, y_right, v_rel)
+    return best
 
   @staticmethod
   def _min_boundary_dist(boundary, escape_left: bool, max_x_m: float) -> float | None:
@@ -371,20 +390,71 @@ class SideAvoidanceOffsetController:
       return 0.0
     return min(bounds) - OBS_HALF_CAR_W_M - OBS_LANE_MARGIN_M
 
+  @staticmethod
+  def _road_edge_pinch(edge, is_left: bool) -> tuple[bool, float]:
+    """Detect whether a single roadEdge pinches inward 15-45 m ahead (typical parked roadside car)."""
+    xs = getattr(edge, "x", None)
+    ys = getattr(edge, "y", None)
+    if not xs or not ys or len(xs) != len(ys):
+      return False, 0.0
+    near_dists = []
+    ahead_min = None
+    ahead_x = 0.0
+    for x_val, y_val in zip(xs, ys):
+      x = float(x_val)
+      d = -float(y_val) if is_left else float(y_val)
+      if d <= 0.0:
+        continue
+      if 0.0 <= x <= 6.0:
+        near_dists.append(d)
+      elif OBS_EDGE_LOOKAHEAD_MIN_M <= x <= OBS_EDGE_LOOKAHEAD_MAX_M:
+        if ahead_min is None or d < ahead_min:
+          ahead_min = d
+          ahead_x = x
+    if not near_dists or ahead_min is None:
+      return False, 0.0
+    y_near = min(near_dists)
+    pinch = y_near - ahead_min
+    return (pinch >= OBS_EDGE_PINCH_MIN_M and ahead_min <= OBS_EDGE_INTRUDE_MAX_Y_M), ahead_x
+
+  def _compute_road_edge_intrusion_bias(self, CS, model_v2, v_kph: float) -> float:
+    if not (OBS_MIN_V_KPH <= v_kph <= OBS_MAX_V_KPH):
+      return 0.0
+    road_edges = getattr(model_v2, "roadEdges", None)
+    if not road_edges or len(road_edges) < 2:
+      return 0.0
+    edge_stds = getattr(model_v2, "roadEdgeStds", None)
+    left_ok = (not edge_stds or len(edge_stds) < 2 or float(edge_stds[0]) <= OBS_EDGE_MAX_STD)
+    right_ok = (not edge_stds or len(edge_stds) < 2 or float(edge_stds[1]) <= OBS_EDGE_MAX_STD)
+
+    left_pinch, left_x = self._road_edge_pinch(road_edges[0], is_left=True) if left_ok else (False, 0.0)
+    right_pinch, right_x = self._road_edge_pinch(road_edges[1], is_left=False) if right_ok else (False, 0.0)
+    # Only shift when exactly ONE side pinches (if both narrow, stay centered)
+    if left_pinch == right_pinch:
+      return 0.0
+
+    escape_left = right_pinch
+    pinch_x = right_x if right_pinch else left_x
+    if escape_left and CS.leftBlindspot:
+      return 0.0
+    if (not escape_left) and CS.rightBlindspot:
+      return 0.0
+
+    avail_m = self._escape_side_clearance_m(model_v2, escape_left, max_x_m=pinch_x)
+    if avail_m < OBS_MIN_OFFSET_M:
+      return 0.0
+    offset_m = min(avail_m, OBS_MAX_OFFSET_M)
+    lookahead_m = max(16.0, float(CS.vEgo) * 1.5)
+    curv = min(2.0 * offset_m / (lookahead_m * lookahead_m), OBS_MAX_CURV_BIAS)
+    return curv if escape_left else -curv
+
   def _compute_forward_obstacle_bias(self, CS, model_v2, radar_state, v_kph: float) -> float:
     if not (OBS_MIN_V_KPH <= v_kph <= OBS_MAX_V_KPH):
       return 0.0
     lead = self._extract_forward_lead(CS, model_v2, radar_state)
     if lead is None:
-      return 0.0
-    d_rel, y_right, v_rel = lead
-    if not (OBS_MIN_DIST_M <= d_rel <= OBS_MAX_DIST_M):
-      return 0.0
-    if not (OBS_MIN_Y_M <= abs(y_right) <= OBS_MAX_Y_M):
-      return 0.0
-    v_lead = CS.vEgo + v_rel
-    if v_rel > OBS_MAX_VREL_MS and v_lead >= OBS_SLOW_VLEAD_MS:
-      return 0.0
+      return self._compute_road_edge_intrusion_bias(CS, model_v2, v_kph)
+    d_rel, y_right, _v_rel = lead
 
     # Obstacle on RIGHT (+y_right) -> escape LEFT (+curvature); on LEFT (-y_right) -> escape RIGHT (-curvature)
     escape_left = y_right > 0.0
@@ -397,7 +467,7 @@ class SideAvoidanceOffsetController:
     if avail_m < OBS_MIN_OFFSET_M:
       return 0.0
     offset_m = min(avail_m, OBS_MAX_OFFSET_M)
-    lookahead_m = max(18.0, float(CS.vEgo) * 1.8)
+    lookahead_m = max(16.0, float(CS.vEgo) * 1.5)
     curv = min(2.0 * offset_m / (lookahead_m * lookahead_m), OBS_MAX_CURV_BIAS)
     return curv if escape_left else -curv
 
@@ -414,14 +484,16 @@ class SideAvoidanceOffsetController:
     one_side_only = (CS.leftBlindspot != CS.rightBlindspot)
 
     target_bias = 0.0
+    highway_bsm = (v_kph >= SIDE_AVOID_MIN_V_KPH and one_side_only)
+    ramp_rate = SIDE_AVOID_RAMP_RATE if highway_bsm else OBS_AVOID_RAMP_RATE
     if lc_off and no_blinker and not CS.steeringPressed and not both_bsm and abs(base_curvature) < SIDE_AVOID_MAX_BASE_CURV:
-      if v_kph >= SIDE_AVOID_MIN_V_KPH and one_side_only:
+      if highway_bsm:
         # Highway adjacent blindspot nudge: +curvature = left, -curvature = right
         target_bias = -SIDE_AVOID_CURV_BIAS if CS.leftBlindspot else SIDE_AVOID_CURV_BIAS
       else:
         target_bias = self._compute_forward_obstacle_bias(CS, model_v2, radar_state, v_kph)
 
-    max_step = SIDE_AVOID_RAMP_RATE * dt
+    max_step = ramp_rate * dt
     if target_bias > self._bias:
       self._bias = min(target_bias, self._bias + max_step)
     elif target_bias < self._bias:

@@ -280,3 +280,38 @@ class TestForwardAvoidanceRadar(unittest.TestCase):
     model.leadsV3 = [SimpleNamespace(prob=0.9, x=[20.0], y=[-1.0], v=[6.0])]
     ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
     self.assertLess(ctrl.side_avoid._bias, 0.0)
+
+  def test_early_road_edge_pinch_and_secondary_lead_avoidance(self):
+    avoid = SideAvoidanceOffsetController()
+    avoid._enabled = True
+    avoid._refresh_config = lambda: None
+    cs = SimpleNamespace(vEgo=11.0, leftBlinker=False, rightBlinker=False,
+                         leftBlindspot=False, rightBlindspot=False, steeringPressed=False)
+
+    # 1. Right roadEdge pinches inward from 2.4 m to 1.85 m at x=35 m (parked roadside car, no lead!)
+    xs = [0.0, 5.0, 15.0, 25.0, 35.0, 45.0]
+    model = SimpleNamespace(
+      meta=SimpleNamespace(laneChangeState=log.LaneChangeState.off),
+      laneLines=[SimpleNamespace(x=xs, y=[-5.0]*6), SimpleNamespace(x=xs, y=[-1.85]*6),
+                 SimpleNamespace(x=xs, y=[1.85]*6), SimpleNamespace(x=xs, y=[5.0]*6)],
+      laneLineProbs=[1.0] * 4,
+      roadEdges=[SimpleNamespace(x=xs, y=[-3.5]*6), SimpleNamespace(x=xs, y=[2.4, 2.4, 2.3, 2.0, 1.85, 2.3])],
+      roadEdgeStds=[0.2, 0.2],
+      leadsV3=[],
+    )
+    bias_out = avoid.update(cs, model, True, 0.0, dt=0.05)
+    self.assertGreater(bias_out, 0.0)  # shifts LEFT (+curvature) away from right parked car
+
+    # 2. Both edges pinch symmetrically (narrow lane/toll) -> stay centered
+    avoid.reset()
+    model.roadEdges[0] = SimpleNamespace(x=xs, y=[-2.4, -2.4, -2.3, -2.0, -1.85, -2.3])
+    self.assertEqual(avoid.update(cs, model, True, 0.0, dt=0.05), 0.0)
+
+    # 3. Secondary lead at 50 m, y=+1.9 m (hugging right line), prob=0.45 -> detected early
+    avoid.reset()
+    model.roadEdges = [SimpleNamespace(x=xs, y=[-3.5]*6), SimpleNamespace(x=xs, y=[3.5]*6)]
+    model.leadsV3 = [
+      SimpleNamespace(prob=0.9, x=[70.0], y=[0.1], v=[11.0]),
+      SimpleNamespace(prob=0.45, x=[50.0], y=[1.9], v=[0.0]),
+    ]
+    self.assertGreater(avoid.update(cs, model, True, 0.0, dt=0.05), 0.0)
