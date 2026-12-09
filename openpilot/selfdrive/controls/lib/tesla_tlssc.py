@@ -255,8 +255,10 @@ class TeslaTlsscController:
 
     if cs.gasPressed:
       # Driver explicitly overrides via accelerator -> release stop/latch immediately and hold off briefly.
-      # A tap from (near) standstill with no red visible is the driver's "go" confirmation: keep pulling away after release.
-      if v_ego < LAUNCH_TRIGGER_MAX_V and not self.tl_red_visible:
+      # Only treat a gas tap as a TLSSC "go" confirmation when TLSSC was actively holding/braking for a red light,
+      # so manual gas taps without a traffic-light stop never trigger spurious launch acceleration.
+      had_tl_stop = self.red_latched or self.braking
+      if had_tl_stop and v_ego < LAUNCH_TRIGGER_MAX_V and not self.tl_red_visible:
         self._start_launch(now)
       self._clear_stop()
       self.gas_override_until = now + GAS_OVERRIDE_COOLDOWN_S

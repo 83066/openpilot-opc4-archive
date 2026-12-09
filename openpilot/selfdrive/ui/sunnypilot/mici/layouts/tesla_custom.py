@@ -104,7 +104,7 @@ class TeslaCustomLayoutMici(NavScroller):
       "旁车微避让",
       initial_state=get_side_avoid_enabled(),
       toggle_callback=set_side_avoid_enabled,
-      description="高速/高架（≥60 km/h）单侧盲区有旁车或大车时，在车道内自动向反方向微偏约 18cm，通过后平顺回中。\n修改后 1 秒内生效。",
+      description="高速（≥60 km/h）盲区旁车微偏约 18cm；城区（20~80 km/h）前方占半道慢车/障碍按沿途车道余量微偏（最大 35cm、不越线）。\n修改后 1 秒内生效。",
     )
     self._blinker_pause_toggle = BigToggle(
       "低速打灯让权",

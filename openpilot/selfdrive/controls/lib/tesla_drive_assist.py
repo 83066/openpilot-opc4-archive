@@ -326,25 +326,47 @@ class SideAvoidanceOffsetController:
     return None
 
   @staticmethod
-  def _escape_side_clearance_m(model_v2, escape_left: bool) -> float:
-    """Compute available in-lane lateral shift (m) on the escape side without crossing lane line or road edge."""
+  def _min_boundary_dist(boundary, escape_left: bool, max_x_m: float) -> float | None:
+    ys = getattr(boundary, "y", None)
+    if not ys or len(ys) == 0:
+      return None
+    xs = getattr(boundary, "x", None)
+    dists = []
+    if xs is not None and len(xs) == len(ys) and max_x_m > 0.0:
+      limit_x = max_x_m + 3.0
+      for i, (x_val, y_val) in enumerate(zip(xs, ys)):
+        if i == 0 or (0.0 <= float(x_val) <= limit_x):
+          dists.append(-float(y_val) if escape_left else float(y_val))
+        elif float(x_val) > limit_x:
+          # Include the first sample past the obstacle for interpolation coverage
+          dists.append(-float(y_val) if escape_left else float(y_val))
+          break
+    else:
+      dists.append(-float(ys[0]) if escape_left else float(ys[0]))
+    if not dists:
+      return None
+    min_d = min(dists)
+    return min_d if min_d > 0.0 else 0.0
+
+  @classmethod
+  def _escape_side_clearance_m(cls, model_v2, escape_left: bool, max_x_m: float = 0.0) -> float:
+    """Compute minimum available in-lane lateral shift (m) along the path up to the obstacle."""
     bounds = []
     lane_lines = getattr(model_v2, "laneLines", None)
     lane_probs = getattr(model_v2, "laneLineProbs", None)
     if lane_lines and len(lane_lines) >= 4:
       idx = 1 if escape_left else 2
       prob = float(lane_probs[idx]) if (lane_probs and len(lane_probs) > idx) else 0.0
-      if prob >= OBS_LANE_MIN_PROB and len(lane_lines[idx].y) > 0:
-        dist = -float(lane_lines[idx].y[0]) if escape_left else float(lane_lines[idx].y[0])
-        if dist > 0.0:
+      if prob >= OBS_LANE_MIN_PROB:
+        dist = cls._min_boundary_dist(lane_lines[idx], escape_left, max_x_m)
+        if dist is not None:
           bounds.append(dist)
     road_edges = getattr(model_v2, "roadEdges", None)
     if road_edges and len(road_edges) >= 2:
       eidx = 0 if escape_left else 1
-      if len(road_edges[eidx].y) > 0:
-        edist = -float(road_edges[eidx].y[0]) if escape_left else float(road_edges[eidx].y[0])
-        if edist > 0.0:
-          bounds.append(edist)
+      edist = cls._min_boundary_dist(road_edges[eidx], escape_left, max_x_m)
+      if edist is not None:
+        bounds.append(edist)
     if not bounds:
       return 0.0
     return min(bounds) - OBS_HALF_CAR_W_M - OBS_LANE_MARGIN_M
@@ -371,7 +393,7 @@ class SideAvoidanceOffsetController:
     if (not escape_left) and CS.rightBlindspot:
       return 0.0
 
-    avail_m = self._escape_side_clearance_m(model_v2, escape_left)
+    avail_m = self._escape_side_clearance_m(model_v2, escape_left, max_x_m=d_rel)
     if avail_m < OBS_MIN_OFFSET_M:
       return 0.0
     offset_m = min(avail_m, OBS_MAX_OFFSET_M)

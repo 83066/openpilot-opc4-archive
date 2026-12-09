@@ -37,8 +37,9 @@ class TestTrafficLightCAN(unittest.TestCase):
       interface.update([(101_000_000_000, [saturated])])
 
     payloads = [call.args[0] for call in dump.call_args_list]
-    self.assertEqual([data["dist"] for data in payloads], [61.0, 61.0, 255.0])
-    self.assertEqual([data["ts"] for data in payloads], [100.0, 100.0, 101.0])
+    # Unchanged middle cycle (no new 0x25D frame) is deduplicated instead of rewriting shm
+    self.assertEqual([data["dist"] for data in payloads], [61.0, 255.0])
+    self.assertEqual([data["ts"] for data in payloads], [100.0, 101.0])
 
   def make_planner(self):
     controller = TeslaTlsscController(dt=0.05)

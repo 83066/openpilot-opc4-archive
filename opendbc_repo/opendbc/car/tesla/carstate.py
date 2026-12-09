@@ -52,6 +52,7 @@ class CarState(CarStateBase, CarStateExt):
     self.eap_handoff_until = -10.0
     self.eap_handoff_disengaging = False
     self.tlssc_last_write = -1.0
+    self.tlssc_last_payload = None
 
   def update_autopark_state(self, autopark_state: str, cruise_enabled: bool):
     autopark_now = autopark_state in ("STARTED", "ACTIVE", "COMPLETE", "PAUSED", "RESUMED", "SELFPARK_STARTED")
@@ -301,10 +302,12 @@ class CarState(CarStateBase, CarStateExt):
           "road_class": road_class,
           "fused_lim_kph": float(ret_sp.speedLimit * CV.MS_TO_KPH),
         }
-        tmp_path = "/dev/shm/tesla_tlssc.json.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-          json.dump(payload, f, separators=(",", ":"))
-        os.replace(tmp_path, "/dev/shm/tesla_tlssc.json")
+        if payload != self.tlssc_last_payload:
+          self.tlssc_last_payload = payload
+          tmp_path = "/dev/shm/tesla_tlssc.json.tmp"
+          with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, separators=(",", ":"))
+          os.replace(tmp_path, "/dev/shm/tesla_tlssc.json")
       except Exception:
         pass
 
