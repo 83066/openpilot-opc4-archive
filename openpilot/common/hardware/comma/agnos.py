@@ -1,39 +1,216 @@
 #!/usr/bin/env python3
 import hashlib
 import json
+import logging
 import lzma
 import os
 import struct
 import subprocess
 import time
 from collections.abc import Generator
+from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 
 SPARSE_CHUNK_FMT = struct.Struct('H2xI4x')
 
 AGNOS_MANIFEST_FILE = "openpilot/system/hardware/comma/agnos.json"
+AGNOS_MIRROR_CONFIG = Path("/data/agnos_mirror")
+OFFICIAL_AGNOS_PREFIX = "https://commadist.azureedge.net/agnosupdate"
+
+# Ordered mirror cache populated once per process by probe_mirrors()
+_CACHED_MIRROR_ORDER: list[str] | None = None
+
+
+def _load_configured_mirrors() -> list[str]:
+  """Load optional mirror URL prefixes from AGNOS_MIRROR env var and /data/agnos_mirror."""
+  mirrors: list[str] = []
+
+  env_val = os.environ.get("AGNOS_MIRROR", "").strip()
+  if env_val:
+    for item in env_val.split(","):
+      item = item.strip().rstrip("/")
+      if item and item not in mirrors:
+        mirrors.append(item)
+
+  try:
+    if AGNOS_MIRROR_CONFIG.exists():
+      for raw_line in AGNOS_MIRROR_CONFIG.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip().rstrip("/")
+        if line and not line.startswith("#") and line not in mirrors:
+          mirrors.append(line)
+  except OSError:
+    pass
+
+  return mirrors
+
+
+def _rewrite_url_with_prefix(orig_url: str, prefix: str) -> str:
+  """Rewrite an AGNOS partition URL to use a mirror prefix."""
+  prefix = prefix.rstrip("/")
+  if orig_url.startswith(OFFICIAL_AGNOS_PREFIX):
+    suffix = orig_url[len(OFFICIAL_AGNOS_PREFIX):]
+    return f"{prefix}{suffix}"
+  filename = os.path.basename(urlparse(orig_url).path)
+  return f"{prefix}/{filename}"
+
+
+def resolve_candidate_urls(orig_url: str) -> list[str]:
+  """Return ordered candidate URLs (configured mirrors + official fallback)."""
+  global _CACHED_MIRROR_ORDER
+  mirrors = _load_configured_mirrors()
+  if not mirrors:
+    return [orig_url]
+
+  if _CACHED_MIRROR_ORDER is None:
+    _CACHED_MIRROR_ORDER = probe_mirrors(mirrors, orig_url)
+
+  urls: list[str] = []
+  for prefix in _CACHED_MIRROR_ORDER:
+    candidate = orig_url if prefix == "__OFFICIAL__" else _rewrite_url_with_prefix(orig_url, prefix)
+    if candidate not in urls:
+      urls.append(candidate)
+  if orig_url not in urls:
+    urls.append(orig_url)
+  return urls
+
+
+def probe_mirrors(mirrors: list[str], sample_url: str, timeout: float = 5.0) -> list[str]:
+  """Probe configured mirrors and the official source, ranking reachable ones fastest-first."""
+  candidates: list[tuple[str, str]] = [(m, _rewrite_url_with_prefix(sample_url, m)) for m in mirrors]
+  candidates.append(("__OFFICIAL__", sample_url))
+
+  reachable: list[tuple[float, str]] = []
+  unreachable: list[str] = []
+
+  for tag, url in candidates:
+    t0 = time.monotonic()
+    try:
+      r = requests.get(
+        url,
+        headers={'Accept-Encoding': 'identity', 'Range': 'bytes=0-0'},
+        stream=True,
+        timeout=timeout,
+      )
+      status = r.status_code
+      r.close()
+      if status in (200, 206):
+        dt = time.monotonic() - t0
+        reachable.append((dt, tag))
+        logging.info(f"AGNOS source probe OK ({dt*1000:.0f}ms, HTTP {status}): {url}")
+      else:
+        unreachable.append(tag)
+        logging.warning(f"AGNOS source probe HTTP {status}: {url}")
+    except requests.exceptions.RequestException as e:
+      unreachable.append(tag)
+      logging.warning(f"AGNOS source probe failed ({e}): {url}")
+
+  reachable.sort(key=lambda x: x[0])
+  ordered = [tag for _, tag in reachable] + unreachable
+  return ordered
 
 
 class StreamingDecompressor:
-  def __init__(self, url: str) -> None:
-    self.buf = b""
+  """Streaming XZ downloader with HTTP Range resume and automatic mirror failover."""
 
-    self.req = requests.get(url, stream=True, headers={'Accept-Encoding': 'identity'}, timeout=60)
-    self.it = self.req.iter_content(chunk_size=1024 * 1024)
+  MAX_RESUME_RETRIES = 30
+  FAILOVER_THRESHOLD = 2
+
+  def __init__(self, url: str) -> None:
+    self.urls = resolve_candidate_urls(url)
+    self.url_idx = 0
+    self.buf = b""
+    self.bytes_downloaded = 0
+    self.req: requests.Response | None = None
+    self.it = None
     self.decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_AUTO)
     self.eof = False
     self.sha256 = hashlib.sha256()
 
+  def _close_stream(self) -> None:
+    if self.req is not None:
+      try:
+        self.req.close()
+      except Exception:
+        pass
+      self.req = None
+      self.it = None
+
+  def _open_stream(self) -> None:
+    self._close_stream()
+    url = self.urls[self.url_idx]
+    headers = {'Accept-Encoding': 'identity'}
+    if self.bytes_downloaded > 0:
+      headers['Range'] = f'bytes={self.bytes_downloaded}-'
+
+    req = requests.get(url, stream=True, headers=headers, timeout=(15, 30))
+    if self.bytes_downloaded > 0:
+      if req.status_code == 206:
+        content_range = req.headers.get('Content-Range', '')
+        expected_prefix = f'bytes {self.bytes_downloaded}-'
+        if content_range and not content_range.startswith(expected_prefix):
+          req.close()
+          raise requests.exceptions.RequestException(
+            f"Unexpected Content-Range '{content_range}', expected '{expected_prefix}...'"
+          )
+      elif req.status_code == 416:
+        # Already at EOF
+        req.close()
+        self.eof = True
+        return
+      else:
+        status = req.status_code
+        req.close()
+        raise requests.exceptions.RequestException(
+          f"Server at {url} did not honor Range request (HTTP {status})"
+        )
+    else:
+      req.raise_for_status()
+
+    self.req = req
+    self.it = req.iter_content(chunk_size=64 * 1024)
+
+  def _next_compressed_chunk(self) -> bytes:
+    consecutive_url_errors = 0
+    for attempt in range(self.MAX_RESUME_RETRIES):
+      try:
+        if self.req is None or self.it is None:
+          self._open_stream()
+          if self.eof:
+            return b""
+        chunk = next(self.it)
+        if chunk:
+          self.bytes_downloaded += len(chunk)
+          return chunk
+        # Empty keep-alive chunk, continue loop
+      except StopIteration:
+        self.eof = True
+        self._close_stream()
+        return b""
+      except (requests.exceptions.RequestException, OSError) as e:
+        self._close_stream()
+        consecutive_url_errors += 1
+        cur_url = self.urls[self.url_idx]
+        logging.warning(
+          f"AGNOS stream interrupted at {self.bytes_downloaded} bytes on {cur_url} "
+          f"(attempt {attempt + 1}/{self.MAX_RESUME_RETRIES}): {e}"
+        )
+        if len(self.urls) > 1 and consecutive_url_errors >= self.FAILOVER_THRESHOLD:
+          self.url_idx = (self.url_idx + 1) % len(self.urls)
+          consecutive_url_errors = 0
+          logging.info(f"AGNOS switching download source to: {self.urls[self.url_idx]}")
+        time.sleep(min(2 * (attempt + 1), 10))
+
+    raise requests.exceptions.RequestException(
+      f"Exceeded {self.MAX_RESUME_RETRIES} resume attempts at {self.bytes_downloaded} bytes"
+    )
+
   def read(self, length: int) -> bytes:
     while len(self.buf) < length and not self.eof:
       if self.decompressor.needs_input:
-        self.req.raise_for_status()
-
-        try:
-          compressed = next(self.it)
-        except StopIteration:
-          self.eof = True
+        compressed = self._next_compressed_chunk()
+        if not compressed and self.eof:
           break
       else:
         compressed = b''
@@ -42,6 +219,7 @@ class StreamingDecompressor:
 
       if self.decompressor.eof:
         self.eof = True
+        self._close_stream()
         break
 
     result = self.buf[:length]
@@ -258,7 +436,6 @@ def verify_agnos_update(manifest_path: str, target_slot_number: int) -> bool:
 
 if __name__ == "__main__":
   import argparse
-  import logging
 
   parser = argparse.ArgumentParser(description="Flash and verify AGNOS update",
                                    formatter_class=argparse.ArgumentDefaultsHelpFormatter)
