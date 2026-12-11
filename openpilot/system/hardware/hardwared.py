@@ -21,7 +21,16 @@ from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.git import get_short_branch
-from openpilot.common.hardware.usb import CHESTNUT_FW_VERSION, CHESTNUT_USB_PRODUCT, get_usb_state, get_usb_topology, is_chestnut_usb_id, set_usb_state
+from openpilot.common.hardware.usb import (
+  CHESTNUT_FW_VERSION,
+  CHESTNUT_USB_PRODUCT,
+  cable_connected,
+  get_usb_state,
+  get_usb_topology,
+  is_chestnut_usb_id,
+  set_usb_state,
+  usb_host_connected,
+)
 from openpilot.common.linux import LinuxSystemStats
 from openpilot.system.loggerd.config import get_available_percent
 from openpilot.common.swaglog import cloudlog
@@ -41,6 +50,69 @@ TEMP_TAU = 5.   # 5s time constant
 DISCONNECT_TIMEOUT = 5.  # wait 5 seconds before going offroad after disconnect so you get an alert
 PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)  # 1.5x the expected pandaState frequency
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
+
+class AcceleratorAutoSwitch:
+  """Automatically switches between native Chestnut eGPU and Jetlink USB mode on hotplug.
+  - Native Chestnut detected (runtime or ROM): forces JetlinkLink 1 (usb) -> 0 (off) so jetlinkd yields USB port.
+  - USB host (Mac/Jetson) detected with JetlinkSpec configured & no Chestnut: enables JetlinkLink 1 (usb).
+  - Unplugged after auto-enabling USB Jetlink: resets JetlinkLink -> 0 (off) so next Chestnut boot is instant.
+  Never touches manual iOS (2) or Wi-Fi (3) Jetlink modes."""
+
+  HOST_DEBOUNCE_TICKS = 2     # 1.0 s at 2 Hz
+  UNPLUG_DEBOUNCE_TICKS = 4   # 2.0 s at 2 Hz
+
+  def __init__(self, params: Params):
+    self._params = params
+    self._auto_enabled_usb = False
+    self._host_ticks = 0
+    self._unplug_ticks = 0
+
+  def _read_link_mode(self) -> int:
+    try:
+      val = self._params.get("JetlinkLink")
+      if val is None:
+        return 0
+      return int(val)
+    except (ValueError, TypeError):
+      return 0
+
+  def update(self, usb_state: list[dict], cable: bool | None = None, host: bool | None = None) -> None:
+    chestnut_any = any(
+      is_chestnut_usb_id(int(d.get("vendorId", 0)), int(d.get("productId", 0)), include_bootloader=True)
+      for d in usb_state
+    )
+    is_cable = cable_connected() if cable is None else cable
+    is_host = usb_host_connected() if host is None else host
+    mode = self._read_link_mode()
+
+    if chestnut_any:
+      self._host_ticks = 0
+      self._unplug_ticks = 0
+      self._auto_enabled_usb = False
+      if mode == 1:
+        cloudlog.warning("Auto-switching JetlinkLink 1->0: native Chestnut eGPU detected")
+        self._params.put("JetlinkLink", "0")
+      return
+
+    if is_host:
+      self._unplug_ticks = 0
+      self._host_ticks += 1
+      if self._host_ticks >= self.HOST_DEBOUNCE_TICKS and mode == 0 and self._params.get("JetlinkSpec"):
+        cloudlog.warning("Auto-switching JetlinkLink 0->1 (usb): USB host detected with JetlinkSpec present")
+        self._params.put("JetlinkLink", "1")
+        self._auto_enabled_usb = True
+      return
+
+    self._host_ticks = 0
+    if not is_cable:
+      self._unplug_ticks += 1
+      if self._auto_enabled_usb and mode == 1 and self._unplug_ticks >= self.UNPLUG_DEBOUNCE_TICKS:
+        cloudlog.warning("Auto-switching JetlinkLink 1->0: USB host unplugged")
+        self._params.put("JetlinkLink", "0")
+        self._auto_enabled_usb = False
+    else:
+      self._unplug_ticks = 0
+
 
 class Chestnut:
   # flash before going onroad, modeld ignores chestnut until the product string matches
@@ -269,6 +341,7 @@ def hardware_thread(end_event, hw_queue, usb_queue) -> None:
   chestnut = Chestnut()
   chestnut_status = ChestnutStatus()
   chestnut_ejector = ChestnutEjector(params)
+  accel_auto_switch = AcceleratorAutoSwitch(params)
   branch = get_short_branch()
 
   build_metadata = get_build_metadata()
@@ -342,6 +415,7 @@ def hardware_thread(end_event, hw_queue, usb_queue) -> None:
     msg.deviceState.screenBrightnessPercent = HARDWARE.get_screen_brightness()
 
     set_usb_state(msg.deviceState, usb_state)
+    accel_auto_switch.update(usb_state)
     chestnut.update(started_ts is None, usb_state)
     chestnut_state = sm["chestnutState"]
     chestnut_valid = sm.alive["chestnutState"] and sm.valid["chestnutState"]

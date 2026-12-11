@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 
 from openpilot.common.hardware import AGNOS
-from openpilot.common.hardware.usb import CHESTNUT_USB_PRODUCT, USB_DEVICES_PATH, is_chestnut_usb_id
+from openpilot.common.hardware.usb import CHESTNUT_USB_PRODUCT, USB_DEVICES_PATH, is_chestnut_usb_id, usb_host_connected
 
 MODELS_DIR = Path(__file__).resolve().parent / 'models'
 
@@ -30,10 +30,22 @@ def chestnut_present() -> bool:
       pass
   return False
 
+def chestnut_bootloader_present() -> bool:
+  for d in USB_DEVICES_PATH.glob("*"):
+    try:
+      usb_id = (int((d / "idVendor").read_text(), 16), int((d / "idProduct").read_text(), 16))
+      if is_chestnut_usb_id(*usb_id, include_bootloader=True):
+        return True
+    except Exception:
+      pass
+  return False
+
 def wait_for_chestnut(timeout: float = 10.) -> None:
-  # the cable is detected before chestnut enumerates
+  # the cable is detected before chestnut enumerates; abort early if a USB host (Mac/PC) attaches instead
   st = time.monotonic()
   while not chestnut_present():
+    if usb_host_connected():
+      raise RuntimeError("usb host detected, aborting chestnut wait")
     if time.monotonic() - st > timeout:
       raise TimeoutError("chestnut did not enumerate")
     time.sleep(0.1)
