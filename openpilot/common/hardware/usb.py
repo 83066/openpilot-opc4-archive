@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 
 CHESTNUT_FW_VERSION = "8516b768"
@@ -9,6 +8,9 @@ USB_DEVICES_PATH = Path("/sys/bus/usb/devices")
 TYPEC_CC_ORIENTATION_PATH = Path("/sys/class/power_supply/usb/typec_cc_orientation")
 UDC_PATH = Path("/sys/class/udc")
 EXTCON_PATH = Path("/sys/class/extcon")
+USBPD_DATA_ROLE_PATH = Path("/sys/class/usbpd/usbpd0/current_dr")
+DUAL_ROLE_DATA_ROLE_PATH = Path("/sys/class/dual_role_usb/otg_default/data_role")
+CHARGER_TYPE_PATH = Path("/sys/class/power_supply/usb/real_type")
 PRIMARY_USB_CONTROLLER = "a600000.ssusb"
 
 
@@ -17,11 +19,9 @@ def is_chestnut_usb_id(vendor_id: int, product_id: int, include_bootloader: bool
   return (vendor_id, product_id) in ids
 
 
-def get_usb_topology() -> set[str]:
-  try:
-    return set(os.listdir(USB_DEVICES_PATH))
-  except OSError:
-    return set()
+def get_usb_topology() -> set[tuple[str, str | None]]:
+  # A Chestnut can come back at the same port after flashing while getting a new address.
+  return {(device.name, read(device / "devnum")) for device in usb_devices()}
 
 
 def read(path: Path) -> str | None:
@@ -43,14 +43,17 @@ def cable_connected() -> bool:
 
 
 def usb_host_connected() -> bool:
-  """Whether a USB host (e.g. a Mac/PC/Jetson) is on the USB-C port.
-  Checks both UDC state (when a gadget is bound) and Type-C extcon peripheral state
-  (USB=1 & USB_HOST=0, which detects a connected USB host even before jetlinkd binds a gadget)."""
+  """Whether the comma is the USB device, including before the gadget binds."""
+  role = read(USBPD_DATA_ROLE_PATH) or read(DUAL_ROLE_DATA_ROLE_PATH)
+  if role in ("dfp", "host"):
+    return False  # Ignore a stale extcon or UDC report while hosting a peripheral.
   try:
-    if any(read(p) not in (None, "not attached") for p in UDC_PATH.glob("*/state")):
+    if any(read(p) in ("default", "addressed", "configured", "suspended") for p in UDC_PATH.glob("*/state")):
       return True
   except OSError:
     pass
+  if read(CHARGER_TYPE_PATH) in ("USB_DCP", "USB_HVDCP", "USB_HVDCP_3", "USB_HVDCP_3P5"):
+    return False
   try:
     for p in EXTCON_PATH.glob("*/state"):
       txt = read(p) or ""
@@ -59,7 +62,8 @@ def usb_host_connected() -> bool:
         return True
   except OSError:
     pass
-  return False
+  # The PD policy engine can know the data role before extcon reports USB.
+  return role in ("ufp", "device") and cable_connected()
 
 
 def usb_devices() -> list[Path]:

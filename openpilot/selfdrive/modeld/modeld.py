@@ -253,7 +253,7 @@ def main(demo=False):
   params = Params()
   params.put_bool("ChestnutLoading", CHESTNUT)
   params.remove("ChestnutActive")
-  jetlink_adapter.prepare(CHESTNUT)  # before going realtime
+  jetlink_prepared = jetlink_adapter.prepare(CHESTNUT)  # before going realtime
 
   gc.disable()
 
@@ -304,7 +304,6 @@ def main(demo=False):
       # A USB host (Mac/PC for Jetlink) attached instead of a Chestnut eGPU: skip retry & hand off cleanly
       cloudlog.warning("USB host detected during chestnut load, handing off cleanly to Jetlink/small model")
       CHESTNUT = False
-      jetlink_adapter.prepare(False)
     elif model is None and not params.get_bool("ChestnutRetry"):
       # a crank can cut the chestnut power during the load, retry once with an onroad cycle
       cloudlog.error("big model load failed, cycling onroad to retry")
@@ -318,6 +317,10 @@ def main(demo=False):
     model = small_model
   elif small_model is not None:
     small_model.warmup()  # the chestnut's fallback: its first run is ~1.3 s
+  # The host can arrive during camera/model startup, before hardwared has enabled
+  # USB Jetlink and the owner has created its endpoints.
+  if not CHESTNUT and not jetlink_prepared:
+    jetlink_adapter.prepare(False)
   model = jetlink_adapter.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
   assert model is not None
   params.put_bool("ChestnutLoading", False)

@@ -54,7 +54,7 @@ ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycl
 class AcceleratorAutoSwitch:
   """Automatically switches between native Chestnut eGPU and Jetlink USB mode on hotplug.
   - Native Chestnut detected (runtime or ROM): forces JetlinkLink 1 (usb) -> 0 (off) so jetlinkd yields USB port.
-  - USB host (Mac/Jetson) detected with JetlinkSpec configured & no Chestnut: enables JetlinkLink 1 (usb).
+  - USB host (Mac/Jetson) detected with no Chestnut: enables JetlinkLink 1 (usb), including first setup.
   - Unplugged after auto-enabling USB Jetlink: resets JetlinkLink -> 0 (off) so next Chestnut boot is instant.
   Never touches manual iOS (2) or Wi-Fi (3) Jetlink modes."""
 
@@ -91,15 +91,15 @@ class AcceleratorAutoSwitch:
       self._auto_enabled_usb = False
       if mode == 1:
         cloudlog.warning("Auto-switching JetlinkLink 1->0: native Chestnut eGPU detected")
-        self._params.put("JetlinkLink", "0")
+        self._params.put("JetlinkLink", 0)
       return
 
     if is_host:
       self._unplug_ticks = 0
       self._host_ticks += 1
-      if self._host_ticks >= self.HOST_DEBOUNCE_TICKS and mode == 0 and self._params.get("JetlinkSpec"):
-        cloudlog.warning("Auto-switching JetlinkLink 0->1 (usb): USB host detected with JetlinkSpec present")
-        self._params.put("JetlinkLink", "1")
+      if self._host_ticks >= self.HOST_DEBOUNCE_TICKS and mode == 0:
+        cloudlog.warning("Auto-switching JetlinkLink 0->1 (usb): USB host detected")
+        self._params.put("JetlinkLink", 1)
         self._auto_enabled_usb = True
       return
 
@@ -108,7 +108,7 @@ class AcceleratorAutoSwitch:
       self._unplug_ticks += 1
       if self._auto_enabled_usb and mode == 1 and self._unplug_ticks >= self.UNPLUG_DEBOUNCE_TICKS:
         cloudlog.warning("Auto-switching JetlinkLink 1->0: USB host unplugged")
-        self._params.put("JetlinkLink", "0")
+        self._params.put("JetlinkLink", 0)
         self._auto_enabled_usb = False
     else:
       self._unplug_ticks = 0

@@ -26,7 +26,8 @@ import time
 from setproctitle import setproctitle
 
 import openpilot.cereal.messaging as messaging
-from openpilot.selfdrive.modeld.helpers import wait_for_chestnut
+from openpilot.common.hardware.usb import usb_host_connected
+from openpilot.selfdrive.modeld.helpers import chestnut_bootloader_present, wait_for_chestnut
 from openpilot.cereal import log
 from opendbc.car.structs import car
 from openpilot.cereal.services import SERVICE_LIST
@@ -269,8 +270,8 @@ def main(demo=False):
   setproctitle(PROCESS_NAME)
 
   CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and \
-    (chestnut_present() or jetlink_adapter.chestnut_cable())
-  jetlink_adapter.prepare(CHESTNUT)  # before going realtime
+    (chestnut_bootloader_present() or jetlink_adapter.chestnut_cable())
+  jetlink_prepared = jetlink_adapter.prepare(CHESTNUT)  # before going realtime
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -326,7 +327,10 @@ def main(demo=False):
     loader.start()
     loader.join(BIG_MODEL_TIMEOUT)
     model = big_model
-    if model is None and not params.get_bool("ChestnutRetry"):
+    if model is None and usb_host_connected():
+      cloudlog.warning("USB host detected during chestnut load, handing off to Jetlink/small model")
+      CHESTNUT = False
+    elif model is None and not params.get_bool("ChestnutRetry"):
       # a crank can cut the chestnut power during the load, retry once with an onroad cycle
       cloudlog.error("big model load failed, cycling onroad to retry")
       params.put_bool("ChestnutRetry", True)
@@ -339,6 +343,8 @@ def main(demo=False):
     model = small_model
   elif small_model is not None:
     small_model.warmup()  # the chestnut's fallback: its first run is ~1.3 s
+  if not CHESTNUT and not jetlink_prepared:
+    jetlink_adapter.prepare(False)
   model = jetlink_adapter.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
   params.put_bool("ChestnutLoading", False)
   assert model is not None
