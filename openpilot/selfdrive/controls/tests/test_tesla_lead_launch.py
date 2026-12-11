@@ -27,12 +27,12 @@ except ImportError:
   sys.modules["openpilot.common.realtime"] = rt_mod
 
 from openpilot.selfdrive.controls.lib import tesla_custom_config as cfg_mod
-from openpilot.selfdrive.controls.lib.tesla_drive_assist import LeadPullawayLaunchController
+from openpilot.selfdrive.controls.lib.tesla_drive_assist import LeadPullawayLaunchController, P4RadarUdpClient
 
 
 class TestLeadPullawayLaunch(unittest.TestCase):
   def _make_ctrl(self, level: int) -> LeadPullawayLaunchController:
-    ctrl = LeadPullawayLaunchController()
+    ctrl = LeadPullawayLaunchController(p4_radar=P4RadarUdpClient(enabled=False))
     ctrl._profile = cfg_mod.LEAD_LAUNCH_PROFILES[level]
     ctrl._refresh_config = lambda: None
     return ctrl
@@ -201,6 +201,45 @@ class TestLeadPullawayLaunch(unittest.TestCase):
                              tlssc_data={"ts": 100.45, "sm": 4, "ctype": 3, "dist": 11.5, "light": 1, "vL": 1})
     self.assertLess(accel2, 0.0)
     self.assertTrue(tlssc.braking)
+
+  def test_p4_udp_front_radar_blocks_below_100cm_and_fails_open_when_stale(self):
+    radar = P4RadarUdpClient(enabled=False)
+    ctrl = LeadPullawayLaunchController(p4_radar=radar)
+    ctrl._profile = cfg_mod.LEAD_LAUNCH_PROFILES[2]  # 迅捷
+    ctrl._refresh_config = lambda: None
+
+    # 1. Fresh P4 UDP packet reporting 59 cm front obstacle -> MUST block launch
+    self.assertTrue(radar.ingest_payload(
+      b'{"ok":true,"front_min_cm":59,"rear_min_cm":80,"front_block_100cm":true,"front_age_ms":10}',
+      now=100.0,
+    ))
+    self.assertTrue(radar.poll_front_blocked(now=100.1))
+    with patch.object(radar, "poll_front_blocked", return_value=True):
+      active, accel = ctrl.update(
+        v_ego=0.0, engaged=True, sensors_valid=True, red_light_blocking=False,
+        lead_present=True, d_rel=4.5, v_lead=1.5, v_rel=1.5,
+        mpc_a=1.2, mpc_should_stop=False, e2e_a=0.1, dt=0.05,
+      )
+      self.assertFalse(active)
+      self.assertEqual(accel, 0.0)
+
+    # 2. Stale (>500 ms) P4 packet -> gracefully fails open (not blocked)
+    self.assertFalse(radar.poll_front_blocked(now=100.6))
+
+    # 3. Clear (>100 cm) fresh P4 packet -> allows launch normally
+    self.assertTrue(radar.ingest_payload(
+      b'{"ok":true,"front_min_cm":185,"rear_min_cm":500,"front_block_100cm":false,"front_age_ms":15}',
+      now=101.0,
+    ))
+    self.assertFalse(radar.poll_front_blocked(now=101.1))
+    with patch.object(radar, "poll_front_blocked", return_value=False):
+      active, accel = ctrl.update(
+        v_ego=0.0, engaged=True, sensors_valid=True, red_light_blocking=False,
+        lead_present=True, d_rel=4.5, v_lead=1.5, v_rel=1.5,
+        mpc_a=1.2, mpc_should_stop=False, e2e_a=0.1, dt=0.05,
+      )
+      self.assertTrue(active)
+      self.assertGreaterEqual(accel, 0.75)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,10 @@ Includes:
 4. AutoLaneChangeSmoothController: speed-based lane-change smoothing
    (City <65 kph -> crisp, Highway >=75 kph -> smooth; never switches mid-maneuver)
 """
+import json
+import socket
+import time
+
 from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
@@ -569,6 +573,78 @@ LEAD_LAUNCH_MAX_DURATION_S = 6.0
 LEAD_LAUNCH_E2E_ABORT = -0.60
 LEAD_LAUNCH_MPC_MIN_A = 0.10
 LEAD_LAUNCH_TRIGGER_MAX_V = 3.5   # ~12.6 kph (standstill or slow crawl)
+P4_RADAR_UDP_PORT = 19200
+P4_RADAR_STALE_S = 0.50           # ignore P4 UDP data older than 500 ms (graceful fallback if P4 offline)
+P4_RADAR_BLOCK_CM = 100           # < 1.0 m physical front bumper obstacle blocks launch assist
+
+
+class P4RadarUdpClient:
+  """Non-blocking UDP 19200 listener for ESP32-P4 0x20E/0x22E 12-probe radar stream.
+  Gracefully degrades (returns not-blocked) if P4 is absent or packets are >500 ms stale."""
+
+  def __init__(self, port: int = P4_RADAR_UDP_PORT, enabled: bool = True):
+    self._port = port
+    self._enabled = enabled
+    self._sock: socket.socket | None = None
+    self._next_bind_ts = 0.0
+    self.last_rx_ts = 0.0
+    self.front_min_cm = -1
+    self.rear_min_cm = -1
+    self.front_blocked = False
+
+  def _ensure_socket(self, now: float) -> None:
+    if not self._enabled or self._sock is not None or now < self._next_bind_ts:
+      return
+    try:
+      s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+      s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+      if hasattr(socket, "SO_REUSEPORT"):
+        try:
+          s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+          pass
+      s.bind(("", self._port))
+      s.setblocking(False)
+      self._sock = s
+    except OSError:
+      self._next_bind_ts = now + 5.0
+
+  def ingest_payload(self, raw: bytes, now: float | None = None) -> bool:
+    ts = time.monotonic() if now is None else now
+    try:
+      d = json.loads(raw.decode("utf-8"))
+      if not isinstance(d, dict) or not d.get("ok"):
+        return False
+      f_min = int(d.get("front_min_cm", -1))
+      r_min = int(d.get("rear_min_cm", -1))
+      f_age_ms = int(d.get("front_age_ms", 999999))
+      self.front_min_cm = f_min
+      self.rear_min_cm = r_min
+      fresh_on_p4 = (0 <= f_age_ms <= 600)
+      self.front_blocked = fresh_on_p4 and (
+        bool(d.get("front_block_100cm", False)) or (1 <= f_min <= P4_RADAR_BLOCK_CM)
+      )
+      self.last_rx_ts = ts
+      return True
+    except (ValueError, TypeError, UnicodeDecodeError):
+      return False
+
+  def poll_front_blocked(self, now: float | None = None) -> bool:
+    ts = time.monotonic() if now is None else now
+    self._ensure_socket(ts)
+    if self._sock is not None:
+      for _ in range(8):
+        try:
+          data, _ = self._sock.recvfrom(1024)
+        except BlockingIOError:
+          break
+        except OSError:
+          break
+        if data.startswith(b"{"):
+          self.ingest_payload(data, now=ts)
+    if self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S:
+      return False
+    return self.front_blocked
 
 
 class LeadPullawayLaunchController:
@@ -579,16 +655,18 @@ class LeadPullawayLaunchController:
     driver must explicitly tap the gas pedal to override a red light).
   - Hard-blocked if MPC requests stop or acceleration < 0.10 m/s^2 (MPC always owns collision avoidance).
   - Hard-aborted immediately if E2E commands emergency braking (<= -0.60 m/s^2, e.g. crossing pedestrian).
+  - Hard-blocked if P4-CAN UDP 0x20E physical front radar detects an obstacle <= 100 cm (fails open if P4 offline).
   - Output only lifts the E2E floor; final planner accel still takes min(MPC, cruise, TLSSC, E2E).
   """
 
-  def __init__(self):
+  def __init__(self, p4_radar: P4RadarUdpClient | None = None):
     self._profile = LEAD_LAUNCH_PROFILES[load_config()["lead_launch_level"]]
     self._cfg_cnt = 0
     self._confirm_s = 0.0
     self._active = False
     self._elapsed_s = 0.0
     self._a_cmd = 0.0
+    self.p4_radar = p4_radar if p4_radar is not None else P4RadarUdpClient()
 
   def _refresh_config(self):
     if self._cfg_cnt % 20 == 0:
@@ -606,8 +684,9 @@ class LeadPullawayLaunchController:
              mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL) -> tuple[bool, float]:
     self._refresh_config()
     p = self._profile
+    p4_front_blocked = self.p4_radar.poll_front_blocked()
 
-    if (not engaged or not sensors_valid or red_light_blocking or not lead_present
+    if (not engaged or not sensors_valid or red_light_blocking or p4_front_blocked or not lead_present
         or mpc_should_stop or mpc_a < LEAD_LAUNCH_MPC_MIN_A
         or e2e_a <= LEAD_LAUNCH_E2E_ABORT or v_ego >= p["v_end"]):
       self.reset()
