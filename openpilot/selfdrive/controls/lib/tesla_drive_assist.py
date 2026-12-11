@@ -602,11 +602,20 @@ class P4RadarUdpClient:
     self.last_rx_ts = 0.0
     self.p4_ip = ""
     self.udp_mode = ""
+    self.eff_hz = 0
     self.front_min_cm = -1
     self.front_corner_min_cm = -1
     self.rear_min_cm = -1
     self.front_blocked = False
     self.corner_close = False
+    self.preheat_on = False
+    self.preheat_active = False
+    self.preheat_heating = False
+    self.preheat_target_c = 50.0
+    self.pack_temp_c: float | None = None
+    self.ambient_temp_c: float | None = None
+    self.heat_kw = 0.0
+    self.preheat_reason = ""
 
   def _ensure_socket(self, now: float) -> None:
     if not self._enabled or self._sock is not None or now < self._next_bind_ts:
@@ -625,8 +634,8 @@ class P4RadarUdpClient:
     except OSError:
       self._next_bind_ts = now + 5.0
 
-  def _publish_peer(self, now: float) -> None:
-    if not self._enabled or not self.p4_ip or (now - self._last_shm_ts) < P4_HELLO_INTERVAL_S:
+  def _publish_peer(self, now: float, force: bool = False) -> None:
+    if not self._enabled or not self.p4_ip or (not force and (now - self._last_shm_ts) < P4_HELLO_INTERVAL_S):
       return
     self._last_shm_ts = now
     try:
@@ -634,9 +643,18 @@ class P4RadarUdpClient:
         json.dump({
           "p4_ip": self.p4_ip,
           "udp_mode": self.udp_mode,
+          "eff_hz": self.eff_hz,
           "front_min_cm": self.front_min_cm,
           "rear_min_cm": self.rear_min_cm,
           "front_blocked": self.front_blocked,
+          "preheat_on": self.preheat_on,
+          "preheat_active": self.preheat_active,
+          "preheat_heating": self.preheat_heating,
+          "preheat_target_c": self.preheat_target_c,
+          "pack_temp_c": self.pack_temp_c,
+          "ambient_temp_c": self.ambient_temp_c,
+          "heat_kw": self.heat_kw,
+          "preheat_reason": self.preheat_reason,
           "ts": round(now, 3),
         }, f)
     except OSError:
@@ -665,13 +683,27 @@ class P4RadarUdpClient:
       if p4_ip:
         self.p4_ip = p4_ip
       self.udp_mode = str(d.get("udp_mode") or "")
+      self.eff_hz = int(d.get("eff_hz", 0) or 0)
+      prev_preheat = (self.preheat_on, self.preheat_target_c)
+      if "preheat_on" in d:
+        self.preheat_on = bool(d.get("preheat_on"))
+      if "preheat_active" in d:
+        self.preheat_active = bool(d.get("preheat_active"))
+      if "preheat_heating" in d:
+        self.preheat_heating = bool(d.get("preheat_heating"))
+      if d.get("preheat_target_c") is not None:
+        self.preheat_target_c = float(d.get("preheat_target_c"))
+      self.pack_temp_c = float(d["pack_temp_c"]) if d.get("pack_temp_c") is not None else None
+      self.ambient_temp_c = float(d["ambient_temp_c"]) if d.get("ambient_temp_c") is not None else None
+      self.heat_kw = float(d.get("heat_kw", 0.0) or 0.0)
+      self.preheat_reason = str(d.get("preheat_reason") or "")
       fresh_on_p4 = (0 <= f_age_ms <= 600)
       self.front_blocked = fresh_on_p4 and (
         bool(d.get("front_block_100cm", False)) or (1 <= f_min <= P4_RADAR_BLOCK_CM)
       )
       self.corner_close = fresh_on_p4 and (1 <= self.front_corner_min_cm <= P4_CORNER_GUARD_CM)
       self.last_rx_ts = ts
-      self._publish_peer(ts)
+      self._publish_peer(ts, force=((self.preheat_on, self.preheat_target_c) != prev_preheat))
       return True
     except (ValueError, TypeError, UnicodeDecodeError):
       return False
@@ -681,11 +713,19 @@ class P4RadarUdpClient:
       return
     self.p4_ip = ""
     self.udp_mode = ""
+    self.eff_hz = 0
     self.front_min_cm = -1
     self.front_corner_min_cm = -1
     self.rear_min_cm = -1
     self.front_blocked = False
     self.corner_close = False
+    self.preheat_on = False
+    self.preheat_active = False
+    self.preheat_heating = False
+    self.pack_temp_c = None
+    self.ambient_temp_c = None
+    self.heat_kw = 0.0
+    self.preheat_reason = ""
     self._last_op_sent = None
     if self._enabled:
       try:

@@ -314,27 +314,69 @@ def tlssc_can_time() -> float:
 
 P4_PEER_SHM_PATH = "/dev/shm/p4_peer.json"
 P4_PREHEAT_STATE_PATH = "/dev/shm/p4_preheat_state"
+P4_UDP_PORT = 19200
+P4_PREHEAT_TARGET_VALUES = [35.0, 40.0, 45.0, 50.0]
+P4_PREHEAT_TARGET_LABELS = ["35°C", "40°C", "45°C", "50°C"]
 
 
-def get_p4_peer(max_age_s: float = 8.0) -> dict | None:
+def _read_p4_peer_raw() -> dict | None:
   try:
     with open(P4_PEER_SHM_PATH, "r", encoding="utf-8") as f:
       d = json.load(f)
-    if isinstance(d, dict) and d.get("p4_ip") and (time.monotonic() - float(d.get("ts", 0.0))) <= max_age_s:
+    if isinstance(d, dict) and d.get("p4_ip"):
       return d
   except (OSError, ValueError, TypeError):
     pass
   return None
 
 
+def _write_p4_peer_shm(data: dict) -> None:
+  try:
+    with open(P4_PEER_SHM_PATH, "w", encoding="utf-8") as f:
+      json.dump(data, f)
+  except OSError:
+    pass
+
+
+def get_p4_peer(max_age_s: float = 8.0) -> dict | None:
+  d = _read_p4_peer_raw()
+  if d is None:
+    return None
+  try:
+    if (time.monotonic() - float(d.get("ts", 0.0))) <= max_age_s:
+      return d
+  except (ValueError, TypeError):
+    pass
+  return None
+
+
 def get_p4_preheat_enabled() -> bool:
-  if get_p4_peer(max_age_s=8.0) is None:
+  peer = get_p4_peer(max_age_s=8.0)
+  if peer is None:
     return False
+  if "preheat_on" in peer:
+    return bool(peer.get("preheat_on"))
   try:
     with open(P4_PREHEAT_STATE_PATH, "r", encoding="utf-8") as f:
       return f.read().strip() == "1"
   except OSError:
     return False
+
+
+def get_p4_preheat_target_c() -> float:
+  peer = get_p4_peer(max_age_s=8.0)
+  if peer is not None and peer.get("preheat_target_c") is not None:
+    try:
+      return float(peer["preheat_target_c"])
+    except (ValueError, TypeError):
+      pass
+  return 50.0
+
+
+def get_p4_preheat_target_label() -> str:
+  target = get_p4_preheat_target_c()
+  best_idx = min(range(len(P4_PREHEAT_TARGET_VALUES)), key=lambda i: abs(P4_PREHEAT_TARGET_VALUES[i] - target))
+  return P4_PREHEAT_TARGET_LABELS[best_idx]
 
 
 def _write_p4_preheat_state(enabled: bool) -> None:
@@ -343,6 +385,48 @@ def _write_p4_preheat_state(enabled: bool) -> None:
       f.write("1" if enabled else "0")
   except OSError:
     pass
+
+
+def _update_peer_from_preheat_stats(p4_ip: str, stats: dict) -> None:
+  now = round(time.monotonic(), 3)
+  peer = _read_p4_peer_raw() or {"p4_ip": p4_ip, "udp_mode": "http", "front_min_cm": -1, "rear_min_cm": -1}
+  peer["p4_ip"] = p4_ip
+  peer["ts"] = now
+  if "enabled" in stats:
+    peer["preheat_on"] = bool(stats["enabled"])
+    _write_p4_preheat_state(bool(stats["enabled"]))
+  if "active" in stats:
+    peer["preheat_active"] = bool(stats["active"])
+  if "heatingActive" in stats:
+    peer["preheat_heating"] = bool(stats["heatingActive"])
+  if stats.get("targetC") is not None:
+    try:
+      peer["preheat_target_c"] = float(stats["targetC"])
+    except (ValueError, TypeError):
+      pass
+  if stats.get("ptAvgSeen") and stats.get("ptPackAvgC") is not None:
+    try:
+      peer["pack_temp_c"] = float(stats["ptPackAvgC"])
+    except (ValueError, TypeError):
+      pass
+  elif stats.get("packSeen") and stats.get("packTempAvgC") is not None:
+    try:
+      peer["pack_temp_c"] = float(stats["packTempAvgC"])
+    except (ValueError, TypeError):
+      pass
+  if stats.get("ptAmbientSeen") and stats.get("ptAmbientC") is not None:
+    try:
+      peer["ambient_temp_c"] = float(stats["ptAmbientC"])
+    except (ValueError, TypeError):
+      pass
+  if stats.get("statorHeatKw") is not None:
+    try:
+      peer["heat_kw"] = float(stats["statorHeatKw"])
+    except (ValueError, TypeError):
+      pass
+  if stats.get("blockedReason") is not None:
+    peer["preheat_reason"] = str(stats["blockedReason"])
+  _write_p4_peer_shm(peer)
 
 
 def set_p4_preheat_enabled(enabled: bool) -> None:
@@ -357,6 +441,8 @@ def set_p4_preheat_enabled(enabled: bool) -> None:
     _write_p4_preheat_state(False)
     return
   _write_p4_preheat_state(enabled)
+  peer["preheat_on"] = bool(enabled)
+  _write_p4_peer_shm(peer)
 
   def _send():
     try:
@@ -365,13 +451,175 @@ def set_p4_preheat_enabled(enabled: bool) -> None:
       body = urllib.parse.urlencode({"enabled": "1" if enabled else "0"}).encode("utf-8")
       req = urllib.request.Request(f"http://{p4_ip}/api/preheat/set", data=body, method="POST")
       with urllib.request.urlopen(req, timeout=2.0) as resp:
-        if resp.status != 200:
-          _write_p4_preheat_state(False)
+        if resp.status == 200:
+          raw = resp.read().decode("utf-8", errors="ignore")
+          d = json.loads(raw)
+          if isinstance(d, dict) and d.get("ok"):
+            _update_peer_from_preheat_stats(p4_ip, d)
+            return
+        _write_p4_preheat_state(False)
     except Exception:
       _write_p4_preheat_state(False)
 
   import threading
   threading.Thread(target=_send, daemon=True).start()
+
+
+def set_p4_preheat_target_c(target_c: float) -> None:
+  """Set P4-CAN battery preheat auto-off target temperature (20.0..50.0 C) asynchronously."""
+  target_c = max(20.0, min(50.0, float(target_c)))
+  peer = get_p4_peer(max_age_s=8.0)
+  if not peer:
+    return
+  p4_ip = str(peer.get("p4_ip", "")).strip()
+  if not p4_ip:
+    return
+  peer["preheat_target_c"] = round(target_c, 1)
+  _write_p4_peer_shm(peer)
+
+  def _send():
+    try:
+      import urllib.parse
+      import urllib.request
+      body = urllib.parse.urlencode({"targetC": f"{target_c:.1f}"}).encode("utf-8")
+      req = urllib.request.Request(f"http://{p4_ip}/api/preheat/set", data=body, method="POST")
+      with urllib.request.urlopen(req, timeout=2.0) as resp:
+        if resp.status == 200:
+          raw = resp.read().decode("utf-8", errors="ignore")
+          d = json.loads(raw)
+          if isinstance(d, dict) and d.get("ok"):
+            _update_peer_from_preheat_stats(p4_ip, d)
+    except Exception:
+      pass
+
+  import threading
+  threading.Thread(target=_send, daemon=True).start()
+
+
+def probe_p4_peer_async() -> None:
+  """Background non-blocking P4 discovery & telemetry refresh (works even while parked/offroad)."""
+  def _probe():
+    import socket
+    now = time.monotonic()
+    # 1. Sniff one live UDP broadcast/unicast packet from P4 (up to 350 ms)
+    try:
+      s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+      s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+      if hasattr(socket, "SO_REUSEPORT"):
+        try:
+          s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+          pass
+      s.settimeout(0.35)
+      s.bind(("", P4_UDP_PORT))
+      try:
+        data, addr = s.recvfrom(2048)
+        if data.startswith(b"{"):
+          d = json.loads(data.decode("utf-8"))
+          if isinstance(d, dict) and d.get("ok"):
+            p4_ip = str(d.get("p4_ip") or (addr[0] if addr else ""))
+            if p4_ip:
+              _write_p4_peer_shm({
+                "p4_ip": p4_ip,
+                "udp_mode": str(d.get("udp_mode") or ""),
+                "eff_hz": int(d.get("eff_hz", 0) or 0),
+                "front_min_cm": int(d.get("front_min_cm", -1)),
+                "rear_min_cm": int(d.get("rear_min_cm", -1)),
+                "front_blocked": bool(d.get("front_block_100cm", False)),
+                "preheat_on": bool(d.get("preheat_on", False)),
+                "preheat_active": bool(d.get("preheat_active", False)),
+                "preheat_heating": bool(d.get("preheat_heating", False)),
+                "preheat_target_c": float(d.get("preheat_target_c", 50.0)),
+                "pack_temp_c": float(d["pack_temp_c"]) if d.get("pack_temp_c") is not None else None,
+                "ambient_temp_c": float(d["ambient_temp_c"]) if d.get("ambient_temp_c") is not None else None,
+                "heat_kw": float(d.get("heat_kw", 0.0) or 0.0),
+                "preheat_reason": str(d.get("preheat_reason") or ""),
+                "ts": round(time.monotonic(), 3),
+              })
+              return
+      finally:
+        s.close()
+    except Exception:
+      pass
+
+    # 2. Fallback: HTTP GET /api/preheat/stats on last known P4 IP if cached
+    prev = _read_p4_peer_raw()
+    if prev and prev.get("p4_ip"):
+      p4_ip = str(prev["p4_ip"]).strip()
+      try:
+        import urllib.request
+        with urllib.request.urlopen(f"http://{p4_ip}/api/preheat/stats", timeout=1.5) as resp:
+          if resp.status == 200:
+            d = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if isinstance(d, dict) and d.get("ok"):
+              _update_peer_from_preheat_stats(p4_ip, d)
+      except Exception:
+        pass
+
+  import threading
+  threading.Thread(target=_probe, daemon=True).start()
+
+
+def get_p4_preheat_info() -> dict:
+  """Structured live telemetry for the standalone c4 Battery Preheat menu."""
+  peer = get_p4_peer(max_age_s=8.0)
+  if peer is None:
+    return {
+      "online": False,
+      "p4_ip": "",
+      "udp_mode": "",
+      "eff_hz": 0,
+      "preheat_on": False,
+      "preheat_active": False,
+      "preheat_heating": False,
+      "preheat_target_c": 50.0,
+      "pack_temp_c": None,
+      "ambient_temp_c": None,
+      "heat_kw": 0.0,
+      "preheat_reason": "P4_OFFLINE",
+      "temp_summary": "P4 未上线",
+      "link_summary": "未检测到 P4（等待同 Wi-Fi）",
+    }
+
+  pack_c = peer.get("pack_temp_c")
+  amb_c = peer.get("ambient_temp_c")
+  target_c = float(peer.get("preheat_target_c", 50.0) or 50.0)
+  heat_kw = float(peer.get("heat_kw", 0.0) or 0.0)
+  on = bool(peer.get("preheat_on", False))
+  heating = bool(peer.get("preheat_heating", False))
+  active = bool(peer.get("preheat_active", False))
+  reason = str(peer.get("preheat_reason") or "")
+  eff_hz = int(peer.get("eff_hz", 0) or 0)
+  mode_cn = "单播" if peer.get("udp_mode") == "unicast" else "广播"
+
+  pack_str = f"{float(pack_c):.1f}°C" if pack_c is not None else "等待报文"
+  amb_str = f"{float(amb_c):.1f}°C" if amb_c is not None else "--"
+  if heating and heat_kw > 0.05:
+    state_str = f"加热中 {heat_kw:.1f}kW"
+  elif on and active:
+    state_str = "已请求加热"
+  elif on:
+    state_str = f"等待条件({reason})" if reason and reason != "NONE" else "已开启"
+  else:
+    state_str = "待机"
+
+  hz_str = f"{eff_hz}Hz" if eff_hz > 0 else "在线"
+  return {
+    "online": True,
+    "p4_ip": str(peer.get("p4_ip", "")),
+    "udp_mode": str(peer.get("udp_mode", "")),
+    "eff_hz": eff_hz,
+    "preheat_on": on,
+    "preheat_active": active,
+    "preheat_heating": heating,
+    "preheat_target_c": target_c,
+    "pack_temp_c": float(pack_c) if pack_c is not None else None,
+    "ambient_temp_c": float(amb_c) if amb_c is not None else None,
+    "heat_kw": heat_kw,
+    "preheat_reason": reason,
+    "temp_summary": f"{pack_str} · {state_str}",
+    "link_summary": f"车外 {amb_str} · {mode_cn} {hz_str}",
+  }
 
 
 def get_tesla_health_text() -> str:

@@ -264,6 +264,42 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     with patch.object(cfg_mod, "get_p4_peer", return_value=None):
       cfg_mod.set_p4_preheat_enabled(True)
       self.assertFalse(cfg_mod.get_p4_preheat_enabled())
+      info_off = cfg_mod.get_p4_preheat_info()
+      self.assertFalse(info_off["online"])
+      self.assertEqual(info_off["temp_summary"], "P4 未上线")
+
+  def test_p4_preheat_telemetry_and_target_sync(self):
+    radar = P4RadarUdpClient(enabled=False)
+    self.assertTrue(radar.ingest_payload(
+      b'{"ok":true,"p4_ip":"192.168.0.186","udp_mode":"unicast","eff_hz":2,"front_min_cm":500,"front_age_ms":10,'
+      b'"preheat_on":true,"preheat_active":true,"preheat_heating":true,"preheat_target_c":45.0,'
+      b'"pack_temp_c":18.5,"ambient_temp_c":6.0,"heat_kw":4.20,"preheat_reason":"NONE"}',
+      now=300.0,
+      sender_ip="192.168.0.186",
+    ))
+    self.assertEqual(radar.eff_hz, 2)
+    self.assertTrue(radar.preheat_on)
+    self.assertTrue(radar.preheat_heating)
+    self.assertAlmostEqual(radar.preheat_target_c, 45.0)
+    self.assertAlmostEqual(radar.pack_temp_c, 18.5)
+    self.assertAlmostEqual(radar.ambient_temp_c, 6.0)
+    self.assertAlmostEqual(radar.heat_kw, 4.20)
+
+    mock_peer = {
+      "p4_ip": "192.168.0.186", "udp_mode": "unicast", "eff_hz": 2,
+      "preheat_on": True, "preheat_active": True, "preheat_heating": True,
+      "preheat_target_c": 45.0, "pack_temp_c": 18.5, "ambient_temp_c": 6.0,
+      "heat_kw": 4.2, "preheat_reason": "NONE",
+    }
+    with patch.object(cfg_mod, "get_p4_peer", return_value=mock_peer):
+      self.assertTrue(cfg_mod.get_p4_preheat_enabled())
+      self.assertEqual(cfg_mod.get_p4_preheat_target_label(), "45°C")
+      info = cfg_mod.get_p4_preheat_info()
+      self.assertTrue(info["online"])
+      self.assertIn("18.5°C", info["temp_summary"])
+      self.assertIn("4.2kW", info["temp_summary"])
+      self.assertIn("6.0°C", info["link_summary"])
+      self.assertIn("2Hz", info["link_summary"])
 
 
 if __name__ == "__main__":
