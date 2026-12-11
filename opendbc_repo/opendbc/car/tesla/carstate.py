@@ -238,6 +238,7 @@ class CarState(CarStateBase, CarStateExt):
     side_warn = int(das_status["DAS_sideCollisionWarning"])
     ret.leftBlindspot = (int(das_status["DAS_blindSpotRearLeft"]) in (1, 2)) or (side_warn in (1, 3))
     ret.rightBlindspot = (int(das_status["DAS_blindSpotRearRight"]) in (1, 2)) or (side_warn in (2, 3))
+    ret.stockFcw = int(das_status["DAS_forwardCollisionWarning"]) == 1
 
     # AEB
     ret.stockAeb = cp_ap_party.vl["DAS_control"]["DAS_aebEvent"] == 1

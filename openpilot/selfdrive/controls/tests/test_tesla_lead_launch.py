@@ -332,6 +332,35 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     self.assertFalse(radar.update_hard_brake(True, 2.0, -3.5, -3.5, True, 10.0, -5.0, now=11.1))
     self.assertEqual(sent[-1][0], b"C4_BRAKE 0")
 
+  def test_cutin_brief_lead_dropout_and_tesla_fcw_assist(self):
+    from openpilot.selfdrive.controls.lib.tesla_drive_assist import CutinPreDecelController
+    ctrl = CutinPreDecelController()
+    ctrl._enabled = True
+    ctrl._refresh_config = lambda: None
+
+    # 1. Empty road with low residual prob (0.20) + mild E2E decel -> MUST NOT trigger (no recent approaching lead)
+    on, a = ctrl.update(13.0, True, False, False, 0.0, 0.0, 0.05, e2e_a=-0.20, lead_prob=0.20, stock_fcw=False)
+    self.assertFalse(on)
+    self.assertEqual(a, 0.0)
+
+    # 2. Replay 000000a5--1: approaching lead locked at 44 m (vRel=-3.4), then drops (lead=0, prob=0.25, e2eA=-0.23)
+    ctrl.update(13.0, True, False, True, 44.4, -3.4, 0.05, e2e_a=-0.19, lead_prob=0.50, stock_fcw=False)
+    for _ in range(15):
+      on, a = ctrl.update(13.0, True, False, False, 0.0, 0.0, 0.05, e2e_a=-0.23, lead_prob=0.25, stock_fcw=False)
+    self.assertTrue(on)
+    self.assertLessEqual(a, -0.95)  # ramps to -1.0 m/s^2 pre-coast
+
+    # 3. Gas pressed releases immediately
+    on_gas, a_gas = ctrl.update(13.0, True, True, False, 0.0, 0.0, 0.05, e2e_a=-0.23, lead_prob=0.25, stock_fcw=True)
+    self.assertFalse(on_gas)
+    self.assertEqual(a_gas, 0.0)
+
+    # 4. Tesla HW3 FCW triggers firm pre-brake (-2.4 m/s^2 ramp) even without lead
+    for _ in range(20):
+      on_fcw, a_fcw = ctrl.update(13.0, True, False, False, 0.0, 0.0, 0.05, e2e_a=-0.10, lead_prob=0.0, stock_fcw=True)
+    self.assertTrue(on_fcw)
+    self.assertLessEqual(a_fcw, -2.35)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -190,8 +190,24 @@ class TeslaSpeedLimitAssist:
     return min(v_cruise, self._v_cap)
 
 
+# Dual-signal brief lead-dropout pre-coast + Tesla HW3 FCW assist
+DROPOUT_RECENT_LOCK_S = 2.5       # remember an approaching lead lock for 2.5 s
+DROPOUT_MAX_D_REL = 55.0          # m
+DROPOUT_MAX_V_REL = -2.0          # m/s approaching speed
+DROPOUT_MIN_PROB = 0.15           # residual leadsV3[0].prob required (prevents empty-road false triggers)
+DROPOUT_MAX_E2E_A = -0.15         # E2E model must also be asking to decelerate
+DROPOUT_HOLD_S = 1.5              # max pre-coast window while target re-locks
+DROPOUT_A_CMD = -1.0              # gentle pre-coast (m/s^2)
+DROPOUT_JERK = 1.8                # m/s^3
+FCW_HOLD_S = 0.8                  # hold gentle-firm pre-brake for 0.8 s on Tesla HW3 FCW
+FCW_A_CMD = -2.4                  # m/s^2
+FCW_JERK = 3.0                    # m/s^3
+FCW_MIN_V_EGO = 2.0               # m/s (~7.2 km/h)
+
+
 class CutinPreDecelController:
-  """Gentle early pre-deceleration on sudden close cut-in leads."""
+  """Gentle early pre-deceleration on sudden close cut-in leads, brief approaching-lead dropouts
+  corroborated by E2E deceleration, and Tesla HW3 forward collision warnings (stockFcw)."""
 
   def __init__(self):
     self._enabled = get_cutin_assist_enabled()
@@ -199,6 +215,9 @@ class CutinPreDecelController:
     self._prev_status = False
     self._prev_d_rel = 150.0
     self._active_timer = 0.0
+    self._recent_approach_timer = 0.0
+    self._dropout_timer = 0.0
+    self._fcw_timer = 0.0
     self._a_cmd = 0.0
 
   def _refresh_config(self):
@@ -208,15 +227,58 @@ class CutinPreDecelController:
 
   def reset(self):
     self._active_timer = 0.0
+    self._dropout_timer = 0.0
+    self._fcw_timer = 0.0
     self._a_cmd = 0.0
 
-  def update(self, v_ego: float, enabled: bool, gas_pressed: bool, lead_status: bool, d_rel: float, v_rel: float, dt: float = DT_MDL) -> tuple[bool, float]:
+  def update(
+    self,
+    v_ego: float,
+    enabled: bool,
+    gas_pressed: bool,
+    lead_status: bool,
+    d_rel: float,
+    v_rel: float,
+    dt: float = DT_MDL,
+    *,
+    e2e_a: float = 0.0,
+    lead_prob: float = 0.0,
+    stock_fcw: bool = False,
+  ) -> tuple[bool, float]:
     self._refresh_config()
-    if not self._enabled or not enabled or gas_pressed or v_ego < CUTIN_MIN_V_EGO:
+    if not enabled or gas_pressed:
       self._prev_status = bool(lead_status)
       self._prev_d_rel = float(d_rel) if lead_status else 150.0
+      self._recent_approach_timer = 0.0
       self.reset()
       return False, 0.0
+
+    # 1. Tesla HW3 FCW (pedestrian / vehicle forward collision warning) -> always active when engaged
+    if stock_fcw and v_ego >= FCW_MIN_V_EGO:
+      self._fcw_timer = FCW_HOLD_S
+    elif self._fcw_timer > 0.0:
+      self._fcw_timer = max(0.0, self._fcw_timer - dt)
+
+    if self._fcw_timer > 0.0 and v_ego >= FCW_MIN_V_EGO:
+      self._prev_status = bool(lead_status)
+      self._prev_d_rel = float(d_rel) if lead_status else 150.0
+      max_step = FCW_JERK * dt
+      self._a_cmd = max(FCW_A_CMD, self._a_cmd - max_step)
+      return True, self._a_cmd
+
+    if not self._enabled or v_ego < CUTIN_MIN_V_EGO:
+      self._prev_status = bool(lead_status)
+      self._prev_d_rel = float(d_rel) if lead_status else 150.0
+      self._recent_approach_timer = 0.0
+      self.reset()
+      return False, 0.0
+
+    # Track recent approaching lead lock for brief-dropout protection
+    if lead_status and 0.5 < d_rel < DROPOUT_MAX_D_REL and v_rel <= DROPOUT_MAX_V_REL:
+      self._recent_approach_timer = DROPOUT_RECENT_LOCK_S
+      self._dropout_timer = 0.0
+    elif self._recent_approach_timer > 0.0:
+      self._recent_approach_timer = max(0.0, self._recent_approach_timer - dt)
 
     sudden_cutin = False
     if lead_status and CUTIN_MIN_D_REL < d_rel < CUTIN_MAX_D_REL and v_rel < CUTIN_MAX_V_REL:
@@ -237,6 +299,20 @@ class CutinPreDecelController:
         self._a_cmd = max(a_des, self._a_cmd - max_step)
       else:
         self._a_cmd = min(a_des, self._a_cmd + max_step)
+      return True, self._a_cmd
+
+    # 2. Dual-signal brief lead-dropout pre-coast (recent approaching lead + residual prob + E2E decel)
+    if (not lead_status and self._recent_approach_timer > 0.0
+        and lead_prob >= DROPOUT_MIN_PROB and e2e_a <= DROPOUT_MAX_E2E_A):
+      if self._dropout_timer <= 0.0:
+        self._dropout_timer = DROPOUT_HOLD_S
+    elif lead_status or e2e_a > -0.05:
+      self._dropout_timer = 0.0
+
+    if self._dropout_timer > 0.0:
+      self._dropout_timer = max(0.0, self._dropout_timer - dt)
+      max_step = DROPOUT_JERK * dt
+      self._a_cmd = max(DROPOUT_A_CMD, self._a_cmd - max_step)
       return True, self._a_cmd
 
     self.reset()

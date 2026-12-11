@@ -166,10 +166,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
-    # zoompilot: Set Speed Assist shapes the model's accel itself, so the boost only applies with it off
+    # zoompilot: Set Speed Assist shapes the model's accel itself, so the boost only applies with it off.
+    # Never apply positive boost while E2E is commanding deceleration (<= 0), so early pedestrian/obstacle slowing is preserved.
     if personality == log.LongitudinalPersonality.aggressive and not self.e2e_set_speed.enabled:
       speed_scale = np.interp(v_ego, [5.0, 10.0], [0.0, 1.0])
-      accel_scale = np.interp(output_a_target_e2e, [-1.0, -0.5], [0.0, 1.0])
+      accel_scale = np.interp(output_a_target_e2e, [0.0, 0.3], [0.0, 1.0])
       output_a_target_e2e += AGGRESSIVE_ACCEL_BOOST * speed_scale * accel_scale
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
     output_a_target_e2e, output_should_stop_e2e = LongitudinalPlannerSP.update_e2e_target(self, sm, output_a_target_e2e,
@@ -262,7 +263,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                   (a_tlssc, LongitudinalPlanSource.cruise, should_stop_tlssc)]
     if _use_e2e:
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
-    _cutin_on, _a_cutin = self.cutin_pre_decel.update(v_ego, engaged, sm['carState'].gasPressed, _lead_one.present, _lead_one.dRel, _lead_one.vRel, self.dt)
+    _l0_prob = float(sm['modelV2'].leadsV3[0].prob) if len(sm['modelV2'].leadsV3) > 0 else 0.0
+    _cutin_on, _a_cutin = self.cutin_pre_decel.update(
+      v_ego, engaged, sm['carState'].gasPressed, _lead_one.present, _lead_one.dRel, _lead_one.vRel, self.dt,
+      e2e_a=float(model_action.desiredAcceleration),
+      lead_prob=_l0_prob,
+      stock_fcw=bool(sm['carState'].stockFcw),
+    )
     if _cutin_on:
       candidates.append((_a_cutin, LongitudinalPlanSource.cruise, False))
     _corner_on, _a_corner = self.lead_pullaway.p4_radar.corner_guard_accel(v_ego, engaged, sm['carState'].gasPressed)
