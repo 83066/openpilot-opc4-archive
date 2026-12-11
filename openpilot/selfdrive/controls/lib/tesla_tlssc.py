@@ -34,6 +34,8 @@ STOP_BUFFER_M = 2.5             # Target stop 2.5m before stop line
 MAX_DIST_M = 135.0              # Act on traffic lights up to 135m ahead for earlier, gentler braking
 STOP_LINE_DISTANCE_SATURATION_M = 255.0  # Saturated 0xFF at the vehicle's 1 m/count scale
 LATCH_DIST_M = 20.0             # Latch red stop below 20m to bridge head-car blindspot (STOP/NONE)
+QUEUE_CREEP_RELEASE_DIST_M = 14.0  # If stopped by a queue >14m before stop line, release braking so car can creep up
+QUEUE_CREEP_REARM_DIST_M = 12.0    # Re-arm red braking below 12m so car always stops cleanly at the stop line
 CONFIRM_RED_S = 0.25            # Continuous red confirmation before arming
 CONFIRM_YELLOW_S = 0.10         # Fast yellow confirmation (2 frames) for short 3s yellow phase
 CONFIRM_GREEN_S = 0.25          # Continuous green confirmation before releasing stop
@@ -419,11 +421,18 @@ class TeslaTlsscController:
       self.last_accel = A_TLSSC_HOLD
       return A_TLSSC_HOLD, True
 
+    # Stopped far before the stop line behind a traffic queue (>14m): release TLSSC braking hold so
+    # MPC + lead-pullaway assist can creep forward with the queue; TLSSC stays armed and re-engages
+    # automatically once speed/distance reaches the braking curve or <= 12m before the stop line.
+    if self.braking and v_ego < 0.5 and self.last_dist > QUEUE_CREEP_RELEASE_DIST_M:
+      self.braking = False
+      return ACCEL_MAX, False
+
     a_req = -(v_ego ** 2) / (2.0 * max(d_eff, 0.5))
 
     if not self.braking:
-      if a_req > self.brake_profile["a_onset"]:
-        # Still far away for current speed -> cruise normally until braking onset point
+      if a_req > self.brake_profile["a_onset"] and self.last_dist > QUEUE_CREEP_REARM_DIST_M:
+        # Still far away for current speed -> cruise/follow normally until braking onset or <=12m
         return ACCEL_MAX, False
       self.braking = True
       self.last_accel = min(a_prev, 0.0) if not reset_state else min(cs.aEgo, 0.0)

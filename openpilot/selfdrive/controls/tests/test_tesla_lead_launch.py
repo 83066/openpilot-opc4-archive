@@ -159,6 +159,49 @@ class TestLeadPullawayLaunch(unittest.TestCase):
         self.assertEqual(cfg_mod.apply_preset(2, p)["lead_launch_level"], 2)  # 拥堵防塞 -> 迅捷
         self.assertEqual(cfg_mod.set_level("lead_launch_level", 2, p)["lead_launch_level"], 2)
 
+  def test_red_light_queue_creep_far_vs_head_car_lock(self):
+    # Verify far-queue (>14m) releases TLSSC hold so car can creep behind queue,
+    # while near-line (<=12m) stays hard-locked against following a red-light runner.
+    if "opendbc.car.interfaces" not in sys.modules:
+      iface_mod = types.ModuleType("opendbc.car.interfaces")
+      iface_mod.ACCEL_MAX = 2.0
+      sys.modules["opendbc.car.interfaces"] = iface_mod
+    if "numpy" not in sys.modules:
+      np_mod = types.ModuleType("numpy")
+      np_mod.clip = lambda x, lo, hi: max(lo, min(hi, x))
+      sys.modules["numpy"] = np_mod
+
+    from openpilot.selfdrive.controls.lib.tesla_tlssc import ACCEL_MAX, TeslaTlsscController
+
+    tlssc = TeslaTlsscController(dt=0.05)
+    tlssc._refresh_enabled = lambda: True
+    tlssc._publish_ui_state = lambda *_a, **_kw: None
+    sm = {
+      "carState": types.SimpleNamespace(gasPressed=False, brakePressed=False, aEgo=0.0),
+      "selfdriveState": types.SimpleNamespace(enabled=True),
+      "controlsState": types.SimpleNamespace(forceDecel=False),
+    }
+
+    # 1. Approach red light at 35 m (braking arms), then stopped by queue car at 30 m
+    for tick in range(1, 7):
+      now = 100.0 + tick * 0.05
+      tlssc.update(sm, 12.0, 0.0, False, now=now,
+                   tlssc_data={"ts": now, "sm": 4, "ctype": 3, "dist": 35.0, "light": 1, "vL": 1})
+    self.assertTrue(tlssc.braking)
+
+    # Stopped at 30 m behind queue -> TLSSC releases braking hold so lead pull-away can creep forward
+    accel, stop = tlssc.update(sm, 0.0, -0.5, False, now=100.40,
+                               tlssc_data={"ts": 100.40, "sm": 4, "ctype": 3, "dist": 30.0, "light": 1, "vL": 1})
+    self.assertEqual((accel, stop), (ACCEL_MAX, False))
+    self.assertFalse(tlssc.braking)
+    self.assertTrue(tlssc.red_active)
+
+    # 2. Once crept up to 11.5 m (<=12m), TLSSC immediately re-arms and stops car before stop line
+    accel2, _ = tlssc.update(sm, 2.0, 0.0, False, now=100.45,
+                             tlssc_data={"ts": 100.45, "sm": 4, "ctype": 3, "dist": 11.5, "light": 1, "vL": 1})
+    self.assertLess(accel2, 0.0)
+    self.assertTrue(tlssc.braking)
+
 
 if __name__ == "__main__":
   unittest.main()

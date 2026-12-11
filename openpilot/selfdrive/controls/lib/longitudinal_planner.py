@@ -224,10 +224,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_should_stop_e2e = False
 
     # Stop-and-go lead pull-away launch assist: clears E2E standstill hesitation when lead car moves off.
-    # Hard-blocked on any active red/yellow light (unless driver explicitly taps gas), MPC stop, or E2E hard brake.
+    # Hard-blocked when TLSSC is actively braking/holding or within <=12m of a latched red stop line
+    # (far-queue >14m allows creeping up behind a moving queue; near-line never follows a red-light runner unless driver taps gas).
     red_light_blocking = (
-      self.tesla_tlssc.red_latched or self.tesla_tlssc.braking
-      or a_tlssc < ACCEL_MAX or should_stop_tlssc
+      self.tesla_tlssc.braking or a_tlssc < ACCEL_MAX or should_stop_tlssc
+      or (self.tesla_tlssc.red_latched and self.tesla_tlssc.last_dist <= 12.0)
     )
     lead_launch_active, a_lead_launch = self.lead_pullaway.update(
       v_ego=v_ego,
