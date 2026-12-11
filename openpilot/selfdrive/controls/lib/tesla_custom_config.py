@@ -32,7 +32,7 @@ LAUNCH_PROFILES = {
 TLSSC_BRAKE_PROFILES = {
   0: {"max_dist": 155.0, "a_onset": -0.60, "a_min": -1.75, "j_comfort": 0.9, "j_urgent": 1.6},
   1: {"max_dist": 135.0, "a_onset": -0.75, "a_min": -2.40, "j_comfort": 1.2, "j_urgent": 2.2},
-  2: {"max_dist": 110.0, "a_onset": -0.90, "a_min": -2.80, "j_comfort": 1.5, "j_urgent": 2.8},
+  2: {"max_dist": 120.0, "a_onset": -0.90, "a_min": -2.80, "j_comfort": 1.5, "j_urgent": 2.8},
 }
 
 LOW_SPEED_FOLLOW_PROFILES = {

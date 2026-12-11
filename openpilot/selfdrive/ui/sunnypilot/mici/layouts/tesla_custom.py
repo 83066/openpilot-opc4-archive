@@ -135,7 +135,7 @@ class TeslaCustomLayoutMici(NavScroller):
       "红绿灯刹停",
       LEVEL_LABELS,
       select_callback=lambda val: self._on_level_select("brake_level", val),
-      description="红灯预判距离与最大舒适减速度：\n柔和：155m / -1.75 m/s²\n标准：135m / -2.40 m/s²\n积极：110m / -2.80 m/s²",
+      description="红灯预判距离与最大舒适减速度：\n柔和：155m / -1.75 m/s²\n标准：135m / -2.40 m/s²\n积极：120m / -2.80 m/s²",
     )
     self._follow_toggle = BigMultiToggle(
       "低速跟车",

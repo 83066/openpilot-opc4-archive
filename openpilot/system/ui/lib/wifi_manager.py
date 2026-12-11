@@ -223,8 +223,14 @@ class WifiManager:
       self._state_thread.start()
 
       self._init_connections()
-      if Params is not None and self._tethering_ssid not in self._connections:
-        self._add_tethering_connection()
+      # If DongleId is temporarily UnregisteredDevice on boot, reuse existing weedle-* hotspot if present
+      if self._tethering_ssid not in self._connections:
+        existing_hotspot = next((s for s in self._connections if s.startswith("weedle-") and s != "weedle-Unre"), None)
+        if existing_hotspot:
+          self._tethering_ssid = existing_hotspot
+        elif Params is not None:
+          self._add_tethering_connection()
+          self._init_connections()
 
       self._init_wifi_state()
 
@@ -625,7 +631,7 @@ class WifiManager:
         'id': ('s', 'Hotspot'),
         'autoconnect-retries': ('i', 0),
         'interface-name': ('s', 'wlan0'),
-        'autoconnect': ('b', False),
+        'autoconnect': ('b', True),
       },
       '802-11-wireless': {
         'band': ('s', 'bg'),
