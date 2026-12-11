@@ -361,6 +361,36 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     self.assertTrue(on_fcw)
     self.assertLessEqual(a_fcw, -2.35)
 
+  def test_p4_center4_aeb_and_narrow_road_corner_nudge(self):
+    from openpilot.selfdrive.controls.lib.tesla_drive_assist import SideAvoidanceOffsetController
+    radar = P4RadarUdpClient(enabled=False)
+
+    # 1. Outer corner <= 80 cm alone must NOT trigger center-4 AEB
+    radar.ingest_payload(b'{"ok":true,"front":[45,200,200,200,200,500],"front_min_cm":45,"front_age_ms":10}', now=10.0)
+    radar.ingest_payload(b'{"ok":true,"front":[45,200,200,200,200,500],"front_min_cm":45,"front_age_ms":10}', now=10.1)
+    self.assertEqual(radar.center_aeb_accel(5.0, True, False, now=10.15), (False, 0.0))
+
+    # 2. Middle 4 probes <= 80 cm: 1st frame debounces (False), 2nd consecutive frame triggers -2.8 m/s^2 (<25 kph)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,72,500,500,500],"front_min_cm":72,"front_age_ms":10}', now=10.2)
+    self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.22), (False, 0.0))
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,68,500,500,500],"front_min_cm":68,"front_age_ms":10}', now=10.3)
+    self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.32), (True, -2.8))
+    # Above 25 km/h (7.5 m/s = 27 km/h) -> disabled
+    self.assertEqual(radar.center_aeb_accel(7.5, True, False, now=10.32), (False, 0.0))
+
+    # 3. < 30 km/h narrow-road corner differential nudge
+    sa = SideAvoidanceOffsetController()
+    sa._enabled = True
+    cs = types.SimpleNamespace(vEgo=5.0, leftBlindspot=False, rightBlindspot=False)
+    # Left corner 65 cm, right corner 250 cm -> gentle nudge right (-0.00050)
+    self.assertLess(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
+    # Right corner 70 cm, left corner 500 cm -> gentle nudge left (+0.00050)
+    self.assertGreater(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 500, "front_right_corner_cm": 70}), 0.0)
+    # Both corners close -> stay centered (0.0)
+    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 70}), 0.0)
+    # >= 30 km/h -> disabled (0.0)
+    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 31.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
+
 
 if __name__ == "__main__":
   unittest.main()

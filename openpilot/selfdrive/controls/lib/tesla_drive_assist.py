@@ -377,6 +377,12 @@ OBS_EDGE_LOOKAHEAD_MIN_M = 15.0    # start checking roadEdge pinch 15-45 m ahead
 OBS_EDGE_LOOKAHEAD_MAX_M = 45.0
 OBS_EDGE_PINCH_MIN_M = 0.35        # edge narrows inward by >= 35 cm relative to near baseline
 OBS_EDGE_INTRUDE_MAX_Y_M = 2.25    # narrowed edge must actually encroach near our lane (< 2.25 m)
+P4_NARROW_MIN_V_KPH = 2.0          # moving slowly in narrow city street
+P4_NARROW_MAX_V_KPH = 30.0         # < 30 km/h ultrasonic narrow-road corner nudge
+P4_NARROW_CLOSE_CM = 80            # trigger side <= 80 cm
+P4_NARROW_CLEAR_CM = 150           # opposite side >= 150 cm (or clear)
+P4_NARROW_CURV_BIAS = 0.00050      # very gentle in-lane nudge away from close corner
+P4_NARROW_STALE_S = 0.6            # must be fresh from P4 UDP
 
 
 class SideAvoidanceOffsetController:
@@ -389,6 +395,8 @@ class SideAvoidanceOffsetController:
     self._enabled = get_side_avoid_enabled()
     self._cfg_cnt = 0
     self._bias = 0.0
+    self._p4_last_read = 0.0
+    self._p4_cache: dict | None = None
 
   def _refresh_config(self):
     if self._cfg_cnt % 50 == 0:
@@ -553,7 +561,45 @@ class SideAvoidanceOffsetController:
     curv = min(2.0 * offset_m / (lookahead_m * lookahead_m), OBS_MAX_CURV_BIAS)
     return curv if escape_left else -curv
 
-  def update(self, CS, model_v2, lat_active: bool, base_curvature: float, dt: float = 0.01, radar_state=None) -> float:
+  def _read_p4_peer_cached(self, now: float) -> dict | None:
+    if (now - self._p4_last_read) < 0.2:
+      return self._p4_cache
+    self._p4_last_read = now
+    try:
+      with open(P4_PEER_SHM_PATH, "r", encoding="utf-8") as f:
+        d = json.load(f)
+      if isinstance(d, dict) and (now - float(d.get("ts", 0.0))) <= P4_NARROW_STALE_S:
+        self._p4_cache = d
+        return d
+    except (OSError, ValueError, TypeError):
+      pass
+    self._p4_cache = None
+    return None
+
+  def _compute_p4_narrow_corner_bias(self, CS, v_kph: float, p4_peer: dict | None = None) -> float:
+    """Gentle < 30 km/h narrow-road nudge using P4 0x20E left/right front corner probes."""
+    if not (P4_NARROW_MIN_V_KPH <= v_kph < P4_NARROW_MAX_V_KPH):
+      return 0.0
+    peer = p4_peer if p4_peer is not None else self._read_p4_peer_cached(time.monotonic())
+    if not peer:
+      return 0.0
+    left_cm = int(peer.get("front_left_corner_cm", -1))
+    right_cm = int(peer.get("front_right_corner_cm", -1))
+    left_close = (1 <= left_cm <= P4_NARROW_CLOSE_CM)
+    right_close = (1 <= right_cm <= P4_NARROW_CLOSE_CM)
+    if left_close == right_close:
+      return 0.0
+    if left_close:
+      right_clear = (right_cm < 0) or (right_cm >= P4_NARROW_CLEAR_CM)
+      if right_clear and not CS.rightBlindspot:
+        return -P4_NARROW_CURV_BIAS  # nudge right
+    else:
+      left_clear = (left_cm < 0) or (left_cm >= P4_NARROW_CLEAR_CM)
+      if left_clear and not CS.leftBlindspot:
+        return P4_NARROW_CURV_BIAS   # nudge left
+    return 0.0
+
+  def update(self, CS, model_v2, lat_active: bool, base_curvature: float, dt: float = 0.01, radar_state=None, p4_peer: dict | None = None) -> float:
     self._refresh_config()
     if not self._enabled or not lat_active:
       self._bias = 0.0
@@ -574,6 +620,8 @@ class SideAvoidanceOffsetController:
         target_bias = -SIDE_AVOID_CURV_BIAS if CS.leftBlindspot else SIDE_AVOID_CURV_BIAS
       else:
         target_bias = self._compute_forward_obstacle_bias(CS, model_v2, radar_state, v_kph)
+        if target_bias == 0.0:
+          target_bias = self._compute_p4_narrow_corner_bias(CS, v_kph, p4_peer=p4_peer)
 
     max_step = ramp_rate * dt
     if target_bias > self._bias:
@@ -656,6 +704,10 @@ P4_RADAR_BLOCK_CM = 100           # < 1.0 m physical front bumper obstacle block
 P4_CORNER_GUARD_CM = 60           # < 60 cm front-left/right corner probe (0 or 5) triggers gentle creep ease-off
 P4_CORNER_GUARD_MAX_V = 12.0 / 3.6  # only active during low-speed city creep (< 12 km/h)
 P4_CORNER_GUARD_ACCEL = -1.0      # gentle ease-off (m/s^2) to prevent fender scrape on tight cut-in
+P4_CENTER_AEB_CM = 80             # front middle 4 probes (1..4) <= 80 cm -> sudden e-bike/pedestrian blindspot stop
+P4_CENTER_AEB_MAX_V = 25.0 / 3.6  # < 25 km/h urban low-speed ultrasonic guard
+P4_CENTER_AEB_ACCEL = -2.8        # firm emergency stop (m/s^2)
+P4_CENTER_AEB_CONFIRM = 2         # 2 consecutive fresh frames (~0.20 s) to reject wind/curb spikes
 P4_PEER_SHM_PATH = "/dev/shm/p4_peer.json"
 P4_HELLO_INTERVAL_S = 1.0         # 1 Hz C4_HELLO heartbeat (+ instant send on op_active change)
 P4_PEER_EXPIRE_S = 6.0            # clear cached P4 IP & stop sending heartbeats after 6 s offline
@@ -689,10 +741,14 @@ class P4RadarUdpClient:
     self.udp_mode = ""
     self.eff_hz = 0
     self.front_min_cm = -1
+    self.front_center_min_cm = -1
+    self.front_left_corner_cm = -1
+    self.front_right_corner_cm = -1
     self.front_corner_min_cm = -1
     self.rear_min_cm = -1
     self.front_blocked = False
     self.corner_close = False
+    self._center_close_frames = 0
     self.preheat_on = False
     self.preheat_active = False
     self.preheat_heating = False
@@ -732,6 +788,9 @@ class P4RadarUdpClient:
           "udp_mode": self.udp_mode,
           "eff_hz": self.eff_hz,
           "front_min_cm": self.front_min_cm,
+          "front_center_min_cm": self.front_center_min_cm,
+          "front_left_corner_cm": self.front_left_corner_cm,
+          "front_right_corner_cm": self.front_right_corner_cm,
           "front_corner_min_cm": self.front_corner_min_cm,
           "rear_min_cm": self.rear_min_cm,
           "front_blocked": self.front_blocked,
@@ -762,12 +821,26 @@ class P4RadarUdpClient:
       self.rear_min_cm = r_min
       front_arr = d.get("front")
       corner_vals = []
+      center_vals = []
+      l_corner = -1
+      r_corner = -1
       if isinstance(front_arr, list) and len(front_arr) >= 6:
-        for idx in (0, 5):
-          cv = int(front_arr[idx])
-          if 1 <= cv <= 500:
-            corner_vals.append(cv)
+        lv = int(front_arr[0])
+        rv = int(front_arr[5])
+        if 1 <= lv <= 500:
+          l_corner = lv
+          corner_vals.append(lv)
+        if 1 <= rv <= 500:
+          r_corner = rv
+          corner_vals.append(rv)
+        for idx in (1, 2, 3, 4):
+          mv = int(front_arr[idx])
+          if 1 <= mv <= 500:
+            center_vals.append(mv)
+      self.front_left_corner_cm = l_corner
+      self.front_right_corner_cm = r_corner
       self.front_corner_min_cm = min(corner_vals) if corner_vals else -1
+      self.front_center_min_cm = min(center_vals) if center_vals else -1
       p4_ip = str(d.get("p4_ip") or sender_ip or "")
       if p4_ip:
         self.p4_ip = p4_ip
@@ -791,6 +864,10 @@ class P4RadarUdpClient:
         bool(d.get("front_block_100cm", False)) or (1 <= f_min <= P4_RADAR_BLOCK_CM)
       )
       self.corner_close = fresh_on_p4 and (1 <= self.front_corner_min_cm <= P4_CORNER_GUARD_CM)
+      if fresh_on_p4 and (1 <= self.front_center_min_cm <= P4_CENTER_AEB_CM):
+        self._center_close_frames = min(self._center_close_frames + 1, 10)
+      else:
+        self._center_close_frames = 0
       self.last_rx_ts = ts
       self._publish_peer(ts, force=((self.preheat_on, self.preheat_target_c) != prev_preheat))
       return True
@@ -804,10 +881,14 @@ class P4RadarUdpClient:
     self.udp_mode = ""
     self.eff_hz = 0
     self.front_min_cm = -1
+    self.front_center_min_cm = -1
+    self.front_left_corner_cm = -1
+    self.front_right_corner_cm = -1
     self.front_corner_min_cm = -1
     self.rear_min_cm = -1
     self.front_blocked = False
     self.corner_close = False
+    self._center_close_frames = 0
     self.preheat_on = False
     self.preheat_active = False
     self.preheat_heating = False
@@ -877,6 +958,15 @@ class P4RadarUdpClient:
         or self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S or not self.corner_close):
       return False, 0.0
     return True, P4_CORNER_GUARD_ACCEL
+
+  def center_aeb_accel(self, v_ego: float, engaged: bool, gas_pressed: bool, now: float | None = None) -> tuple[bool, float]:
+    """Low-speed (<25 kph) firm brake guard when front middle 4 probes (1..4) <= 80 cm for >= 2 frames."""
+    ts = time.monotonic() if now is None else now
+    if (not engaged or gas_pressed or v_ego < 0.3 or v_ego >= P4_CENTER_AEB_MAX_V
+        or self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S
+        or self._center_close_frames < P4_CENTER_AEB_CONFIRM):
+      return False, 0.0
+    return True, P4_CENTER_AEB_ACCEL
 
   def update_hard_brake(
     self,

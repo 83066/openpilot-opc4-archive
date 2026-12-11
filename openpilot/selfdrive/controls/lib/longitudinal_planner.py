@@ -275,6 +275,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     _corner_on, _a_corner = self.lead_pullaway.p4_radar.corner_guard_accel(v_ego, engaged, sm['carState'].gasPressed)
     if _corner_on:
       candidates.append((_a_corner, LongitudinalPlanSource.cruise, False))
+    _center_aeb_on, _a_center_aeb = self.lead_pullaway.p4_radar.center_aeb_accel(v_ego, engaged, sm['carState'].gasPressed)
+    if _center_aeb_on:
+      candidates.append((_a_center_aeb, LongitudinalPlanSource.cruise, False))
 
     _hybrid_on, _a_hybrid, _stop_hybrid = self.hybrid_lat_only.update(v_ego, sm['carState'].aEgo, engaged, sm['carState'].gasPressed, self.dt)
     if _hybrid_on:
