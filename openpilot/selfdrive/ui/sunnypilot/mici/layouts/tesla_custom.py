@@ -13,6 +13,7 @@ from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   get_coexist_enabled,
   get_cutin_assist_enabled,
   get_lc_abort_enabled,
+  get_p4_preheat_enabled,
   get_side_avoid_enabled,
   get_tesla_health_text,
   get_tlssc_alert_enabled,
@@ -27,6 +28,7 @@ from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   set_cutin_assist_enabled,
   set_lc_abort_enabled,
   set_level,
+  set_p4_preheat_enabled,
   set_side_avoid_enabled,
   set_tlssc_alert_enabled,
   set_tlssc_enabled,
@@ -149,6 +151,12 @@ class TeslaCustomLayoutMici(NavScroller):
       select_callback=lambda val: self._on_level_select("coast_level", val),
       description="OP 下踩油门超速后松脚的滑行回速力度：\n柔和：-0.12 m/s²（超长滑行）\n标准：-0.20 m/s²（仿原厂EAP）\n积极：-0.35 m/s²（回速较快）",
     )
+    self._p4_preheat_toggle = BigToggle(
+      "P4电池预热",
+      initial_state=get_p4_preheat_enabled(),
+      toggle_callback=set_p4_preheat_enabled,
+      description="通过车内 Wi-Fi 一键控制 P4-CAN 开启/关闭电池预热（0x082，需 P4 与 c4 同网在线）。",
+    )
     self._coexist_toggle = BigToggle(
       "OP/EAP共存",
       initial_state=get_coexist_enabled(),
@@ -175,6 +183,7 @@ class TeslaCustomLayoutMici(NavScroller):
       self._brake_toggle,
       self._follow_toggle,
       self._coast_toggle,
+      self._p4_preheat_toggle,
       self._coexist_toggle,
     ])
     self._refresh()
@@ -203,6 +212,7 @@ class TeslaCustomLayoutMici(NavScroller):
     self._brake_toggle.set_value(LEVEL_LABELS[cfg["brake_level"]])
     self._follow_toggle.set_value(LEVEL_LABELS[cfg["follow_level"]])
     self._coast_toggle.set_value(LEVEL_LABELS[cfg["coast_level"]])
+    self._p4_preheat_toggle.set_checked(get_p4_preheat_enabled())
     self._coexist_toggle.set_checked(get_coexist_enabled())
 
   def _on_level_select(self, key: str, label: str):

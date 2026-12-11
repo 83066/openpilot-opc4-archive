@@ -312,8 +312,59 @@ def tlssc_can_time() -> float:
   return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
 
 
+P4_PEER_SHM_PATH = "/dev/shm/p4_peer.json"
+P4_PREHEAT_STATE_PATH = "/dev/shm/p4_preheat_state"
+
+
+def get_p4_peer(max_age_s: float = 8.0) -> dict | None:
+  try:
+    with open(P4_PEER_SHM_PATH, "r", encoding="utf-8") as f:
+      d = json.load(f)
+    if isinstance(d, dict) and d.get("p4_ip") and (time.monotonic() - float(d.get("ts", 0.0))) <= max_age_s:
+      return d
+  except (OSError, ValueError, TypeError):
+    pass
+  return None
+
+
+def get_p4_preheat_enabled() -> bool:
+  try:
+    with open(P4_PREHEAT_STATE_PATH, "r", encoding="utf-8") as f:
+      return f.read().strip() == "1"
+  except OSError:
+    return False
+
+
+def set_p4_preheat_enabled(enabled: bool) -> None:
+  """Toggle P4-CAN battery preheat (0x082) asynchronously over LAN HTTP so C4 UI never blocks."""
+  try:
+    with open(P4_PREHEAT_STATE_PATH, "w", encoding="utf-8") as f:
+      f.write("1" if enabled else "0")
+  except OSError:
+    pass
+  peer = get_p4_peer(max_age_s=60.0)
+  if not peer:
+    return
+  p4_ip = str(peer.get("p4_ip", "")).strip()
+  if not p4_ip:
+    return
+
+  def _send():
+    try:
+      import urllib.parse
+      import urllib.request
+      body = urllib.parse.urlencode({"enabled": "1" if enabled else "0"}).encode("utf-8")
+      req = urllib.request.Request(f"http://{p4_ip}/api/preheat/set", data=body, method="POST")
+      urllib.request.urlopen(req, timeout=2.0).close()
+    except Exception:
+      pass
+
+  import threading
+  threading.Thread(target=_send, daemon=True).start()
+
+
 def get_tesla_health_text() -> str:
-  """Lightweight core_alive health check for Tesla custom modules."""
+  """Lightweight core_alive health check for Tesla custom modules + P4-CAN peer."""
   parts = []
   # 1. Config integrity
   try:
@@ -333,4 +384,13 @@ def get_tesla_health_text() -> str:
       parts.append("红绿灯CAN待机")
   else:
     parts.append("红绿灯已关")
+  # 3. P4-CAN UDP peer status
+  peer = get_p4_peer()
+  if peer:
+    fmin = int(peer.get("front_min_cm", -1))
+    mode = "单播" if peer.get("udp_mode") == "unicast" else "广播"
+    f_txt = f"前{fmin}cm" if 1 <= fmin < 500 else "前无障"
+    parts.append(f"P4在线({mode}/{f_txt})")
+  else:
+    parts.append("P4待机")
   return " · ".join(parts)

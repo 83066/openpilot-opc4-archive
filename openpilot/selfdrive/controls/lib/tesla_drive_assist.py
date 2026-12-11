@@ -576,8 +576,11 @@ LEAD_LAUNCH_TRIGGER_MAX_V = 3.5   # ~12.6 kph (standstill or slow crawl)
 P4_RADAR_UDP_PORT = 19200
 P4_RADAR_STALE_S = 0.50           # ignore P4 UDP data older than 500 ms (graceful fallback if P4 offline)
 P4_RADAR_BLOCK_CM = 100           # < 1.0 m physical front bumper obstacle blocks launch assist
+P4_CORNER_GUARD_CM = 60           # < 60 cm front-left/right corner probe (0 or 5) triggers gentle creep ease-off
+P4_CORNER_GUARD_MAX_V = 12.0 / 3.6  # only active during low-speed city creep (< 12 km/h)
+P4_CORNER_GUARD_ACCEL = -1.0      # gentle ease-off (m/s^2) to prevent fender scrape on tight cut-in
 P4_PEER_SHM_PATH = "/dev/shm/p4_peer.json"
-P4_HELLO_INTERVAL_S = 2.0         # heartbeat C4_HELLO so P4 locks unicast to C4's current IP on any Wi-Fi
+P4_HELLO_INTERVAL_S = 1.0         # 1 Hz C4_HELLO heartbeat (+ instant send on op_active change)
 
 
 class P4RadarUdpClient:
@@ -593,12 +596,15 @@ class P4RadarUdpClient:
     self._next_bind_ts = 0.0
     self._last_hello_ts = 0.0
     self._last_shm_ts = 0.0
+    self._last_op_sent: bool | None = None
     self.last_rx_ts = 0.0
     self.p4_ip = ""
     self.udp_mode = ""
     self.front_min_cm = -1
+    self.front_corner_min_cm = -1
     self.rear_min_cm = -1
     self.front_blocked = False
+    self.corner_close = False
 
   def _ensure_socket(self, now: float) -> None:
     if not self._enabled or self._sock is not None or now < self._next_bind_ts:
@@ -645,6 +651,14 @@ class P4RadarUdpClient:
       f_age_ms = int(d.get("front_age_ms", 999999))
       self.front_min_cm = f_min
       self.rear_min_cm = r_min
+      front_arr = d.get("front")
+      corner_vals = []
+      if isinstance(front_arr, list) and len(front_arr) >= 6:
+        for idx in (0, 5):
+          cv = int(front_arr[idx])
+          if 1 <= cv <= 500:
+            corner_vals.append(cv)
+      self.front_corner_min_cm = min(corner_vals) if corner_vals else -1
       p4_ip = str(d.get("p4_ip") or sender_ip or "")
       if p4_ip:
         self.p4_ip = p4_ip
@@ -653,13 +667,14 @@ class P4RadarUdpClient:
       self.front_blocked = fresh_on_p4 and (
         bool(d.get("front_block_100cm", False)) or (1 <= f_min <= P4_RADAR_BLOCK_CM)
       )
+      self.corner_close = fresh_on_p4 and (1 <= self.front_corner_min_cm <= P4_CORNER_GUARD_CM)
       self.last_rx_ts = ts
       self._publish_peer(ts)
       return True
     except (ValueError, TypeError, UnicodeDecodeError):
       return False
 
-  def poll_front_blocked(self, now: float | None = None) -> bool:
+  def poll_front_blocked(self, now: float | None = None, op_active: bool = False) -> bool:
     ts = time.monotonic() if now is None else now
     self._ensure_socket(ts)
     if self._sock is not None:
@@ -677,16 +692,27 @@ class P4RadarUdpClient:
           ip_str = data[9:].decode("utf-8", errors="ignore").strip()
           if ip_str:
             self.p4_ip = ip_str
-      # Send periodic C4_HELLO heartbeat so P4 locks unicast to C4's current IP on any Wi-Fi
-      if self.p4_ip and (ts - self._last_hello_ts) >= P4_HELLO_INTERVAL_S:
+      # Send C4_HELLO immediately when op_active flips (ms-level Nag Killer handoff) or every 1s
+      op_changed = (self._last_op_sent is not None and op_active != self._last_op_sent)
+      if self.p4_ip and (op_changed or (ts - self._last_hello_ts) >= P4_HELLO_INTERVAL_S):
         self._last_hello_ts = ts
+        self._last_op_sent = op_active
         try:
-          self._sock.sendto(b"C4_HELLO", (self.p4_ip, self._port))
+          msg = b"C4_HELLO op=1" if op_active else b"C4_HELLO op=0"
+          self._sock.sendto(msg, (self.p4_ip, self._port))
         except OSError:
           pass
     if self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S:
       return False
     return self.front_blocked
+
+  def corner_guard_accel(self, v_ego: float, engaged: bool, gas_pressed: bool, now: float | None = None) -> tuple[bool, float]:
+    """Gentle low-speed (<12 kph) ease-off when front-left/right corner probe <= 60 cm."""
+    ts = time.monotonic() if now is None else now
+    if (not engaged or gas_pressed or v_ego < 0.3 or v_ego >= P4_CORNER_GUARD_MAX_V
+        or self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S or not self.corner_close):
+      return False, 0.0
+    return True, P4_CORNER_GUARD_ACCEL
 
 
 class LeadPullawayLaunchController:
@@ -723,10 +749,11 @@ class LeadPullawayLaunchController:
 
   def update(self, v_ego: float, engaged: bool, sensors_valid: bool, red_light_blocking: bool,
              lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
-             mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL) -> tuple[bool, float]:
+             mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL,
+             op_active: bool | None = None) -> tuple[bool, float]:
     self._refresh_config()
     p = self._profile
-    p4_front_blocked = self.p4_radar.poll_front_blocked()
+    p4_front_blocked = self.p4_radar.poll_front_blocked(op_active=(engaged if op_active is None else op_active))
 
     if (not engaged or not sensors_valid or red_light_blocking or p4_front_blocked or not lead_present
         or mpc_should_stop or mpc_a < LEAD_LAUNCH_MPC_MIN_A

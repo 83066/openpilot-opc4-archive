@@ -243,6 +243,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       mpc_should_stop=output_should_stop_mpc,
       e2e_a=output_a_target_e2e,
       dt=self.dt,
+      op_active=bool(sm['selfdriveState'].active or sm['selfdriveState'].enabled),
     )
     if lead_launch_active:
       output_a_target_e2e = max(output_a_target_e2e, a_lead_launch)
@@ -264,6 +265,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     _cutin_on, _a_cutin = self.cutin_pre_decel.update(v_ego, engaged, sm['carState'].gasPressed, _lead_one.present, _lead_one.dRel, _lead_one.vRel, self.dt)
     if _cutin_on:
       candidates.append((_a_cutin, LongitudinalPlanSource.cruise, False))
+    _corner_on, _a_corner = self.lead_pullaway.p4_radar.corner_guard_accel(v_ego, engaged, sm['carState'].gasPressed)
+    if _corner_on:
+      candidates.append((_a_corner, LongitudinalPlanSource.cruise, False))
 
     _hybrid_on, _a_hybrid, _stop_hybrid = self.hybrid_lat_only.update(v_ego, sm['carState'].aEgo, engaged, sm['carState'].gasPressed, self.dt)
     if _hybrid_on:
