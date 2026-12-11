@@ -155,51 +155,47 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._p4_park_last_read = now
     try:
       cs = ui_state.sm["carState"]
-      gear = cs.gearShifter
+      gear_str = str(cs.gearShifter).lower()
       v_ego = float(cs.vEgo)
+
+      is_reverse = (gear_str == "reverse")
+      is_park = (gear_str == "park")
+      if is_park or (not is_reverse and v_ego >= (8.0 / 3.6)):
+        self._p4_park_cached_alert = None
+        return None
+
+      with open("/dev/shm/p4_peer.json", "r", encoding="utf-8") as f:
+        d = json.load(f)
+      if not isinstance(d, dict) or (now - float(d.get("ts", -1e9))) > 1.2:
+        self._p4_park_cached_alert = None
+        return None
+
+      f_cm = int(d.get("front_min_cm", -1))
+      r_cm = int(d.get("rear_min_cm", -1))
+      max_show_cm = 200 if is_reverse else 120
+      f_valid = (1 <= f_cm <= max_show_cm)
+      r_valid = (1 <= r_cm <= max_show_cm)
+      if not f_valid and not r_valid:
+        self._p4_park_cached_alert = None
+        return None
+
+      parts = []
+      min_cm = 999
+      if f_valid:
+        parts.append(f"前 {f_cm}cm")
+        min_cm = min(min_cm, f_cm)
+      if r_valid:
+        parts.append(f"后 {r_cm}cm")
+        min_cm = min(min_cm, r_cm)
+      title = " · ".join(parts)
+      if min_cm <= 40:
+        self._p4_park_cached_alert = Alert(title, "注意近距防剐蹭", "p4park/warning", log.SelfdriveState.AlertSize.mid, AlertStatus.userPrompt)
+      else:
+        self._p4_park_cached_alert = Alert(title, "P4雷达测距", "p4park/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+      return self._p4_park_cached_alert
     except Exception:
       self._p4_park_cached_alert = None
       return None
-
-    is_reverse = (gear == log.CarState.GearShifter.reverse)
-    is_park = (gear == log.CarState.GearShifter.park)
-    if is_park or (not is_reverse and v_ego >= (8.0 / 3.6)):
-      self._p4_park_cached_alert = None
-      return None
-
-    try:
-      with open("/dev/shm/p4_peer.json", "r", encoding="utf-8") as f:
-        d = json.load(f)
-    except (OSError, ValueError):
-      self._p4_park_cached_alert = None
-      return None
-    if not isinstance(d, dict) or (now - float(d.get("ts", -1e9))) > 1.2:
-      self._p4_park_cached_alert = None
-      return None
-
-    f_cm = int(d.get("front_min_cm", -1))
-    r_cm = int(d.get("rear_min_cm", -1))
-    max_show_cm = 200 if is_reverse else 120
-    f_valid = (1 <= f_cm <= max_show_cm)
-    r_valid = (1 <= r_cm <= max_show_cm)
-    if not f_valid and not r_valid:
-      self._p4_park_cached_alert = None
-      return None
-
-    parts = []
-    min_cm = 999
-    if f_valid:
-      parts.append(f"前 {f_cm}cm")
-      min_cm = min(min_cm, f_cm)
-    if r_valid:
-      parts.append(f"后 {r_cm}cm")
-      min_cm = min(min_cm, r_cm)
-    title = " · ".join(parts)
-    if min_cm <= 40:
-      self._p4_park_cached_alert = Alert(title, "注意近距防剐蹭", "p4park/warning", log.SelfdriveState.AlertSize.mid, AlertStatus.userPrompt)
-    else:
-      self._p4_park_cached_alert = Alert(title, "P4雷达测距", "p4park/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
-    return self._p4_park_cached_alert
 
   def will_render(self) -> tuple[Alert | None, bool]:
     alert = get_alert(ui_state.sm) or self._get_tlssc_alert() or self._get_p4_parking_alert()
