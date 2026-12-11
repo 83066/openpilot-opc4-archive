@@ -11,7 +11,14 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.tesla_custom_config import GAS_COAST_PROFILES, load_config as load_custom_config
 from openpilot.selfdrive.controls.lib.tesla_tlssc import LAUNCH_E2E_ABORT, TeslaTlsscController
-from openpilot.selfdrive.controls.lib.tesla_drive_assist import AutoPersonalityController, ConditionalExperimentalController, CutinPreDecelController, HybridLatOnlyController, TeslaSpeedLimitAssist
+from openpilot.selfdrive.controls.lib.tesla_drive_assist import (
+  AutoPersonalityController,
+  ConditionalExperimentalController,
+  CutinPreDecelController,
+  HybridLatOnlyController,
+  LeadPullawayLaunchController,
+  TeslaSpeedLimitAssist,
+)
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -74,6 +81,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.cutin_pre_decel = CutinPreDecelController()
     self.tesla_cem = ConditionalExperimentalController()
     self.hybrid_lat_only = HybridLatOnlyController()
+    self.lead_pullaway = LeadPullawayLaunchController()
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -215,6 +223,30 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if standstill_launch_active:
       output_should_stop_e2e = False
 
+    # Stop-and-go lead pull-away launch assist: clears E2E standstill hesitation when lead car moves off.
+    # Hard-blocked on any active red/yellow light (unless driver explicitly taps gas), MPC stop, or E2E hard brake.
+    red_light_blocking = (
+      self.tesla_tlssc.red_latched or self.tesla_tlssc.braking
+      or a_tlssc < ACCEL_MAX or should_stop_tlssc
+    )
+    lead_launch_active, a_lead_launch = self.lead_pullaway.update(
+      v_ego=v_ego,
+      engaged=engaged,
+      sensors_valid=sm.all_checks(['radarState', 'modelV2']),
+      red_light_blocking=red_light_blocking,
+      lead_present=_lead_one.present,
+      d_rel=_lead_one.dRel,
+      v_lead=_lead_one.vLead,
+      v_rel=_lead_one.vRel,
+      mpc_a=output_a_target_mpc,
+      mpc_should_stop=output_should_stop_mpc,
+      e2e_a=output_a_target_e2e,
+      dt=self.dt,
+    )
+    if lead_launch_active:
+      output_a_target_e2e = max(output_a_target_e2e, a_lead_launch)
+      output_should_stop_e2e = False
+
     _use_e2e = self.tesla_cem.should_use_e2e(
       v_ego=v_ego,
       curve_offset=curve_offset,
@@ -245,7 +277,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     else:
       output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
       self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
-    if standstill_launch_active:
+    if standstill_launch_active or lead_launch_active:
       # Only a real stop request (final target still below should_stop()'s threshold, e.g. lead MPC) keeps it stopped
       self.output_should_stop = should_stop(v_ego, output_a_target)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)

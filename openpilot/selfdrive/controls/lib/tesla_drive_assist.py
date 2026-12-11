@@ -14,6 +14,7 @@ from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.tesla_custom_config import (
+  LEAD_LAUNCH_PROFILES,
   get_auto_lc_smooth_enabled,
   get_auto_personality_enabled,
   get_cem_enabled,
@@ -561,3 +562,77 @@ class HybridLatOnlyController:
 
   def update(self, v_ego: float, a_ego: float, enabled: bool, gas_pressed: bool, dt: float = DT_MDL) -> tuple[bool, float, bool]:
     return False, 0.0, False
+
+
+# 9. Stop-and-Go Traffic Jam Lead Pull-Away Launch Assist (0=保守, 1=标准, 2=迅捷)
+LEAD_LAUNCH_MAX_DURATION_S = 6.0
+LEAD_LAUNCH_E2E_ABORT = -0.60
+LEAD_LAUNCH_MPC_MIN_A = 0.10
+LEAD_LAUNCH_TRIGGER_MAX_V = 3.5   # ~12.6 kph (standstill or slow crawl)
+
+
+class LeadPullawayLaunchController:
+  """Eliminates E2E standstill hesitation in stop-and-go traffic when the lead vehicle pulls away.
+
+  Safety invariants:
+  - Hard-blocked whenever TLSSC has an active red/yellow stop or latch (never follows a red-light runner;
+    driver must explicitly tap the gas pedal to override a red light).
+  - Hard-blocked if MPC requests stop or acceleration < 0.10 m/s^2 (MPC always owns collision avoidance).
+  - Hard-aborted immediately if E2E commands emergency braking (<= -0.60 m/s^2, e.g. crossing pedestrian).
+  - Output only lifts the E2E floor; final planner accel still takes min(MPC, cruise, TLSSC, E2E).
+  """
+
+  def __init__(self):
+    self._profile = LEAD_LAUNCH_PROFILES[load_config()["lead_launch_level"]]
+    self._cfg_cnt = 0
+    self._confirm_s = 0.0
+    self._active = False
+    self._elapsed_s = 0.0
+    self._a_cmd = 0.0
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._profile = LEAD_LAUNCH_PROFILES[load_config()["lead_launch_level"]]
+    self._cfg_cnt += 1
+
+  def reset(self):
+    self._confirm_s = 0.0
+    self._active = False
+    self._elapsed_s = 0.0
+    self._a_cmd = 0.0
+
+  def update(self, v_ego: float, engaged: bool, sensors_valid: bool, red_light_blocking: bool,
+             lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
+             mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL) -> tuple[bool, float]:
+    self._refresh_config()
+    p = self._profile
+
+    if (not engaged or not sensors_valid or red_light_blocking or not lead_present
+        or mpc_should_stop or mpc_a < LEAD_LAUNCH_MPC_MIN_A
+        or e2e_a <= LEAD_LAUNCH_E2E_ABORT or v_ego >= p["v_end"]):
+      self.reset()
+      return False, 0.0
+
+    if not self._active:
+      if (v_ego <= LEAD_LAUNCH_TRIGGER_MAX_V
+          and v_lead >= p["v_lead_min"]
+          and v_rel >= p["v_rel_min"]
+          and d_rel >= p["d_rel_min"]):
+        self._confirm_s += dt
+        if self._confirm_s >= p["confirm_s"]:
+          self._active = True
+          self._elapsed_s = 0.0
+          self._a_cmd = max(p["a_start"], e2e_a)
+          return True, self._a_cmd
+      else:
+        self._confirm_s = 0.0
+      return False, 0.0
+
+    # Active ramp: exit smoothly if lead stops opening gap or max window expires
+    self._elapsed_s += dt
+    if self._elapsed_s >= LEAD_LAUNCH_MAX_DURATION_S or v_rel < -0.15 or d_rel < p["d_rel_min"] - 0.5:
+      self.reset()
+      return False, 0.0
+
+    self._a_cmd = min(p["a_max"], self._a_cmd + p["jerk"] * dt)
+    return True, self._a_cmd

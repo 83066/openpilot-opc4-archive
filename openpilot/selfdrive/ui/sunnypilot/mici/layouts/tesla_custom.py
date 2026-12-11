@@ -1,6 +1,7 @@
 from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   CONTROL_MODE_LABELS,
   COOP_MODE_LABELS,
+  LEAD_LAUNCH_LABELS,
   LEVEL_LABELS,
   PRESET_LABELS,
   SLA_MODE_LABELS,
@@ -124,6 +125,12 @@ class TeslaCustomLayoutMici(NavScroller):
       select_callback=lambda val: self._on_level_select("launch_level", val),
       description="绿灯起步与点油门确认起步的加速度：\n柔和：0.35→1.00 m/s²\n标准：0.50→1.35 m/s²\n积极：0.65→1.85 m/s²",
     )
+    self._lead_launch_toggle = BigMultiToggle(
+      "跟车起步",
+      LEAD_LAUNCH_LABELS,
+      select_callback=self._on_lead_launch_select,
+      description="堵车跟停后前车起步的跟随速度（红灯绝不跟闯，除非点油门）：\n保守：柔和稳重\n标准：均衡跟脚\n迅捷：前车一动秒跟防加塞",
+    )
     self._brake_toggle = BigMultiToggle(
       "红绿灯刹停",
       LEVEL_LABELS,
@@ -164,6 +171,7 @@ class TeslaCustomLayoutMici(NavScroller):
       self._blinker_pause_toggle,
       self._cem_toggle,
       self._launch_toggle,
+      self._lead_launch_toggle,
       self._brake_toggle,
       self._follow_toggle,
       self._coast_toggle,
@@ -191,6 +199,7 @@ class TeslaCustomLayoutMici(NavScroller):
     self._blinker_pause_toggle.set_checked(get_blinker_pause_lat_enabled())
     self._cem_toggle.set_checked(get_cem_enabled())
     self._launch_toggle.set_value(LEVEL_LABELS[cfg["launch_level"]])
+    self._lead_launch_toggle.set_value(LEAD_LAUNCH_LABELS[cfg["lead_launch_level"]])
     self._brake_toggle.set_value(LEVEL_LABELS[cfg["brake_level"]])
     self._follow_toggle.set_value(LEVEL_LABELS[cfg["follow_level"]])
     self._coast_toggle.set_value(LEVEL_LABELS[cfg["coast_level"]])
@@ -199,6 +208,12 @@ class TeslaCustomLayoutMici(NavScroller):
   def _on_level_select(self, key: str, label: str):
     if label in LEVEL_LABELS:
       set_level(key, LEVEL_LABELS.index(label))
+      set_level("preset_mode", 3)
+      self._preset_toggle.set_value(PRESET_LABELS[3])
+
+  def _on_lead_launch_select(self, label: str):
+    if label in LEAD_LAUNCH_LABELS:
+      set_level("lead_launch_level", LEAD_LAUNCH_LABELS.index(label))
       set_level("preset_mode", 3)
       self._preset_toggle.set_value(PRESET_LABELS[3])
 

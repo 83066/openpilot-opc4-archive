@@ -16,6 +16,7 @@ BLINKER_PAUSE_FLAG_PATH = "/data/tesla_blinker_pause_lat"
 CEM_FLAG_PATH = "/data/tesla_cem"
 
 LEVEL_LABELS = ["柔和", "标准", "积极"]
+LEAD_LAUNCH_LABELS = ["保守", "标准", "迅捷"]
 SLA_MODE_LABELS = ["关闭", "原限速", "+5", "+10%"]
 COOP_MODE_LABELS = ["关闭", "微调", "标准", "大角", "自由"]
 PRESET_LABELS = ["城区丝滑", "高速巡航", "拥堵防塞", "自定义"]
@@ -46,10 +47,21 @@ GAS_COAST_PROFILES = {
   2: {"a_min": -0.35, "j_decel": 0.45, "tau": 1.5},  # 回速较快
 }
 
+# 0=保守, 1=标准, 2=迅捷 (stop-and-go traffic jam lead pull-away launch assist)
+LEAD_LAUNCH_PROFILES = {
+  0: {"v_lead_min": 1.6, "v_rel_min": 0.60, "d_rel_min": 5.0, "confirm_s": 0.30,
+      "a_start": 0.40, "a_max": 1.00, "jerk": 1.2, "v_end": 16.0 / 3.6},
+  1: {"v_lead_min": 1.1, "v_rel_min": 0.40, "d_rel_min": 4.2, "confirm_s": 0.15,
+      "a_start": 0.55, "a_max": 1.40, "jerk": 1.7, "v_end": 20.0 / 3.6},
+  2: {"v_lead_min": 0.7, "v_rel_min": 0.25, "d_rel_min": 3.6, "confirm_s": 0.05,
+      "a_start": 0.75, "a_max": 1.85, "jerk": 2.3, "v_end": 25.0 / 3.6},
+}
+
 DEFAULT_CONFIG = {
   "preset_mode": 0,   # 0=城区丝滑 (default tailored to 00000094), 1=高速巡航, 2=拥堵防塞, 3=自定义
   "control_mode": 0,  # 0=全控(默认), 1=混控(100%原厂物理单踏板 + MADS横向OP)
   "launch_level": 2,  # 积极 (0.65->1.85 m/s^2)
+  "lead_launch_level": 1,  # 堵车跟车起步: 0=保守, 1=标准, 2=迅捷(防加塞)
   "brake_level": 0,   # 柔和 (-1.75 m/s^2, 155m)
   "follow_level": 1,  # 标准 (9~20 km/h)
   "coast_level": 1,   # 标准 (-0.20 m/s^2)
@@ -61,6 +73,7 @@ CONFIG_VALID_RANGES = {
   "preset_mode": (0, 1, 2, 3),
   "control_mode": (0, 1),
   "launch_level": (0, 1, 2),
+  "lead_launch_level": (0, 1, 2),
   "brake_level": (0, 1, 2),
   "follow_level": (0, 1, 2),
   "coast_level": (0, 1, 2),
@@ -70,15 +83,15 @@ CONFIG_VALID_RANGES = {
 
 PRESET_DEFINITIONS = {
   0: {  # 城区丝滑 (100% matched to 00000094 manual driving)
-    "levels": {"launch_level": 2, "brake_level": 0, "follow_level": 1, "coast_level": 1, "coop_mode": 3},
+    "levels": {"launch_level": 2, "lead_launch_level": 1, "brake_level": 0, "follow_level": 1, "coast_level": 1, "coop_mode": 3},
     "flags": {"auto_pers": True, "cutin": True, "lc_abort": True, "auto_lcs": True, "side_avoid": True, "blinker_pause": True, "cem": True},
   },
   1: {  # 高速巡航
-    "levels": {"launch_level": 1, "brake_level": 0, "follow_level": 0, "coast_level": 0, "coop_mode": 1},
+    "levels": {"launch_level": 1, "lead_launch_level": 0, "brake_level": 0, "follow_level": 0, "coast_level": 0, "coop_mode": 1},
     "flags": {"auto_pers": True, "cutin": True, "lc_abort": True, "auto_lcs": True, "side_avoid": True, "blinker_pause": True, "cem": True},
   },
   2: {  # 拥堵防塞
-    "levels": {"launch_level": 2, "brake_level": 1, "follow_level": 2, "coast_level": 1, "coop_mode": 3},
+    "levels": {"launch_level": 2, "lead_launch_level": 2, "brake_level": 1, "follow_level": 2, "coast_level": 1, "coop_mode": 3},
     "flags": {"auto_pers": True, "cutin": True, "lc_abort": True, "auto_lcs": True, "side_avoid": True, "blinker_pause": True, "cem": True},
   },
 }
