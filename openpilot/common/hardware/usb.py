@@ -8,6 +8,7 @@ CHESTNUT_USB_PRODUCT = f"custom {CHESTNUT_FW_VERSION}-CLEAN"
 USB_DEVICES_PATH = Path("/sys/bus/usb/devices")
 TYPEC_CC_ORIENTATION_PATH = Path("/sys/class/power_supply/usb/typec_cc_orientation")
 UDC_PATH = Path("/sys/class/udc")
+EXTCON_PATH = Path("/sys/class/extcon")
 PRIMARY_USB_CONTROLLER = "a600000.ssusb"
 
 
@@ -42,12 +43,23 @@ def cable_connected() -> bool:
 
 
 def usb_host_connected() -> bool:
-  """Whether a USB host, e.g. a PC with adb or the UP in CI, is on the USB-C port, also while it has suspended this device.
-  A chestnut is a USB device, so then it isn't on that port."""
+  """Whether a USB host (e.g. a Mac/PC/Jetson) is on the USB-C port.
+  Checks both UDC state (when a gadget is bound) and Type-C extcon peripheral state
+  (USB=1 & USB_HOST=0, which detects a connected USB host even before jetlinkd binds a gadget)."""
   try:
-    return any(read(p) not in (None, "not attached") for p in UDC_PATH.glob("*/state"))
+    if any(read(p) not in (None, "not attached") for p in UDC_PATH.glob("*/state")):
+      return True
   except OSError:
-    return False
+    pass
+  try:
+    for p in EXTCON_PATH.glob("*/state"):
+      txt = read(p) or ""
+      lines = set(txt.splitlines())
+      if "USB=1" in lines and "USB_HOST=0" in lines:
+        return True
+  except OSError:
+    pass
+  return False
 
 
 def usb_devices() -> list[Path]:
