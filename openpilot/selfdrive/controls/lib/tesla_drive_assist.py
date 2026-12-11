@@ -11,6 +11,7 @@ Includes:
    (City <65 kph -> crisp, Highway >=75 kph -> smooth; never switches mid-maneuver)
 """
 import json
+import os
 import socket
 import time
 
@@ -581,6 +582,7 @@ P4_CORNER_GUARD_MAX_V = 12.0 / 3.6  # only active during low-speed city creep (<
 P4_CORNER_GUARD_ACCEL = -1.0      # gentle ease-off (m/s^2) to prevent fender scrape on tight cut-in
 P4_PEER_SHM_PATH = "/dev/shm/p4_peer.json"
 P4_HELLO_INTERVAL_S = 1.0         # 1 Hz C4_HELLO heartbeat (+ instant send on op_active change)
+P4_PEER_EXPIRE_S = 6.0            # clear cached P4 IP & stop sending heartbeats after 6 s offline
 
 
 class P4RadarUdpClient:
@@ -674,9 +676,28 @@ class P4RadarUdpClient:
     except (ValueError, TypeError, UnicodeDecodeError):
       return False
 
+  def _clear_offline_peer(self) -> None:
+    if not self.p4_ip and not self.front_blocked and not self.corner_close:
+      return
+    self.p4_ip = ""
+    self.udp_mode = ""
+    self.front_min_cm = -1
+    self.front_corner_min_cm = -1
+    self.rear_min_cm = -1
+    self.front_blocked = False
+    self.corner_close = False
+    self._last_op_sent = None
+    if self._enabled:
+      try:
+        if os.path.exists(P4_PEER_SHM_PATH):
+          os.unlink(P4_PEER_SHM_PATH)
+      except OSError:
+        pass
+
   def poll_front_blocked(self, now: float | None = None, op_active: bool = False) -> bool:
     ts = time.monotonic() if now is None else now
     self._ensure_socket(ts)
+    got_fresh_pkt = False
     if self._sock is not None:
       for _ in range(8):
         try:
@@ -687,14 +708,25 @@ class P4RadarUdpClient:
           break
         sender_ip = addr[0] if addr else ""
         if data.startswith(b"{"):
-          self.ingest_payload(data, now=ts, sender_ip=sender_ip)
+          if self.ingest_payload(data, now=ts, sender_ip=sender_ip):
+            got_fresh_pkt = True
         elif data.startswith(b"P4_HELLO "):
           ip_str = data[9:].decode("utf-8", errors="ignore").strip()
           if ip_str:
             self.p4_ip = ip_str
-      # Send C4_HELLO immediately when op_active flips (ms-level Nag Killer handoff) or every 1s
-      op_changed = (self._last_op_sent is not None and op_active != self._last_op_sent)
-      if self.p4_ip and (op_changed or (ts - self._last_hello_ts) >= P4_HELLO_INTERVAL_S):
+            got_fresh_pkt = True
+
+    age = (ts - self.last_rx_ts) if self.last_rx_ts > 0.0 else 999999.0
+    if age > P4_PEER_EXPIRE_S:
+      # P4 offline -> clear stale peer IP & shm, send ZERO wasted UDP packets
+      self._clear_offline_peer()
+      return False
+
+    if self._sock is not None and self.p4_ip:
+      # Instant handshake when P4 just appeared/is in broadcast, or op_active flipped, else 1 Hz
+      op_changed = (self._last_op_sent is None) or (op_active != self._last_op_sent)
+      need_unicast_lock = got_fresh_pkt and self.udp_mode == "broadcast" and (ts - self._last_hello_ts) >= 0.2
+      if op_changed or need_unicast_lock or (ts - self._last_hello_ts) >= P4_HELLO_INTERVAL_S:
         self._last_hello_ts = ts
         self._last_op_sent = op_active
         try:
@@ -702,7 +734,8 @@ class P4RadarUdpClient:
           self._sock.sendto(msg, (self.p4_ip, self._port))
         except OSError:
           pass
-    if self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S:
+
+    if age > P4_RADAR_STALE_S:
       return False
     return self.front_blocked
 

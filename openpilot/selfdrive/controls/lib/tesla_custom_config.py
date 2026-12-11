@@ -328,6 +328,8 @@ def get_p4_peer(max_age_s: float = 8.0) -> dict | None:
 
 
 def get_p4_preheat_enabled() -> bool:
+  if get_p4_peer(max_age_s=8.0) is None:
+    return False
   try:
     with open(P4_PREHEAT_STATE_PATH, "r", encoding="utf-8") as f:
       return f.read().strip() == "1"
@@ -335,19 +337,26 @@ def get_p4_preheat_enabled() -> bool:
     return False
 
 
-def set_p4_preheat_enabled(enabled: bool) -> None:
-  """Toggle P4-CAN battery preheat (0x082) asynchronously over LAN HTTP so C4 UI never blocks."""
+def _write_p4_preheat_state(enabled: bool) -> None:
   try:
     with open(P4_PREHEAT_STATE_PATH, "w", encoding="utf-8") as f:
       f.write("1" if enabled else "0")
   except OSError:
     pass
-  peer = get_p4_peer(max_age_s=60.0)
+
+
+def set_p4_preheat_enabled(enabled: bool) -> None:
+  """Toggle P4-CAN battery preheat (0x082) asynchronously over LAN HTTP so C4 UI never blocks.
+  If P4 is offline or HTTP fails, resets cached state to False so UI never lies."""
+  peer = get_p4_peer(max_age_s=8.0)
   if not peer:
+    _write_p4_preheat_state(False)
     return
   p4_ip = str(peer.get("p4_ip", "")).strip()
   if not p4_ip:
+    _write_p4_preheat_state(False)
     return
+  _write_p4_preheat_state(enabled)
 
   def _send():
     try:
@@ -355,9 +364,11 @@ def set_p4_preheat_enabled(enabled: bool) -> None:
       import urllib.request
       body = urllib.parse.urlencode({"enabled": "1" if enabled else "0"}).encode("utf-8")
       req = urllib.request.Request(f"http://{p4_ip}/api/preheat/set", data=body, method="POST")
-      urllib.request.urlopen(req, timeout=2.0).close()
+      with urllib.request.urlopen(req, timeout=2.0) as resp:
+        if resp.status != 200:
+          _write_p4_preheat_state(False)
     except Exception:
-      pass
+      _write_p4_preheat_state(False)
 
   import threading
   threading.Thread(target=_send, daemon=True).start()

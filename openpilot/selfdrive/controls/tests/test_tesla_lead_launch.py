@@ -241,6 +241,30 @@ class TestLeadPullawayLaunch(unittest.TestCase):
       self.assertTrue(active)
       self.assertGreaterEqual(accel, 0.75)
 
+  def test_p4_offline_expiry_clears_peer_and_preheat_rolls_back(self):
+    radar = P4RadarUdpClient(enabled=False)
+    self.assertTrue(radar.ingest_payload(
+      b'{"ok":true,"ip":"192.168.0.186","udp_mode":"broadcast","front":[45,120,200,200,120,55],"front_min_cm":45,"front_block_100cm":true,"front_age_ms":10}',
+      now=200.0,
+      sender_ip="192.168.0.186",
+    ))
+    self.assertEqual(radar.p4_ip, "192.168.0.186")
+    self.assertTrue(radar.front_blocked)
+    self.assertTrue(radar.corner_close)
+
+    # After P4_PEER_EXPIRE_S (6.0 s) with no packets, cached peer & flags must clear cleanly
+    self.assertFalse(radar.poll_front_blocked(now=206.5))
+    self.assertEqual(radar.p4_ip, "")
+    self.assertEqual(radar.udp_mode, "")
+    self.assertFalse(radar.front_blocked)
+    self.assertFalse(radar.corner_close)
+    self.assertEqual(radar.front_min_cm, -1)
+
+    # Preheat toggle must roll back to False when P4 peer is offline
+    with patch.object(cfg_mod, "get_p4_peer", return_value=None):
+      cfg_mod.set_p4_preheat_enabled(True)
+      self.assertFalse(cfg_mod.get_p4_preheat_enabled())
+
 
 if __name__ == "__main__":
   unittest.main()
