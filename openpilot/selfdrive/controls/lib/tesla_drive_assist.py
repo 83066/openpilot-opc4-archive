@@ -576,10 +576,14 @@ LEAD_LAUNCH_TRIGGER_MAX_V = 3.5   # ~12.6 kph (standstill or slow crawl)
 P4_RADAR_UDP_PORT = 19200
 P4_RADAR_STALE_S = 0.50           # ignore P4 UDP data older than 500 ms (graceful fallback if P4 offline)
 P4_RADAR_BLOCK_CM = 100           # < 1.0 m physical front bumper obstacle blocks launch assist
+P4_PEER_SHM_PATH = "/dev/shm/p4_peer.json"
+P4_HELLO_INTERVAL_S = 2.0         # heartbeat C4_HELLO so P4 locks unicast to C4's current IP on any Wi-Fi
 
 
 class P4RadarUdpClient:
   """Non-blocking UDP 19200 listener for ESP32-P4 0x20E/0x22E 12-probe radar stream.
+  Auto-discovers P4's IP on any Wi-Fi subnet, sends periodic C4_HELLO heartbeats so P4
+  switches from subnet broadcast to low-jitter unicast, and writes /dev/shm/p4_peer.json.
   Gracefully degrades (returns not-blocked) if P4 is absent or packets are >500 ms stale."""
 
   def __init__(self, port: int = P4_RADAR_UDP_PORT, enabled: bool = True):
@@ -587,7 +591,11 @@ class P4RadarUdpClient:
     self._enabled = enabled
     self._sock: socket.socket | None = None
     self._next_bind_ts = 0.0
+    self._last_hello_ts = 0.0
+    self._last_shm_ts = 0.0
     self.last_rx_ts = 0.0
+    self.p4_ip = ""
+    self.udp_mode = ""
     self.front_min_cm = -1
     self.rear_min_cm = -1
     self.front_blocked = False
@@ -609,7 +617,24 @@ class P4RadarUdpClient:
     except OSError:
       self._next_bind_ts = now + 5.0
 
-  def ingest_payload(self, raw: bytes, now: float | None = None) -> bool:
+  def _publish_peer(self, now: float) -> None:
+    if not self._enabled or not self.p4_ip or (now - self._last_shm_ts) < P4_HELLO_INTERVAL_S:
+      return
+    self._last_shm_ts = now
+    try:
+      with open(P4_PEER_SHM_PATH, "w", encoding="utf-8") as f:
+        json.dump({
+          "p4_ip": self.p4_ip,
+          "udp_mode": self.udp_mode,
+          "front_min_cm": self.front_min_cm,
+          "rear_min_cm": self.rear_min_cm,
+          "front_blocked": self.front_blocked,
+          "ts": round(now, 3),
+        }, f)
+    except OSError:
+      pass
+
+  def ingest_payload(self, raw: bytes, now: float | None = None, sender_ip: str = "") -> bool:
     ts = time.monotonic() if now is None else now
     try:
       d = json.loads(raw.decode("utf-8"))
@@ -620,11 +645,16 @@ class P4RadarUdpClient:
       f_age_ms = int(d.get("front_age_ms", 999999))
       self.front_min_cm = f_min
       self.rear_min_cm = r_min
+      p4_ip = str(d.get("p4_ip") or sender_ip or "")
+      if p4_ip:
+        self.p4_ip = p4_ip
+      self.udp_mode = str(d.get("udp_mode") or "")
       fresh_on_p4 = (0 <= f_age_ms <= 600)
       self.front_blocked = fresh_on_p4 and (
         bool(d.get("front_block_100cm", False)) or (1 <= f_min <= P4_RADAR_BLOCK_CM)
       )
       self.last_rx_ts = ts
+      self._publish_peer(ts)
       return True
     except (ValueError, TypeError, UnicodeDecodeError):
       return False
@@ -635,13 +665,25 @@ class P4RadarUdpClient:
     if self._sock is not None:
       for _ in range(8):
         try:
-          data, _ = self._sock.recvfrom(1024)
+          data, addr = self._sock.recvfrom(1024)
         except BlockingIOError:
           break
         except OSError:
           break
+        sender_ip = addr[0] if addr else ""
         if data.startswith(b"{"):
-          self.ingest_payload(data, now=ts)
+          self.ingest_payload(data, now=ts, sender_ip=sender_ip)
+        elif data.startswith(b"P4_HELLO "):
+          ip_str = data[9:].decode("utf-8", errors="ignore").strip()
+          if ip_str:
+            self.p4_ip = ip_str
+      # Send periodic C4_HELLO heartbeat so P4 locks unicast to C4's current IP on any Wi-Fi
+      if self.p4_ip and (ts - self._last_hello_ts) >= P4_HELLO_INTERVAL_S:
+        self._last_hello_ts = ts
+        try:
+          self._sock.sendto(b"C4_HELLO", (self.p4_ip, self._port))
+        except OSError:
+          pass
     if self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S:
       return False
     return self.front_blocked
