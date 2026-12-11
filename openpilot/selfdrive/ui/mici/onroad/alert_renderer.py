@@ -73,6 +73,8 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._tlssc_last_chime_seq = 0
     self._tlssc_alert_enabled = get_tlssc_alert_enabled()
     self._tlssc_cfg_last = 0.0
+    self._p4_park_last_read = 0.0
+    self._p4_park_cached_alert: Alert | None = None
     self._text_gen_time = 0
     self._alert_text2_gen = ''
 
@@ -93,6 +95,7 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._prev_alert = None
     self._tlssc_last_chime_seq = 0
     self._tlssc_cached_alert = None
+    self._p4_park_cached_alert = None
 
   def _load_icons(self):
     self._txt_turn_signal_left = gui_app.texture('icons_mici/onroad/turn_signal_left.png', 104, 96)
@@ -144,8 +147,62 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
       self._tlssc_cached_alert = None
     return self._tlssc_cached_alert
 
+  def _get_p4_parking_alert(self) -> Alert | None:
+    """Low-speed (<8 km/h) or Reverse gear front/rear 12-probe cm alert from P4-CAN."""
+    now = time.monotonic()
+    if now - self._p4_park_last_read < 0.2:
+      return self._p4_park_cached_alert
+    self._p4_park_last_read = now
+    try:
+      cs = ui_state.sm["carState"]
+      gear = cs.gearShifter
+      v_ego = float(cs.vEgo)
+    except Exception:
+      self._p4_park_cached_alert = None
+      return None
+
+    is_reverse = (gear == log.CarState.GearShifter.reverse)
+    is_park = (gear == log.CarState.GearShifter.park)
+    if is_park or (not is_reverse and v_ego >= (8.0 / 3.6)):
+      self._p4_park_cached_alert = None
+      return None
+
+    try:
+      with open("/dev/shm/p4_peer.json", "r", encoding="utf-8") as f:
+        d = json.load(f)
+    except (OSError, ValueError):
+      self._p4_park_cached_alert = None
+      return None
+    if not isinstance(d, dict) or (now - float(d.get("ts", -1e9))) > 1.2:
+      self._p4_park_cached_alert = None
+      return None
+
+    f_cm = int(d.get("front_min_cm", -1))
+    r_cm = int(d.get("rear_min_cm", -1))
+    max_show_cm = 200 if is_reverse else 120
+    f_valid = (1 <= f_cm <= max_show_cm)
+    r_valid = (1 <= r_cm <= max_show_cm)
+    if not f_valid and not r_valid:
+      self._p4_park_cached_alert = None
+      return None
+
+    parts = []
+    min_cm = 999
+    if f_valid:
+      parts.append(f"前 {f_cm}cm")
+      min_cm = min(min_cm, f_cm)
+    if r_valid:
+      parts.append(f"后 {r_cm}cm")
+      min_cm = min(min_cm, r_cm)
+    title = " · ".join(parts)
+    if min_cm <= 40:
+      self._p4_park_cached_alert = Alert(title, "注意近距防剐蹭", "p4park/warning", log.SelfdriveState.AlertSize.mid, AlertStatus.userPrompt)
+    else:
+      self._p4_park_cached_alert = Alert(title, "P4雷达测距", "p4park/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+    return self._p4_park_cached_alert
+
   def will_render(self) -> tuple[Alert | None, bool]:
-    alert = get_alert(ui_state.sm) or self._get_tlssc_alert()
+    alert = get_alert(ui_state.sm) or self._get_tlssc_alert() or self._get_p4_parking_alert()
     return alert or self._prev_alert, alert is None
 
   def _icon_helper(self, alert: Alert) -> AlertLayout:

@@ -301,6 +301,37 @@ class TestLeadPullawayLaunch(unittest.TestCase):
       self.assertIn("6.0°C", info["link_summary"])
       self.assertIn("2Hz", info["link_summary"])
 
+  def test_p4_hard_brake_dynamic_light_trigger_hysteresis_and_udp(self):
+    radar = P4RadarUdpClient(enabled=False)
+    sent = []
+    radar._sock = types.SimpleNamespace(sendto=lambda msg, addr: sent.append((msg, addr)))
+    radar.p4_ip = "192.168.0.186"
+
+    # Mild braking (-2.0 m/s^2) -> should NOT trigger
+    self.assertFalse(radar.update_hard_brake(True, 15.0, -2.0, -1.5, False, 50.0, 0.0, now=10.0))
+    self.assertEqual(sent, [])
+
+    # Hard braking (-3.3 m/s^2 at 54 km/h) -> triggers immediately and sends C4_BRAKE 1
+    self.assertTrue(radar.update_hard_brake(True, 15.0, -3.3, -2.8, False, 50.0, 0.0, now=10.1))
+    self.assertEqual(sent[-1][0], b"C4_BRAKE 1")
+
+    # Hysteresis: -2.5 m/s^2 stays active and renews after 0.4 s
+    self.assertTrue(radar.update_hard_brake(True, 12.0, -2.5, -2.6, False, 50.0, 0.0, now=10.55))
+    self.assertEqual(len(sent), 2)
+    self.assertEqual(sent[-1][0], b"C4_BRAKE 1")
+
+    # Release when decel eases above -2.2 m/s^2 -> immediately sends C4_BRAKE 0
+    self.assertFalse(radar.update_hard_brake(True, 10.0, -1.5, -1.2, False, 50.0, 0.0, now=10.6))
+    self.assertEqual(sent[-1][0], b"C4_BRAKE 0")
+
+    # Sudden lead stop trigger (<25 m, v_rel <= -4.5, a_target <= -2.6)
+    self.assertTrue(radar.update_hard_brake(True, 12.0, -2.7, -1.8, True, 18.0, -5.0, now=11.0))
+    self.assertEqual(sent[-1][0], b"C4_BRAKE 1")
+
+    # Below 8 km/h -> auto-releases
+    self.assertFalse(radar.update_hard_brake(True, 2.0, -3.5, -3.5, True, 10.0, -5.0, now=11.1))
+    self.assertEqual(sent[-1][0], b"C4_BRAKE 0")
+
 
 if __name__ == "__main__":
   unittest.main()

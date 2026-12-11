@@ -583,6 +583,13 @@ P4_CORNER_GUARD_ACCEL = -1.0      # gentle ease-off (m/s^2) to prevent fender sc
 P4_PEER_SHM_PATH = "/dev/shm/p4_peer.json"
 P4_HELLO_INTERVAL_S = 1.0         # 1 Hz C4_HELLO heartbeat (+ instant send on op_active change)
 P4_PEER_EXPIRE_S = 6.0            # clear cached P4 IP & stop sending heartbeats after 6 s offline
+P4_PARKING_SHM_INTERVAL_S = 0.2   # 5 Hz shm refresh when close obstacle (<200 cm) for responsive parking HUD
+P4_HARD_BRAKE_MIN_V = 8.5 / 3.6   # > 8.5 km/h (matches Tesla 0x3E9 dynamic brake light gate)
+P4_HARD_BRAKE_EXIT_V = 8.0 / 3.6
+P4_HARD_BRAKE_A_ENTER = -3.2      # m/s^2 planned target accel trigger
+P4_HARD_BRAKE_A_EGO_ENTER = -3.5  # m/s^2 actual vehicle decel trigger
+P4_HARD_BRAKE_A_EXIT = -2.2       # hysteresis release threshold
+P4_HARD_BRAKE_RENEW_S = 0.4       # renew UDP C4_BRAKE 1 every 0.4 s (P4 lease is 1.5 s)
 
 
 class P4RadarUdpClient:
@@ -599,6 +606,8 @@ class P4RadarUdpClient:
     self._last_hello_ts = 0.0
     self._last_shm_ts = 0.0
     self._last_op_sent: bool | None = None
+    self._hard_brake_active = False
+    self._last_brake_tx_ts = 0.0
     self.last_rx_ts = 0.0
     self.p4_ip = ""
     self.udp_mode = ""
@@ -635,7 +644,9 @@ class P4RadarUdpClient:
       self._next_bind_ts = now + 5.0
 
   def _publish_peer(self, now: float, force: bool = False) -> None:
-    if not self._enabled or not self.p4_ip or (not force and (now - self._last_shm_ts) < P4_HELLO_INTERVAL_S):
+    close_obstacle = (1 <= self.front_min_cm <= 200) or (1 <= self.rear_min_cm <= 200)
+    min_interval = P4_PARKING_SHM_INTERVAL_S if close_obstacle else P4_HELLO_INTERVAL_S
+    if not self._enabled or not self.p4_ip or (not force and (now - self._last_shm_ts) < min_interval):
       return
     self._last_shm_ts = now
     try:
@@ -645,6 +656,7 @@ class P4RadarUdpClient:
           "udp_mode": self.udp_mode,
           "eff_hz": self.eff_hz,
           "front_min_cm": self.front_min_cm,
+          "front_corner_min_cm": self.front_corner_min_cm,
           "rear_min_cm": self.rear_min_cm,
           "front_blocked": self.front_blocked,
           "preheat_on": self.preheat_on,
@@ -655,6 +667,7 @@ class P4RadarUdpClient:
           "ambient_temp_c": self.ambient_temp_c,
           "heat_kw": self.heat_kw,
           "preheat_reason": self.preheat_reason,
+          "hard_brake": self._hard_brake_active,
           "ts": round(now, 3),
         }, f)
     except OSError:
@@ -727,6 +740,8 @@ class P4RadarUdpClient:
     self.heat_kw = 0.0
     self.preheat_reason = ""
     self._last_op_sent = None
+    self._hard_brake_active = False
+    self._last_brake_tx_ts = 0.0
     if self._enabled:
       try:
         if os.path.exists(P4_PEER_SHM_PATH):
@@ -786,6 +801,42 @@ class P4RadarUdpClient:
         or self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S or not self.corner_close):
       return False, 0.0
     return True, P4_CORNER_GUARD_ACCEL
+
+  def update_hard_brake(
+    self,
+    engaged: bool,
+    v_ego: float,
+    a_target: float,
+    a_ego: float,
+    lead_present: bool,
+    d_rel: float,
+    v_rel: float,
+    now: float | None = None,
+  ) -> bool:
+    """Trigger P4 dynamic brake light (CAN1 0x3E9 d2 bit6) over LAN UDP on OP hard braking.
+    Sends immediately on state flip and renews at 2.5 Hz while active (P4 auto-clears in 1.5 s)."""
+    ts = time.monotonic() if now is None else now
+    prev = self._hard_brake_active
+    if not engaged or v_ego <= (P4_HARD_BRAKE_EXIT_V if prev else P4_HARD_BRAKE_MIN_V):
+      want = False
+    else:
+      sudden_lead_stop = lead_present and d_rel < 25.0 and v_rel <= -4.5 and a_target <= -2.6
+      if not prev:
+        want = (a_target <= P4_HARD_BRAKE_A_ENTER) or (a_ego <= P4_HARD_BRAKE_A_EGO_ENTER) or sudden_lead_stop
+      else:
+        want = (a_target <= P4_HARD_BRAKE_A_EXIT) or (a_ego <= (P4_HARD_BRAKE_A_EXIT - 0.3)) or sudden_lead_stop
+
+    self._hard_brake_active = want
+    if self._sock is not None and self.p4_ip:
+      changed = (want != prev)
+      need_renew = want and (ts - self._last_brake_tx_ts) >= P4_HARD_BRAKE_RENEW_S
+      if changed or need_renew:
+        self._last_brake_tx_ts = ts
+        try:
+          self._sock.sendto(b"C4_BRAKE 1" if want else b"C4_BRAKE 0", (self.p4_ip, self._port))
+        except OSError:
+          pass
+    return want
 
 
 class LeadPullawayLaunchController:

@@ -286,6 +286,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # Only a real stop request (final target still below should_stop()'s threshold, e.g. lead MPC) keeps it stopped
       self.output_should_stop = should_stop(v_ego, output_a_target)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    self.lead_pullaway.p4_radar.update_hard_brake(
+      engaged=engaged,
+      v_ego=v_ego,
+      a_target=float(self.output_a_target),
+      a_ego=float(sm['carState'].aEgo),
+      lead_present=_lead_one.present,
+      d_rel=_lead_one.dRel,
+      v_rel=_lead_one.vRel,
+    )
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
