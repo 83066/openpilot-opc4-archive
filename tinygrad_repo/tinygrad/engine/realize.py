@@ -193,7 +193,12 @@ def exec_hcq(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
     for d in {d for d, _, _, prof, *_ in info.kernels if prof and (slots[d], prof[0]) in Device[d].prof_ents}: Device[d].synchronize()
   ets = exec_kernel(ctx, call, ast, devices=(Device[info.device[0]].host,))
   for d in info.device:
-    if (err:=Device[d].error_state.host.view(fmt='q')[0]): raise RuntimeError(f"{d} failed with {err}")
+    if (err:=Device[d].error_state.host.view(fmt='q')[0]):
+      detail = ""
+      if hasattr(Device[d], "usb_diag"):
+        from tinygrad.runtime.support.usb import usb_detail
+        detail = usb_detail(Device[d])
+      raise RuntimeError(f"{d} failed with {err}{detail}")
   if not (ctx.wait or PROFILE): return ets
 
   for d, name, _, prof, pkey, *_ in info.kernels:

@@ -26,6 +26,8 @@ WAIT_FOR_USERS_TIMEOUT = 10.0
 WAKE_SERIALS_PATH = "/data/chestnut_wake_serials.json"
 EJECT_REQUEST_PATH = "/dev/shm/chestnut_eject_request"
 EJECT_STATUS_PATH = "/dev/shm/chestnut_eject_status.json"
+RECOVERY_STATUS_PATH = "/dev/shm/chestnut_recovery_status.json"
+RECOVERY_POWER_CYCLE_DELAY_S = 1.5
 
 
 def gpu_users() -> list[str]:
@@ -155,3 +157,80 @@ class ChestnutEjector:
 
     self.auto_power_down_attempted = True
     self._start(automatic=True)
+
+
+class ChestnutRecovery:
+  """Safe parked (offroad) F3 PCIe power-cycle recovery after an onroad GPU fault (-7 / load failure).
+  Never touches hardware onroad; waits until all GPU users exit; verifies F3 off left LTSSM L0
+  (via power-ack.patch) before re-enabling L0; attempts at most once per parked session."""
+
+  def __init__(self, params: Params):
+    self.params = params
+    self.thread: threading.Thread | None = None
+    self._fault_seen_onroad = False
+    self._attempted = False
+
+  def _write_status(self, status: str, error: str = "") -> None:
+    try:
+      with open(RECOVERY_STATUS_PATH, "w", encoding="utf-8") as f:
+        json.dump({"status": status, "error": error[:300], "ts": time.monotonic()}, f)
+    except OSError:
+      pass
+
+  def _recover(self) -> None:
+    try:
+      self._write_status("recovering")
+      deadline = time.monotonic() + WAIT_FOR_USERS_TIMEOUT
+      while True:
+        users = gpu_users()
+        if not users:
+          break
+        if time.monotonic() >= deadline:
+          raise RuntimeError(f"eGPU is still in use: {users}")
+        time.sleep(0.1)
+      if not self.params.get_bool("IsOffroad"):
+        raise RuntimeError("eGPU recovery requires offroad")
+      if not set_pcie_power(False):
+        raise RuntimeError("F3 power down did not confirm link left L0")
+      time.sleep(RECOVERY_POWER_CYCLE_DELAY_S)
+      if not self.params.get_bool("IsOffroad"):
+        raise RuntimeError("aborted recovery before power up: vehicle went onroad")
+      if not set_pcie_power(True):
+        raise RuntimeError("F3 power up did not retrain PCIe link to L0")
+      for key in ("ChestnutRetry", "ChestnutActive"):
+        try:
+          self.params.remove(key)
+        except Exception:
+          pass
+      self._fault_seen_onroad = False
+      self._write_status("recovered")
+      cloudlog.event("chestnut parked recovery done", error=False)
+    except Exception as exc:  # noqa: BLE001
+      self._write_status("error", str(exc))
+      cloudlog.event("chestnut parked recovery done", error=True, message=str(exc)[:300])
+
+  def update(self, offroad: bool, usb_state: list[dict], *, ejector_busy: bool = False) -> None:
+    runtime_detected = any(is_chestnut_runtime_device(d) for d in usb_state)
+    if not offroad:
+      self._attempted = False
+      if runtime_detected:
+        active = self.params.get("ChestnutActive")
+        if active is False or active == b"0" or active == "0":
+          self._fault_seen_onroad = True
+        elif active is True or active == b"1" or active == "1":
+          self._fault_seen_onroad = False
+      return
+
+    if not runtime_detected:
+      self._fault_seen_onroad = False
+      self._attempted = False
+      return
+
+    if not (self._fault_seen_onroad and self.params.get_bool("IsOffroad")):
+      return
+    if self._attempted or ejector_busy or (self.thread is not None and self.thread.is_alive()):
+      return
+
+    self._attempted = True
+    self.thread = threading.Thread(target=self._recover, daemon=True, name="chestnut-recovery")
+    self.thread.start()

@@ -40,7 +40,7 @@ from openpilot.sunnypilot.system.hardware.hardwared_ext import HardwaredExt
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
 from openpilot.system.hardware.chestnut.status import ChestnutStatus
-from openpilot.system.hardware.chestnut.ejector import ChestnutEjector
+from openpilot.system.hardware.chestnut.ejector import ChestnutEjector, ChestnutRecovery
 from openpilot.common.version import terms_version, training_version, get_build_metadata, terms_version_sp
 
 ThermalStatus = log.DeviceState.ThermalStatus
@@ -143,7 +143,9 @@ class Chestnut:
 
   def update(self, offroad: bool, usb_state: list[dict]) -> None:
     present = any(is_chestnut_usb_id(d["vendorId"], d["productId"], include_bootloader=True) for d in usb_state)
+    # An unreadable runtime descriptor during enumeration is not a version mismatch.
     self.mismatch = any(is_chestnut_usb_id(d["vendorId"], d["productId"], include_bootloader=True) and
+                        (d["product"] or not is_chestnut_usb_id(d["vendorId"], d["productId"])) and
                         d["product"] != CHESTNUT_USB_PRODUCT for d in usb_state)
     if not self.mismatch:
       self.flashed = False
@@ -281,7 +283,9 @@ def usb_state_thread(end_event, usb_queue):
           pass
         usb_queue.put_nowait(usb_state)
         prev_usb_topology = usb_topology
-        next_refresh = now + 10.0
+        incomplete = any(is_chestnut_usb_id(d.get("vendorId", 0), d.get("productId", 0)) and
+                         not d.get("product") for d in usb_state)
+        next_refresh = now + (1.0 if incomplete else 10.0)
       except Exception:
         cloudlog.exception("Error getting USB state")
     end_event.wait(DT_HW)
@@ -341,6 +345,7 @@ def hardware_thread(end_event, hw_queue, usb_queue) -> None:
   chestnut = Chestnut()
   chestnut_status = ChestnutStatus()
   chestnut_ejector = ChestnutEjector(params)
+  chestnut_recovery = ChestnutRecovery(params)
   accel_auto_switch = AcceleratorAutoSwitch(params)
   branch = get_short_branch()
 
@@ -423,6 +428,8 @@ def hardware_thread(end_event, hw_queue, usb_queue) -> None:
                            params.get_bool("ChestnutLoading"), params.get("ChestnutActive"),
                            chestnut_state if chestnut_valid else None, set_offroad_alert_if_changed)
     chestnut_ejector.update(started_ts is None, usb_state, auto_power_down=started_seen)
+    chestnut_recovery.update(started_ts is None, usb_state,
+                             ejector_busy=(chestnut_ejector.thread is not None and chestnut_ejector.thread.is_alive()))
     ext.alerts(set_offroad_alert_if_changed, msg.deviceState)
     # this subset is only used for offroad
     temp_sources = [

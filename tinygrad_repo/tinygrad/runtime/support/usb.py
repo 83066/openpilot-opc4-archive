@@ -209,7 +209,7 @@ HALF, CHUNK, SLOT, STREAM = 0x40000, 0x40000 - 512, 0x4000, 1 << 20 # sram half,
 HOST_SIZE = 64 + 2 * HALF + STREAM # link, staging, zeros
 
 def usb_host(dev:str) -> UOp: return UOp.alloc((HOST_SIZE,), dtypes.uint8, 0, device=HCQ_RUNTIME_DEV.device, name=to_name(dev, "usb_host"))
-def usb_link(dev:str) -> UOp: return usb_host(dev)[:48].bitcast(dtypes.uint64) # handle, context, prev chunks, two transfers, error state
+def usb_link(dev:str) -> UOp: return usb_host(dev)[:64].bitcast(dtypes.uint64) # handle, context, prev chunks, two transfers, error, first error stage, byte counts
 def usb_stage(dev:str) -> UOp: return usb_host(dev)[64:64 + 2 * HALF]
 def usb_zeros(dev:str) -> UOp: return usb_host(dev)[64 + 2 * HALF:]
 
@@ -226,12 +226,33 @@ def usb_sram(dev:str) -> UOp: return usb_asm24(dev)[0x5000:0x5000 + 2 * HALF]
 def usb_stack(dt:DType, *vals:UOp|int) -> UOp:
   return (r:=UOp.placeholder((len(vals) or 1,), dt, addrspace=AddrSpace.REG)).after(*[r.index(i).store(UOp.const(v, dt)) for i, v in enumerate(vals)])
 
-def usb_fail(link:UOp, code:UOp) -> UOp: return link.index(UOp.const(5).valid(link.after(code).index(5).load().eq(0))).store(code.cast(dtypes.uint64))
-def usb_ctrl(link:UOp, rtype:int, req:int, val:UOp|int, idx:UOp|int, data:UOp, n:UOp|int, timeout:int=1000) -> UOp:
-  return usb_fail(link, ccall(libusb.libusb_control_transfer, link.index(0).load(), rtype, req, val, idx, data, n, timeout).minimum(0))
-def usb_bulk(link:UOp, ep:int, data:UOp, n:UOp|int, timeout:int=1000) -> UOp: # shorter transfer fails
+# Diagnostic build only. Preserve the original signed error in word 5.
+USB_STAGE = {0xe4:"fence read", 0xe5:"fence reset", 0xf0:"PCIe control", 0xf2:"DMA setup",
+             0x1f2:"read DMA setup", 0x181:"output bulk IN", 0x81:"stream bulk IN", 2:"stream bulk OUT",
+             0x200:"GPU fence wait", 0x201:"async completion", 0x202:"async submit", 0x1f0:"PCIe stream header"}
+
+def usb_detail(dev) -> str:
+  if not hasattr(dev, 'usb_diag'): return ""
+  stage, sizes = dev.usb_diag.host.view(fmt="Q")
+  if not stage: return ""
+  extra = f" transferred={sizes & 0xffffffff}/{sizes >> 32}" if stage in (2,0x81,0x181) else ""
+  return f" [USB {USB_STAGE.get(stage, hex(stage))}{extra}]"
+
+def usb_fail(link:UOp, code:UOp, stage:int, sizes:UOp|None=None) -> UOp:
+  clean = link.after(code).index(5).load().eq(0)
+  first = clean & code.ne(0)
+  meta = link.index(UOp.const(6).valid(first)).store(UOp.const(stage,dtypes.uint64))
+  if sizes is not None: meta = link.after(meta).index(UOp.const(7).valid(first)).store(sizes)
+  return link.after(meta).index(UOp.const(5).valid(clean)).store(code.cast(dtypes.uint64))
+
+def usb_ctrl(link:UOp, rtype:int, req:int, val:UOp|int, idx:UOp|int, data:UOp, n:UOp|int, timeout:int=1000, stage:int=0) -> UOp:
+  return usb_fail(link, ccall(libusb.libusb_control_transfer, link.index(0).load(), rtype, req, val, idx, data, n, timeout).minimum(0), stage or req)
+def usb_bulk(link:UOp, ep:int, data:UOp, n:UOp|int, timeout:int=1000, stage:int=0) -> UOp: # shorter transfer fails
   rc = ccall(libusb.libusb_bulk_transfer, link.index(0).load(), ep, data, n, (got:=usb_stack(dtypes.int32, 0)).index(0), timeout)
-  return usb_fail(link, rc.minimum(0).minimum(-got.after(rc).index(0).load().ne(n).cast(dtypes.int)))
+  actual = got.after(rc).index(0).load()
+  requested = UOp.const(n, dtypes.uint64) if isinstance(n, int) else n.cast(dtypes.uint64)
+  sizes = (requested << 32) | actual.cast(dtypes.uint32).cast(dtypes.uint64)
+  return usb_fail(link, rc.minimum(0).minimum(-actual.ne(n).cast(dtypes.int)), stage or ep, sizes)
 
 @uopfunc
 def usb_poke(link:UOp, addr:UOp, val:UOp) -> UOp: # 0xF0 mode 0: a dword
@@ -244,7 +265,7 @@ def usb_stream(link:UOp, addr:UOp, data:UOp, n:UOp, write:bool, fill:bool=False)
   off = at.after(loop).index(0).load()
   cnt = (n - off).minimum(STREAM)
   header = usb_ctrl(link.after(loop), 0x40, 0xF0, (0x60 if write else 0x20) | 0x0F00, 1 if write else 2,
-                    usb_stack(dtypes.uint64, addr + off.cast(dtypes.uint64), cnt // 4).index(0), 12, 5000)
+                    usb_stack(dtypes.uint64, addr + off.cast(dtypes.uint64), cnt // 4).index(0), 12, 5000, stage=0x1f0)
   sent = usb_bulk(link.after(header), 0x02 if write else 0x81, data.index(0 if fill else off // data.dtype.itemsize), cnt)
   return at.after(sent).index(0).store(off + STREAM).backedge(loop, (off + STREAM < n) & link.after(sent).index(5).load().eq(0)).end(live).sink()
 
@@ -302,7 +323,7 @@ def usb_reap(link:UOp, xfer:UOp) -> UOp: # poll while pending (0xff), any other 
   events = ccall(libusb.libusb_handle_events_timeout, link.after(loop).index(1).load(), usb_stack(dtypes.uint64, 0, 0).index(0)) # zero timeout
   peeked = ccall(libc.memcpy, slot.after(events).index(0), xfer + 16, 4)
   ok = link.index(5).load().eq(0) & ((events >= 0) | events.eq(libusb.LIBUSB_ERROR_INTERRUPTED))
-  return usb_fail(link, slot.after(events.backedge(loop, slot.after(peeked).index(0).load().eq(0xff) & ok)).index(0).load()).sink()
+  return usb_fail(link, slot.after(events.backedge(loop, slot.after(peeked).index(0).load().eq(0xff) & ok)).index(0).load(), 0x201).sink()
 
 @uopfunc
 def usb_drain(link:UOp, fence:UOp, need:UOp) -> UOp: # fence == need - 1 or need, mod 256
@@ -310,7 +331,7 @@ def usb_drain(link:UOp, fence:UOp, need:UOp) -> UOp: # fence == need - 1 or need
   read = usb_ctrl(link.after(loop), 0xC0, 0xE4, fence, 0, slot.index(0), 1)
   def behind(dep:UOp) -> UOp: return ((need - slot.after(dep).index(0).load().cast(dtypes.uint64)) & 0xff) > 1
   done = read.backedge(loop, link.after(read).index(5).load().eq(0) & behind(read) & (get_time_ms(read) - start < 1000))
-  return usb_fail(link.after(done), behind(done).cast(dtypes.int) * libusb.LIBUSB_ERROR_TIMEOUT).sink()
+  return usb_fail(link.after(done), behind(done).cast(dtypes.int) * libusb.LIBUSB_ERROR_TIMEOUT, 0x200).sink()
 
 @uopfunc
 def usb_begin(link:UOp, fence:UOp, prev:UOp) -> UOp: # previous batch drained, count restarts
@@ -333,7 +354,7 @@ def usb_send(link:UOp, table:UOp, i:UOp, run:UOp, fence:UOp, stage:UOp) -> UOp: 
   status = usb_put(link.after(armed), xfer + 16, dtypes.uint32, 0xff, wire)
   buffer = usb_put(link.after(armed), xfer + 48, dtypes.uint64, stage.getaddr("CPU") + (end - wire).cast(dtypes.uint64))
   ret = ccall(libusb.libusb_submit_transfer, link.after(status, buffer).index(3 + half).load()) # read after the fields
-  return usb_fail(link, ret.minimum(0)).sink()
+  return usb_fail(link, ret.minimum(0), 0x202).sink()
 
 @uopfunc
 def usb_recv(link:UOp, table:UOp, i:UOp, run:UOp, go:UOp, stage:UOp) -> UOp: # chunk i <- both halves
@@ -342,11 +363,13 @@ def usb_recv(link:UOp, table:UOp, i:UOp, run:UOp, go:UOp, stage:UOp) -> UOp: # c
   wire = (size + (second > 0).cast(dtypes.int) * 512 + 511) // 512 * 512 # the gap block is read too
 
   # arm, let the gpu copy, receive
-  armed = usb_ctrl(link, 0x40, 0xF2, (wire // 512) | 0x8000, (wire + SLOT - 1) // SLOT << 8, UOp.const(0, dtypes.uint64), 0)
+  armed = usb_ctrl(link, 0x40, 0xF2, (wire // 512) | 0x8000, (wire + SLOT - 1) // SLOT << 8, UOp.const(0, dtypes.uint64), 0, stage=0x1f2)
   released = usb_poke(link.after(armed), go, (i + run + 1).cast(dtypes.uint32))
-  received = usb_bulk(link.after(released), 0x81, stage.index(0), wire)
-  lower = ccall(libc.memcpy, addr, stage.after(received).index(0), first.cast(dtypes.uint64))
-  return ccall(libc.memcpy, addr + CHUNK, stage.after(lower).index(HALF), second.cast(dtypes.uint64)).sink()
+  received = usb_bulk(link.after(released), 0x81, stage.index(0), wire, stage=0x181)
+  # Never copy partial or stale staging bytes into model output after a USB failure.
+  complete = link.after(received).index(5).load().eq(0)
+  lower = ccall(libc.memcpy, addr, stage.after(received).index(0), complete.where(first, 0).cast(dtypes.uint64))
+  return ccall(libc.memcpy, addr + CHUNK, stage.after(lower).index(HALF), complete.where(second, 0).cast(dtypes.uint64)).sink()
 
 # *****************
 # 5. batch and encode
@@ -436,7 +459,7 @@ Compiled.pm_lower += PatternMatcher([
 
 def usb_reset(dev):
   host = cast(Buffer, Compiled.link_bufs[to_name(dev.device, "usb_host")])
-  for buf, off, n in ((dev.iface.ctrl, 0x800, 4), (dev.iface.ctrl, 0x5000, 0x80000), (host, 16, 8)): buf.host.view(off, n)[:] = bytes(n)
+  for buf, off, n in ((dev.iface.ctrl, 0x800, 4), (dev.iface.ctrl, 0x5000, 0x80000), (host, 16, 8), (host, 48, 16)): buf.host.view(off, n)[:] = bytes(n)
   for t in map(libusb.struct_libusb_transfer.from_address, host.host.view(fmt='Q')[3:5]): t.status = 0xff * (t.status == 0xff)
 
 def setup_usb_rules(dev): # placeholders the gpu owns
@@ -446,6 +469,7 @@ def setup_usb_rules(dev): # placeholders the gpu owns
   host = Buffer("CPU", HOST_SIZE, options=BufferSpec(nolru=True), initial_value=struct.pack('5Q', *words).ljust(HOST_SIZE, b'\0'))
   go = Buffer(dev.device, 4, options=BufferSpec(uncached=True, cpu_access=True, nolru=True), initial_value=bytes(4), allocator=dev.allocator)
   Compiled.link_bufs |= {to_name(dev.device, n): b for n, b in (("usb_host", host), ("usb_go", go), ("usb_asm24", dev.iface.ctrl))}
+  dev.usb_diag = host.view(16, 48)
   dev.error_state = host.view(8, 40) # the link's error word
 
 if DEV.interface.startswith("MOCK"): from test.mockgpu.usb import MockUSB3 as USB3  # type: ignore  # noqa: F811

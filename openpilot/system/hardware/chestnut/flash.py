@@ -119,15 +119,17 @@ def set_pcie_power(enabled: bool) -> bool:
     fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xF3, 1 if enabled else 0, 0, 0, 2000, None))
     for _ in range(1 if enabled else 4):
       buf = (ctypes.c_ubyte * 1)()
-      fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0xC0, 0xE4, 0xB450, 0, 1, 1000, ctypes.cast(buf, ctypes.c_void_p)))
+      count = fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0xC0, 0xE4, 0xB450, 0, 1, 1000, ctypes.cast(buf, ctypes.c_void_p)))
+      if count != 1:
+        return False
       if enabled:
         return buf[0] == 0x78  # LTSSM L0
       if buf[0] != 0x78:
-        return True  # link left L0: the rail is down
+        return True  # link left L0, rail voltage is not measured
       time.sleep(0.5)
     return False
   except OSError:
-    return not enabled
+    return False
   finally:
     os.close(fd)
 
