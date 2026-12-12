@@ -1,6 +1,6 @@
 from pathlib import Path
 
-CHESTNUT_FW_VERSION = "8516b768"
+CHESTNUT_FW_VERSION = "2a7abd11"
 CHESTNUT_USB_IDS = ((0xADD1, 0x0001), (0x3801, 0x0001))
 CHESTNUT_ROM_USB_IDS = ((0x174C, 0x2464), (0x174C, 0x2463))
 CHESTNUT_USB_PRODUCT = f"custom {CHESTNUT_FW_VERSION}-CLEAN"
@@ -27,7 +27,7 @@ def get_usb_topology() -> set[tuple[str, str | None]]:
 def read(path: Path) -> str | None:
   try:
     return path.read_text().strip()
-  except OSError:
+  except (OSError, TypeError):
     return None
 
 
@@ -88,15 +88,17 @@ def get_usb_state() -> list[dict]:
     vendor_id = read_int(device / "idVendor", 16)
     product_id = read_int(device / "idProduct", 16)
     ctrl = controller(device)
+    # Root hub string attributes can block in product_show during xHCI teardown.
+    root_hub = device.name.startswith("usb") and device.name[3:].isdigit()
     devices.append({
       "busnum": read_int(device / "busnum"),
       "devnum": read_int(device / "devnum"),
       "vendorId": vendor_id,
       "productId": product_id,
       "speedMbps": read_int(device / "speed"),
-      "manufacturer": read(device / "manufacturer") or "",
-      "product": read(device / "product") or "",
-      "serial": read(device / "serial") or "",
+      "manufacturer": "" if root_hub else (read(device / "manufacturer") or ""),
+      "product": "" if root_hub else (read(device / "product") or ""),
+      "serial": "" if root_hub else (read(device / "serial") or ""),
       "linkErrorCount": read_int(ctrl / "portli", 0) & 0xFFFF if ctrl is not None else 0,
       "usb3Lane": {1: "a", 2: "b"}.get(typec_orientation, "unknown") if ctrl is not None and ctrl.name == PRIMARY_USB_CONTROLLER else "unknown",
     })

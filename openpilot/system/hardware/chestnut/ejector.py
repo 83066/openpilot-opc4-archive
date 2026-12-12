@@ -14,7 +14,7 @@ import time
 from openpilot.common.hardware.usb import is_chestnut_usb_id
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.system.hardware.chestnut.flash import set_pcie_power
+from openpilot.system.hardware.chestnut.flash import set_pcie_power, soft_reset_to_usb3
 
 
 def is_chestnut_runtime_device(d: dict) -> bool:
@@ -28,6 +28,8 @@ EJECT_REQUEST_PATH = "/dev/shm/chestnut_eject_request"
 EJECT_STATUS_PATH = "/dev/shm/chestnut_eject_status.json"
 RECOVERY_STATUS_PATH = "/dev/shm/chestnut_recovery_status.json"
 RECOVERY_POWER_CYCLE_DELAY_S = 1.5
+USB3_RETRAIN_MAX_ATTEMPTS = 2
+USB3_RETRAIN_COOLDOWN_S = 10.0
 
 
 def gpu_users() -> list[str]:
@@ -169,6 +171,8 @@ class ChestnutRecovery:
     self.thread: threading.Thread | None = None
     self._fault_seen_onroad = False
     self._attempted = False
+    self._usb3_attempts = 0
+    self._usb3_last_attempt = 0.0
 
   def _write_status(self, status: str, error: str = "") -> None:
     try:
@@ -209,8 +213,23 @@ class ChestnutRecovery:
       self._write_status("error", str(exc))
       cloudlog.event("chestnut parked recovery done", error=True, message=str(exc)[:300])
 
+  def _retrain_usb3(self) -> None:
+    try:
+      self._write_status("usb3_retraining")
+      if not self.params.get_bool("IsOffroad"):
+        raise RuntimeError("USB3 retrain requires offroad")
+      if gpu_users():
+        raise RuntimeError("eGPU is in use during USB3 retrain")
+      ok = soft_reset_to_usb3()
+      self._write_status("usb3_recovered" if ok else "usb3_failed")
+      cloudlog.event("chestnut usb3 retrain done", recovered=ok, attempt=self._usb3_attempts, error=not ok)
+    except Exception as exc:  # noqa: BLE001
+      self._write_status("usb3_error", str(exc))
+      cloudlog.event("chestnut usb3 retrain done", recovered=False, attempt=self._usb3_attempts, error=True, message=str(exc)[:300])
+
   def update(self, offroad: bool, usb_state: list[dict], *, ejector_busy: bool = False) -> None:
-    runtime_detected = any(is_chestnut_runtime_device(d) for d in usb_state)
+    runtime_devices = [d for d in usb_state if is_chestnut_runtime_device(d)]
+    runtime_detected = bool(runtime_devices)
     if not offroad:
       self._attempted = False
       if runtime_detected:
@@ -224,7 +243,25 @@ class ChestnutRecovery:
     if not runtime_detected:
       self._fault_seen_onroad = False
       self._attempted = False
+      self._usb3_attempts = 0
       return
+
+    # If the dock booted before comma's xHCI Bus 4 and latched into USB2 fallback
+    # (12/480 Mbps), soft-reset the ASM2464PD while parked so it retrains at 5000 Mbps.
+    speeds = [int(d.get("speedMbps", 0) or 0) for d in runtime_devices]
+    if any(s >= 5000 for s in speeds):
+      self._usb3_attempts = 0
+    elif any(0 < s < 5000 for s in speeds) and self.params.get_bool("IsOffroad"):
+      now = time.monotonic()
+      if (self._usb3_attempts < USB3_RETRAIN_MAX_ATTEMPTS and
+          not ejector_busy and
+          (self.thread is None or not self.thread.is_alive()) and
+          (self._usb3_attempts == 0 or now - self._usb3_last_attempt >= USB3_RETRAIN_COOLDOWN_S)):
+        self._usb3_attempts += 1
+        self._usb3_last_attempt = now
+        self.thread = threading.Thread(target=self._retrain_usb3, daemon=True, name="chestnut-usb3-retrain")
+        self.thread.start()
+        return
 
     if not (self._fault_seen_onroad and self.params.get_bool("IsOffroad")):
       return

@@ -59,12 +59,13 @@ class RomFallback(Exception):
   pass
 
 
-def find_chestnut():
+def find_chestnut(runtime: bool = False):
+  ids = VID_PIDS if runtime else VID_PIDS + ROM_VID_PIDS
   found = []
   for d in glob.glob("/sys/bus/usb/devices/*"):
     try:
       vid_pid = (Path(d, "idVendor").read_text().strip(), Path(d, "idProduct").read_text().strip())
-      if vid_pid in VID_PIDS + ROM_VID_PIDS:
+      if vid_pid in ids:
         found.append((d, vid_pid, Path(d, "product").read_text().strip()))
     except OSError:
       pass
@@ -136,6 +137,49 @@ def set_pcie_power(enabled: bool) -> bool:
 
 def link_up() -> bool:
   return set_pcie_power(True)
+
+
+def soft_reset_to_usb3(timeout: float = 6.0) -> bool:
+  """Reset an ASM2464PD stuck in USB2 fallback (speed < 5000 Mbps) back into USB3 SuperSpeed.
+
+  When the eGPU powers on before comma finishes booting xHCI Bus 4, the ASM2464PD
+  hits BUF_CFG_9300_SS_FAIL and permanently latches into USB2 fallback (REG_CPU_MODE=0,
+  REG_USB_PHY_CTRL_91C0=0x10). Writing REG_CPU_MODE=1, 0x91C0=0, and REG_CPU_RESET=1
+  restarts the 8051 CPU + USB re-enumeration (~0.32s) so it trains directly at 5000 Mbps.
+  """
+  try:
+    path, _, _ = find_chestnut(runtime=True)
+    if path is None:
+      return False
+    speed = int(Path(path, "speed").read_text().strip())
+    if speed >= 5000:
+      return True
+    fd = open_device(path)
+  except (OSError, ValueError, RuntimeError):
+    return False
+  try:
+    fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xE5, 0xCC30, 0x01, 0, 1000, None))
+    fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xE5, 0x91C0, 0x00, 0, 1000, None))
+    try:
+      fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xE5, 0xCC31, 0x01, 0, 1000, None))
+    except OSError:
+      # Expected: CPU reset immediately drops the USB2 control pipe.
+      pass
+  except OSError:
+    return False
+  finally:
+    os.close(fd)
+
+  deadline = time.monotonic() + timeout
+  while time.monotonic() < deadline:
+    time.sleep(0.25)
+    try:
+      p, _, _ = find_chestnut(runtime=True)
+      if p is not None and int(Path(p, "speed").read_text().strip()) >= 5000:
+        return True
+    except (OSError, ValueError, RuntimeError):
+      pass
+  return False
 
 
 def claim_interface(path, setup=False):

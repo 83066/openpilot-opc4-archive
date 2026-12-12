@@ -81,6 +81,28 @@ class TestChestnutRecovery(unittest.TestCase):
       self.assertEqual(calls, [False])
       self.assertTrue(p.get("ChestnutRetry"))
 
+  def test_usb2_fallback_retrains_when_parked(self):
+    p = _FakeParams({"IsOffroad": True})
+    rec = ejector.ChestnutRecovery(p)
+    usb_slow = [{"vendorId": 0x3801, "productId": 0x0001, "speedMbps": 12}]
+    usb_fast = [{"vendorId": 0x3801, "productId": 0x0001, "speedMbps": 5000}]
+
+    with patch.object(ejector, "gpu_users", return_value=[]), \
+         patch.object(ejector, "soft_reset_to_usb3", return_value=True) as mock_reset:
+      # Onroad must never trigger USB3 soft reset
+      rec.update(offroad=False, usb_state=usb_slow)
+      mock_reset.assert_not_called()
+
+      # Offroad at 5000 Mbps must not trigger
+      rec.update(offroad=True, usb_state=usb_fast)
+      mock_reset.assert_not_called()
+
+      # Offroad stuck at 12 Mbps triggers soft_reset_to_usb3
+      rec.update(offroad=True, usb_state=usb_slow)
+      self.assertIsNotNone(rec.thread)
+      rec.thread.join(timeout=2.0)
+      mock_reset.assert_called_once()
+
 
 if __name__ == "__main__":
   unittest.main()
