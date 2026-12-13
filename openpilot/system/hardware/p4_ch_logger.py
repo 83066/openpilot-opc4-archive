@@ -1,0 +1,112 @@
+"""Onroad CH diagnostics only. No CAN publisher or control dependencies."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import struct
+import time
+
+from openpilot.selfdrive.controls.lib import p4_link
+from openpilot.system.hardware.p4_ch import Decoder
+
+ROOT = Path("/data/p4_ch_logs")
+PORT = 19201
+MAX_BYTES = 384 * 1024**2
+RESERVE = 2 * 1024**3
+
+
+def peer():
+  try:
+    with open("/dev/shm/p4_peer.json", encoding="utf-8") as f:
+      d = json.load(f)
+    if isinstance(d, dict) and p4_link.valid_peer(d.get("p4_ip")) and 0 <= time.monotonic() - d["udp_ts"] < 4:
+      return d["p4_ip"]
+  except (KeyError, TypeError, OSError, ValueError):
+    pass
+  return None
+
+
+def renew(sock, ip):
+  info = struct.pack("=I4s4x", socket.if_nametoindex(p4_link.AP), socket.inet_aton("192.168.43.1"))
+  sock.sendmsg([b"C4_CH_V1!"], [(socket.IPPROTO_IP, p4_link.IP_PKTINFO, info)], 0, (ip, 19200))
+
+
+def open_segment(root, route, stamp):
+  if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", route):
+    raise ValueError("invalid route")
+  root.mkdir(mode=0o700, parents=True, exist_ok=True)
+  if shutil.disk_usage(root).free < RESERVE:
+    raise OSError("low disk space")
+  files = sorted((p.stat().st_mtime_ns, p.stat().st_size, p) for p in root.glob("ch-*.jsonl") if p.is_file())
+  total = sum(row[1] for row in files)
+  for _, size, path in files:
+    if total < MAX_BYTES:
+      break
+    path.unlink()
+    total -= size
+  return (root / f"ch-{route}-{stamp}.jsonl").open("x", encoding="utf-8")
+
+
+def record(route, lookup=peer, root=ROOT, duration=None):
+  start = time.monotonic()
+  rotate = renew_at = start
+  out = ip = last_rx = None
+  decoder = Decoder()
+  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    p4_link.enable_metadata(sock)
+    sock.bind(("", PORT))
+    sock.settimeout(.25)
+    try:
+      while duration is None or time.monotonic() - start < duration:
+        now = time.monotonic()
+        if now >= rotate:
+          if out:
+            out.close()
+          out = open_segment(root, route, time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+          rotate = now + 60
+        if now >= renew_at:
+          addr = lookup()
+          if addr != ip:
+            ip, last_rx, decoder = addr, None, Decoder()
+          if ip:
+            renew(sock, ip)
+          out.write(json.dumps({"tick": time.clock_gettime_ns(time.CLOCK_BOOTTIME), "peer": bool(ip),
+                                "silence_s": None if last_rx is None else round(now-last_rx, 3)}) + "\n")
+          out.flush()
+          renew_at = now + 1
+        try:
+          data, sender = p4_link.receive(sock)
+        except socket.timeout:
+          continue
+        if not ip or sender != ip:
+          continue
+        rx = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        if last_rx is not None and now - last_rx >= 3:
+          decoder = Decoder()
+        last_rx = time.monotonic()
+        out.write(json.dumps({"rx_ns": rx, "frames": decoder.batch(data, rx)}, separators=(",", ":")) + "\n")
+    finally:
+      if out:
+        out.close()
+
+
+def main():
+  from openpilot.common.params import Params
+  from openpilot.common.swaglog import cloudlog
+  params = Params()
+  while True:
+    route = params.get("CurrentRoute")
+    if not route:
+      time.sleep(.5)
+      continue
+    try:
+      record(route.decode() if isinstance(route, bytes) else route)
+    except (OSError, ValueError):
+      cloudlog.exception("P4 CH logger paused")
+      time.sleep(5)
+
+
+if __name__ == "__main__":
+  main()

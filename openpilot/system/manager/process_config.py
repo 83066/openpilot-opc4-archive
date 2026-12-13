@@ -30,6 +30,9 @@ def logging(started: bool, params: Params, CP: car.CarParams) -> bool:
   run = (not CP.notCar) or not params.get_bool("DisableLogging")
   return started and run
 
+def p4_ch_logging(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and not CP.notCar and CP.brand == "tesla" and not params.get_bool("DisableLogging")
+
 def ublox_available() -> bool:
   return os.path.exists('/dev/ttyHS0') and not os.path.exists('/persist/comma/use-quectel-gps')
 
@@ -154,6 +157,7 @@ procs = [
   PythonProcess("lateral_maneuversd", "openpilot.tools.lateral_maneuvers.lateral_maneuversd", lat_maneuver),
   PythonProcess("radard", "openpilot.selfdrive.controls.radard", only_onroad),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
+  PythonProcess("p4_ch_logger", "openpilot.system.hardware.p4_ch_logger", p4_ch_logging, enabled=COMMA_HARDWARE),
   PythonProcess("c4_ap_link", "openpilot.system.hardware.c4_ap_link", always_run, enabled=COMMA_HARDWARE),
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
   PythonProcess("updated", "openpilot.system.updated.updated", only_offroad, enabled=not PC),
