@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+from openpilot.system.hardware import p4_diag
 import socket
 import struct
 import time
@@ -49,15 +51,17 @@ def open_segment(root, route, stamp):
   return (root / f"ch-{route}-{stamp}.jsonl").open("x", encoding="utf-8")
 
 
-def record(route, lookup=peer, root=ROOT, duration=None):
+def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
   start = time.monotonic()
   rotate = renew_at = start
   out = ip = last_rx = None
   decoder = Decoder()
-  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+  tracker = p4_diag.Tracker()
+  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as diag:
+    diag.bind(p4_diag.ADDRESS)
     p4_link.enable_metadata(sock)
     sock.bind(("", PORT))
-    sock.settimeout(.25)
+    sock.setblocking(False)
     try:
       while duration is None or time.monotonic() - start < duration:
         now = time.monotonic()
@@ -71,14 +75,30 @@ def record(route, lookup=peer, root=ROOT, duration=None):
           if addr != ip:
             ip, last_rx, decoder = addr, None, Decoder()
           if ip:
-            renew(sock, ip)
+            try:
+              renew(sock, ip)
+            except OSError:
+              pass
           out.write(json.dumps({"tick": time.clock_gettime_ns(time.CLOCK_BOOTTIME), "peer": bool(ip),
                                 "silence_s": None if last_rx is None else round(now-last_rx, 3)}) + "\n")
           out.flush()
           renew_at = now + 1
+        ready = select.select([diag, sock], [], [], .05)[0]
+        if diag in ready:
+          buf = diag.recv(4096)
+          try:
+            rows = tracker.packet(buf, sm)
+          except (KeyError, TypeError, ValueError, RecursionError, struct.error):
+            rows = [{"event": "invalid_packet", "at_ns": time.clock_gettime_ns(time.CLOCK_BOOTTIME)}]
+        else:
+          rows = tracker.expire(time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+        for row in rows:
+          out.write(json.dumps(row, separators=(",", ":")) + "\n")
+        if sock not in ready:
+          continue
         try:
           data, sender = p4_link.receive(sock)
-        except socket.timeout:
+        except BlockingIOError:
           continue
         if not ip or sender != ip:
           continue
@@ -95,14 +115,16 @@ def record(route, lookup=peer, root=ROOT, duration=None):
 def main():
   from openpilot.common.params import Params
   from openpilot.common.swaglog import cloudlog
+  import openpilot.cereal.messaging as messaging
+  sm = messaging.SubMaster(["modelV2", "carState", "radarState"])
   params = Params()
   while True:
     route = params.get("CurrentRoute")
     if not route:
-      time.sleep(.5)
+      time.sleep(.05)
       continue
     try:
-      record(route.decode() if isinstance(route, bytes) else route)
+      record(route.decode() if isinstance(route, bytes) else route, sm=sm)
     except (OSError, ValueError):
       cloudlog.exception("P4 CH logger paused")
       time.sleep(5)

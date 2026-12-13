@@ -17,6 +17,7 @@ import time
 
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib import p4_link
+from openpilot.system.hardware.p4_diag import mirror
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.tesla_custom_config import (
@@ -957,6 +958,8 @@ class P4RadarUdpClient:
       for _ in range(8):
         try:
           data, sender_ip = p4_link.receive(self._sock)
+          if data.startswith(b"{"):
+            mirror(data, sender_ip)
         except OSError:
           break
         if data.startswith(b"{") and self.ingest_payload(data, now=ts, sender_ip=sender_ip):

@@ -31,7 +31,8 @@ def logging(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and run
 
 def p4_ch_logging(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return started and not CP.notCar and CP.brand == "tesla" and not params.get_bool("DisableLogging")
+  # CarParams may arrive a full publication period after the route starts.
+  return started and not params.get_bool("DisableLogging")
 
 def ublox_available() -> bool:
   return os.path.exists('/dev/ttyHS0') and not os.path.exists('/persist/comma/use-quectel-gps')
