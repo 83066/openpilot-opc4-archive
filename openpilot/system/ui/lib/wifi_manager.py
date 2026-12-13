@@ -37,6 +37,17 @@ else:
 
 TETHERING_IP_ADDRESS = "192.168.43.1"
 DEFAULT_TETHERING_PASSWORD = "swagswagcomma"
+# Network policy: absent/"0" = Wi-Fi first (no SIM): never auto-enable the hotspot, let NetworkManager
+# auto-reconnect known Wi-Fi. "1" = legacy SIM + auto-hotspot on boot and after an external Wi-Fi drop.
+AUTO_HOTSPOT_FLAG_PATH = "/data/c4_auto_hotspot"
+
+
+def auto_hotspot_enabled(path: str = AUTO_HOTSPOT_FLAG_PATH) -> bool:
+  try:
+    with open(path, encoding="utf-8") as f:
+      return f.read().strip().lower() in ("1", "true", "on", "yes")
+  except OSError:
+    return False
 SIGNAL_QUEUE_SIZE = 10
 SCAN_PERIOD_SECONDS = 5
 
@@ -235,8 +246,11 @@ class WifiManager:
       self._init_wifi_state()
 
       self._tethering_password = self._get_tethering_password()
-      # Default to SIM + Hotspot (weedle-xxxx) on boot when no external Wi-Fi is active
-      if self._wifi_state.status == ConnectStatus.DISCONNECTED and self._tethering_ssid in self._connections:
+      # Legacy SIM mode only: default to Hotspot (weedle-xxxx) on boot when no external Wi-Fi is active.
+      # Wi-Fi first mode leaves wlan0 to NetworkManager's autoconnect of known networks.
+      if not auto_hotspot_enabled():
+        cloudlog.info("Wi-Fi first mode: not auto-enabling the tethering hotspot")
+      elif self._wifi_state.status == ConnectStatus.DISCONNECTED and self._tethering_ssid in self._connections:
         cloudlog.info(f"Auto-enabling default tethering hotspot: {self._tethering_ssid}")
         self.set_tethering_active(True)
       cloudlog.debug("WifiManager initialized")
@@ -631,7 +645,7 @@ class WifiManager:
         'id': ('s', 'Hotspot'),
         'autoconnect-retries': ('i', 0),
         'interface-name': ('s', 'wlan0'),
-        'autoconnect': ('b', True),
+        'autoconnect': ('b', auto_hotspot_enabled()),
       },
       '802-11-wireless': {
         'band': ('s', 'bg'),
@@ -672,7 +686,8 @@ class WifiManager:
           'type': ('s', '802-11-wireless'),
           'uuid': ('s', str(uuid.uuid4())),
           'id': ('s', f'sunnypilot connection {ssid}'),
-          'autoconnect': ('b', False),
+          # Wi-Fi first: NetworkManager reconnects known networks itself (retries 0 = forever)
+          'autoconnect': ('b', not auto_hotspot_enabled()),
           'autoconnect-retries': ('i', 0),
         },
         '802-11-wireless': {
@@ -831,6 +846,8 @@ class WifiManager:
     self._ipv4_forward = enabled
 
   def _schedule_auto_tethering(self, epoch: int, delay_s: float = 2.0):
+    if not auto_hotspot_enabled():
+      return  # Wi-Fi first: NetworkManager reconnects; never fall back to a SIM-less hotspot
     if self._auto_tethering_timer is not None:
       self._auto_tethering_timer.cancel()
 
