@@ -1,4 +1,5 @@
 import atexit
+import os
 import queue
 import threading
 import time
@@ -40,6 +41,13 @@ DEFAULT_TETHERING_PASSWORD = "swagswagcomma"
 # Network policy: absent/"0" = Wi-Fi first (no SIM): never auto-enable the hotspot, let NetworkManager
 # auto-reconnect known Wi-Fi. "1" = legacy SIM + auto-hotspot on boot and after an external Wi-Fi drop.
 AUTO_HOTSPOT_FLAG_PATH = "/data/c4_auto_hotspot"
+# c4_ap_link keeps the P4 hotspot on its own interface; wifi_manager only drives the STA interface.
+STA_IFACE = "wlan0"
+DEDICATED_AP_IFACE = "wlan1"
+
+
+def dedicated_hotspot_active() -> bool:
+  return os.path.exists(f"/sys/class/net/{DEDICATED_AP_IFACE}")
 
 
 def auto_hotspot_enabled(path: str = AUTO_HOTSPOT_FLAG_PATH) -> bool:
@@ -557,7 +565,9 @@ class WifiManager:
       time.sleep(1)
 
   def _get_adapter(self, adapter_type: int) -> str | None:
-    # Return the first NetworkManager device path matching adapter_type
+    # Return the NetworkManager device path matching adapter_type, preferring the STA interface (wlan0)
+    # so the dedicated hotspot interface (wlan1) is never treated as the client device.
+    first: str | None = None
     try:
       reply = self._router_main.send_and_get_reply(new_method_call(self._nm, 'GetDevices'))
       if reply.header.message_type == MessageType.error:
@@ -566,11 +576,18 @@ class WifiManager:
       for device_path in reply.body[0]:
         dev_addr = DBusAddress(device_path, bus_name=NM, interface=NM_DEVICE_IFACE)
         dev_type = self._router_main.send_and_get_reply(Properties(dev_addr).get('DeviceType')).body[0][1]
-        if dev_type == adapter_type:
+        if dev_type != adapter_type:
+          continue
+        if adapter_type != NM_DEVICE_TYPE_WIFI:
           return str(device_path)
+        iface = self._router_main.send_and_get_reply(Properties(dev_addr).get('Interface')).body[0][1]
+        if iface == STA_IFACE:
+          return str(device_path)
+        if first is None and iface != DEDICATED_AP_IFACE:
+          first = str(device_path)
     except Exception as e:
       cloudlog.exception(f"Error getting adapter type {adapter_type}: {e}")
-    return None
+    return first
 
   def _init_connections(self) -> None:
     settings_addr = DBusAddress(NM_SETTINGS_PATH, bus_name=NM, interface=NM_SETTINGS_IFACE)
@@ -863,6 +880,9 @@ class WifiManager:
     self._auto_tethering_timer.start()
 
   def set_tethering_active(self, active: bool):
+    if dedicated_hotspot_active():
+      cloudlog.info(f"Hotspot is kept on {DEDICATED_AP_IFACE} by c4_ap_link; ignoring tethering toggle ({active})")
+      return
     if self._auto_tethering_timer is not None:
       self._auto_tethering_timer.cancel()
       self._auto_tethering_timer = None

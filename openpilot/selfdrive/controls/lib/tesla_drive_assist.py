@@ -699,6 +699,7 @@ LEAD_LAUNCH_E2E_ABORT = -0.60
 LEAD_LAUNCH_MPC_MIN_A = 0.10
 LEAD_LAUNCH_TRIGGER_MAX_V = 3.5   # ~12.6 kph (standstill or slow crawl)
 P4_RADAR_UDP_PORT = 19200
+P4_LINK_PREFIX = "192.168.43."      # c4 dedicated hotspot (wlan1); P4 traffic over any other network is ignored
 P4_RADAR_STALE_S = 0.50           # ignore P4 UDP data older than 500 ms (graceful fallback if P4 offline)
 P4_RADAR_BLOCK_CM = 100           # < 1.0 m physical front bumper obstacle blocks launch assist
 P4_CORNER_GUARD_CM = 60           # < 60 cm front-left/right corner probe (0 or 5) triggers gentle creep ease-off
@@ -841,7 +842,7 @@ class P4RadarUdpClient:
       self.front_right_corner_cm = r_corner
       self.front_corner_min_cm = min(corner_vals) if corner_vals else -1
       self.front_center_min_cm = min(center_vals) if center_vals else -1
-      p4_ip = str(d.get("p4_ip") or sender_ip or "")
+      p4_ip = str(sender_ip or d.get("p4_ip") or "")
       if p4_ip:
         self.p4_ip = p4_ip
       self.udp_mode = str(d.get("udp_mode") or "")
@@ -919,12 +920,14 @@ class P4RadarUdpClient:
         except OSError:
           break
         sender_ip = addr[0] if addr else ""
+        if not sender_ip.startswith(P4_LINK_PREFIX):
+          continue  # c4 <-> P4 only over the c4 hotspot, never via an external router
         if data.startswith(b"{"):
           if self.ingest_payload(data, now=ts, sender_ip=sender_ip):
             got_fresh_pkt = True
         elif data.startswith(b"P4_HELLO "):
           ip_str = data[9:].decode("utf-8", errors="ignore").strip()
-          if ip_str:
+          if ip_str.startswith(P4_LINK_PREFIX):
             self.p4_ip = ip_str
             got_fresh_pkt = True
 
