@@ -6,7 +6,9 @@
 - Full 3GPP TS 23.040 PDU decoder: GSM-7 (incl. ext), 8-bit, UCS2/UTF-16BE (Chinese),
   alphanumeric sender IDs, SCTS timestamp, and multi-part concatenated (UDH 0x00 / 0x08) SMS.
 - Deletes SIM slots only after Bark HTTP 2xx confirms delivery; persists dedup hashes.
-- Keeps private Bark endpoint strictly outside Git repos (/data/c4_sms_forwarder.py).
+- Exponential push backoff; if the SIM backlog grows past SIM_BACKLOG_MAX, the oldest messages are
+  moved into a private local spool (PENDING_PATH, mode 0600) so the SIM never fills up.
+- Keeps the private Bark endpoint strictly outside Git repos (CONFIG_PATH = /data/c4_sms_config.json).
 """
 
 from __future__ import annotations
@@ -33,12 +35,24 @@ AT_LOCK = "/dev/shm/modem.lock"
 CONFIG_PATH = "/data/c4_sms_config.json"
 STATE_PATH = "/data/c4_sms_state.json"
 RECENT_PATH = "/dev/shm/c4_sms_recent.json"
+PENDING_PATH = "/data/c4_sms_pending.json"
 
 DEFAULT_BARK_URL = ""  # Configure in /data/c4_sms_config.json: {"bark_url": "http(s)://<host>/<key>/", "group": "UFI-TOOLS_SMS"}
 DEFAULT_GROUP = "UFI-TOOLS_SMS"
 DEFAULT_POLL_S = 20.0
-MULTIPART_TIMEOUT_S = 15.0
 MAX_DEDUP_HASHES = 200
+RECENT_MAX = 10                  # keep at most 10 recent messages; older ones are dropped
+
+# Multi-part assembly: wait at least 2.5 poll intervals before pushing an incomplete message
+MULTIPART_MIN_TIMEOUT_S = 45.0
+MULTIPART_POLL_FACTOR = 2.5
+MULTIPART_MAX_SPAN_S = 300.0     # parts of one message carry SCTS within this span
+
+# Push failure backoff and SIM backlog fallback
+BACKOFF_BASE_S = 20.0
+BACKOFF_MAX_S = 600.0
+SIM_BACKLOG_MAX = 20             # move the oldest unforwarded messages off the SIM above this
+PENDING_MAX = 50                 # local spool cap; the oldest spooled messages are dropped beyond it
 
 logging.basicConfig(
   level=logging.INFO,
@@ -171,8 +185,11 @@ def decode_pdu(pdu_hex: str, index: int = 0) -> DecodedSms:
   ud = raw[pos:]
 
   # Determine alphabet from DCS (3GPP TS 23.038)
-  if (dcs & 0xC0) == 0x00:
-    alphabet = (dcs >> 2) & 0x03  # 0=GSM7, 1=8-bit, 2=UCS2
+  if (dcs & 0x80) == 0x00:
+    # 00xx general data coding and 01xx automatic-deletion groups share the alphabet bits
+    alphabet = (dcs >> 2) & 0x03  # 0=GSM7, 1=8-bit, 2=UCS2, 3=reserved
+    if alphabet == 3:
+      alphabet = 0
   elif (dcs & 0xF0) == 0xF0:
     alphabet = 1 if (dcs & 0x04) else 0
   elif (dcs & 0xF0) == 0xE0:
@@ -227,6 +244,37 @@ def decode_pdu(pdu_hex: str, index: int = 0) -> DecodedSms:
     concat_total=concat_total,
     concat_seq=concat_seq,
   )
+
+
+def _write_json_private(path: str, data: Any) -> None:
+  """Atomically write JSON readable only by the owner (0600), regardless of umask."""
+  tmp = path + ".tmp"
+  fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+  try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+      fd = -1
+      json.dump(data, f, ensure_ascii=False)
+  finally:
+    if fd >= 0:
+      os.close(fd)
+  os.replace(tmp, path)
+
+
+def _read_json_list(path: str) -> list:
+  try:
+    with open(path, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    return data if isinstance(data, list) else []
+  except (OSError, ValueError):
+    return []
+
+
+def _scts_epoch(ts: str) -> float:
+  try:
+    return time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M:%S"))
+  except (ValueError, OverflowError):
+    return 0.0
 
 
 def load_config() -> dict[str, Any]:
@@ -369,48 +417,69 @@ class SmsForwarder:
   def __init__(self, cfg: dict[str, Any]):
     self.cfg = cfg
     self.seen_hashes: list[str] = self._load_seen()
-    self.multipart_first_seen: dict[tuple[str, int, int], float] = {}
+    self.multipart_first_seen: dict[tuple[str, int, int, str], float] = {}
+    self.fail_count = 0
+    self.next_push_ts = 0.0
+    self._backlog_warned = False
+
+  @property
+  def multipart_timeout_s(self) -> float:
+    try:
+      poll_s = float(self.cfg.get("poll_s", DEFAULT_POLL_S))
+    except (TypeError, ValueError):
+      poll_s = DEFAULT_POLL_S
+    return max(MULTIPART_MIN_TIMEOUT_S, MULTIPART_POLL_FACTOR * poll_s)
 
   def _load_seen(self) -> list[str]:
-    try:
-      with open(STATE_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
-      if isinstance(data, list):
-        return [str(x) for x in data[-MAX_DEDUP_HASHES:]]
-    except (OSError, ValueError):
-      pass
-    return []
+    return [str(x) for x in _read_json_list(STATE_PATH)[-MAX_DEDUP_HASHES:]]
 
   def _save_seen(self) -> None:
+    self.seen_hashes = self.seen_hashes[-MAX_DEDUP_HASHES:]
     try:
-      tmp = STATE_PATH + ".tmp"
-      with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(self.seen_hashes[-MAX_DEDUP_HASHES:], f)
-      os.replace(tmp, STATE_PATH)
+      _write_json_private(STATE_PATH, self.seen_hashes)
     except OSError:
       pass
 
   def _record_recent(self, sender: str, body: str, recv_time: str) -> None:
-    recent: list[dict[str, str]] = []
-    try:
-      with open(RECENT_PATH, "r", encoding="utf-8") as f:
-        old = json.load(f)
-      if isinstance(old, list):
-        recent = old
-    except (OSError, ValueError):
-      pass
+    recent = [r for r in _read_json_list(RECENT_PATH) if isinstance(r, dict)]
     recent.insert(0, {"from": sender, "body": body, "time": recv_time})
     try:
-      tmp = RECENT_PATH + ".tmp"
-      with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(recent[:10], f, ensure_ascii=False)
-      os.replace(tmp, RECENT_PATH)
+      _write_json_private(RECENT_PATH, recent[:RECENT_MAX])
     except OSError:
       pass
+
+  def _load_pending(self) -> list[dict[str, str]]:
+    return [p for p in _read_json_list(PENDING_PATH) if isinstance(p, dict) and p.get("hash")]
+
+  def _save_pending(self, pending: list[dict[str, str]]) -> bool:
+    try:
+      if pending:
+        _write_json_private(PENDING_PATH, pending)
+      elif os.path.exists(PENDING_PATH):
+        os.unlink(PENDING_PATH)
+      return True
+    except OSError as e:
+      log.warning("Saving SMS spool failed: %s", e)
+      return False
 
   @staticmethod
   def _msg_hash(sender: str, recv_time: str, body: str) -> str:
     return hashlib.sha1(f"{sender}|{recv_time}|{body}".encode("utf-8")).hexdigest()[:16]
+
+  @staticmethod
+  def _cluster_parts(parts: list[DecodedSms]) -> list[list[DecodedSms]]:
+    """Split parts sharing (sender, ref, total) into distinct messages: one part per sequence number,
+    and all parts within MULTIPART_MAX_SPAN_S of the first part's SCTS."""
+    clusters: list[tuple[float, dict[int, DecodedSms]]] = []
+    for p in sorted(parts, key=lambda s: (_scts_epoch(s.timestamp), s.index)):
+      t = _scts_epoch(p.timestamp)
+      for start, by_seq in clusters:
+        if p.concat_seq not in by_seq and abs(t - start) <= MULTIPART_MAX_SPAN_S:
+          by_seq[p.concat_seq] = p
+          break
+      else:
+        clusters.append((t, {p.concat_seq: p}))
+    return [[by_seq[s] for s in sorted(by_seq)] for _, by_seq in clusters]
 
   def assemble_ready_messages(self, items: list[DecodedSms], now: float | None = None) -> list[tuple[list[int], str, str, str]]:
     """Group multi-part SMS; return list of (sim_indices, sender, body, timestamp) ready to push."""
@@ -420,61 +489,118 @@ class SmsForwarder:
 
     for sms in items:
       if sms.concat_ref is not None and sms.concat_total > 1:
-        key = (sms.sender, sms.concat_ref, sms.concat_total)
-        groups.setdefault(key, []).append(sms)
+        groups.setdefault((sms.sender, sms.concat_ref, sms.concat_total), []).append(sms)
       else:
         ready.append(([sms.index], sms.sender, sms.text, sms.timestamp))
 
-    active_keys = set(groups.keys())
-    for k in list(self.multipart_first_seen.keys()):
+    timeout_s = self.multipart_timeout_s
+    active_keys: set[tuple[str, int, int, str]] = set()
+    for (sender, ref, total), parts in groups.items():
+      for ordered in self._cluster_parts(parts):
+        key = (sender, ref, total, ordered[0].timestamp)
+        active_keys.add(key)
+        first_ts = self.multipart_first_seen.setdefault(key, now)
+        complete = len(ordered) >= total
+        if not complete and (now - first_ts) < timeout_s:
+          continue
+        body = "".join(p.text for p in ordered)
+        if not complete:
+          body += f"\n[长短信不完整：收到 {len(ordered)}/{total} 段]"
+        ready.append(([p.index for p in ordered], sender, body, ordered[0].timestamp))
+        self.multipart_first_seen.pop(key, None)
+        active_keys.discard(key)
+
+    for k in list(self.multipart_first_seen):
       if k not in active_keys:
         self.multipart_first_seen.pop(k, None)
-
-    for key, parts in groups.items():
-      first_ts = self.multipart_first_seen.setdefault(key, now)
-      by_seq: dict[int, DecodedSms] = {}
-      all_indices: list[int] = []
-      for p in parts:
-        all_indices.append(p.index)
-        by_seq[p.concat_seq] = p
-      total = key[2]
-      complete = len(by_seq) >= total
-      timed_out = (now - first_ts) >= MULTIPART_TIMEOUT_S
-      if complete or timed_out:
-        ordered = [by_seq[s] for s in sorted(by_seq.keys())]
-        merged_body = "".join(p.text for p in ordered)
-        ready.append((all_indices, ordered[0].sender, merged_body, ordered[0].timestamp))
-        self.multipart_first_seen.pop(key, None)
-
     return ready
 
-  def poll_once(self) -> int:
+  def _push(self, sender: str, body: str, recv_time: str, now: float) -> bool:
+    ok = push_to_bark(self.cfg.get("bark_url", ""), sender, body, recv_time, group=self.cfg.get("group", DEFAULT_GROUP))
+    if ok:
+      self.fail_count = 0
+      self.next_push_ts = 0.0
+    else:
+      self.fail_count += 1
+      backoff = min(BACKOFF_MAX_S, BACKOFF_BASE_S * (2 ** (self.fail_count - 1)))
+      self.next_push_ts = now + backoff
+      log.warning("Bark push failed %d time(s) in a row; next try in %.0fs", self.fail_count, backoff)
+    return ok
+
+  def _mark_forwarded(self, h: str, sender: str, body: str, recv_time: str) -> None:
+    self.seen_hashes.append(h)
+    self._save_seen()
+    self._record_recent(sender, body, recv_time)
+
+  def poll_once(self, now: float | None = None) -> int:
+    now = time.monotonic() if now is None else now
+    forwarded = 0
+
+    # 1. Retry the local spool first (messages moved off a full SIM), oldest first
+    pending = self._load_pending()
+    if pending and now >= self.next_push_ts:
+      remaining: list[dict[str, str]] = []
+      for i, p in enumerate(pending):
+        if p["hash"] in self.seen_hashes:
+          continue
+        if not self._push(p.get("from", ""), p.get("body", ""), p.get("time", ""), now):
+          remaining.extend(pending[i:])
+          break
+        self._mark_forwarded(p["hash"], p.get("from", ""), p.get("body", ""), p.get("time", ""))
+        forwarded += 1
+      if remaining != pending:
+        pending = remaining
+        self._save_pending(pending)
+
     if not os.path.exists(AT_PORT):
-      return 0
+      return forwarded
     try:
       items = read_all_pdu_from_modem()
     except Exception as e:
       log.warning("Modem SMS read failed: %s", e)
-      return 0
-
+      return forwarded
     if not items:
-      return 0
+      return forwarded
 
-    ready = self.assemble_ready_messages(items)
-    forwarded = 0
+    ready = self.assemble_ready_messages(items, now=now)
     to_delete: list[int] = []
-    for indices, sender, body, recv_time in ready:
+    unsent: list[tuple[list[int], str, str, str, str]] = []
+    for indices, sender, body, recv_time in sorted(ready, key=lambda r: _scts_epoch(r[3])):
       h = self._msg_hash(sender, recv_time, body)
       if h in self.seen_hashes:
         to_delete.extend(indices)
         continue
-      ok = push_to_bark(self.cfg["bark_url"], sender, body, recv_time, group=self.cfg["group"])
-      if ok:
-        self.seen_hashes.append(h)
-        self._save_seen()
-        self._record_recent(sender, body, recv_time)
+      if now >= self.next_push_ts and self._push(sender, body, recv_time, now):
+        self._mark_forwarded(h, sender, body, recv_time)
         to_delete.extend(indices)
         forwarded += 1
+      else:
+        unsent.append((indices, sender, body, recv_time, h))
+
+    # 2. SIM backlog fallback: keep the SIM below SIM_BACKLOG_MAX occupied slots so new SMS still arrive
+    sim_used = len(items) - len(set(to_delete))
+    if sim_used > SIM_BACKLOG_MAX and unsent:
+      if not self._backlog_warned:
+        log.warning("SIM SMS backlog %d > %d; spooling oldest messages to %s", sim_used, SIM_BACKLOG_MAX, PENDING_PATH)
+        self._backlog_warned = True
+      spooled_hashes = {p["hash"] for p in pending}
+      spool_delete: list[int] = []
+      for indices, sender, body, recv_time, h in unsent:
+        if sim_used <= SIM_BACKLOG_MAX:
+          break
+        if h not in spooled_hashes:
+          pending.append({"from": sender, "body": body, "time": recv_time, "hash": h})
+          spooled_hashes.add(h)
+        spool_delete.extend(indices)
+        sim_used -= len(indices)
+      if len(pending) > PENDING_MAX:
+        log.warning("SMS spool over %d; dropping %d oldest message(s)", PENDING_MAX, len(pending) - PENDING_MAX)
+        pending = pending[-PENDING_MAX:]
+      # Only free SIM slots once the messages are safely on disk
+      if self._save_pending(pending):
+        to_delete.extend(spool_delete)
+    elif sim_used <= SIM_BACKLOG_MAX:
+      self._backlog_warned = False
 
     if to_delete:
       try:
