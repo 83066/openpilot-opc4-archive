@@ -244,11 +244,11 @@ class TestLeadPullawayLaunch(unittest.TestCase):
   def test_p4_offline_expiry_clears_peer_and_preheat_rolls_back(self):
     radar = P4RadarUdpClient(enabled=False)
     self.assertTrue(radar.ingest_payload(
-      b'{"ok":true,"ip":"192.168.0.186","udp_mode":"broadcast","front":[45,120,200,200,120,55],"front_min_cm":45,"front_block_100cm":true,"front_age_ms":10}',
+      b'{"ok":true,"ip":"192.168.43.186","udp_mode":"broadcast","front":[45,120,200,200,120,55],"front_min_cm":45,"front_block_100cm":true,"front_age_ms":10}',
       now=200.0,
-      sender_ip="192.168.0.186",
+      sender_ip="192.168.43.186",
     ))
-    self.assertEqual(radar.p4_ip, "192.168.0.186")
+    self.assertEqual(radar.p4_ip, "192.168.43.186")
     self.assertTrue(radar.front_blocked)
     self.assertTrue(radar.corner_close)
 
@@ -271,11 +271,11 @@ class TestLeadPullawayLaunch(unittest.TestCase):
   def test_p4_preheat_telemetry_and_target_sync(self):
     radar = P4RadarUdpClient(enabled=False)
     self.assertTrue(radar.ingest_payload(
-      b'{"ok":true,"p4_ip":"192.168.0.186","udp_mode":"unicast","eff_hz":2,"front_min_cm":500,"front_age_ms":10,'
+      b'{"ok":true,"p4_ip":"192.168.43.186","udp_mode":"unicast","eff_hz":2,"front_min_cm":500,"front_age_ms":10,'
       b'"preheat_on":true,"preheat_active":true,"preheat_heating":true,"preheat_target_c":45.0,'
       b'"pack_temp_c":18.5,"ambient_temp_c":6.0,"heat_kw":4.20,"preheat_reason":"NONE"}',
       now=300.0,
-      sender_ip="192.168.0.186",
+      sender_ip="192.168.43.186",
     ))
     self.assertEqual(radar.eff_hz, 2)
     self.assertTrue(radar.preheat_on)
@@ -286,7 +286,7 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     self.assertAlmostEqual(radar.heat_kw, 4.20)
 
     mock_peer = {
-      "p4_ip": "192.168.0.186", "udp_mode": "unicast", "eff_hz": 2,
+      "p4_ip": "192.168.43.186", "udp_mode": "unicast", "eff_hz": 2,
       "preheat_on": True, "preheat_active": True, "preheat_heating": True,
       "preheat_target_c": 45.0, "pack_temp_c": 18.5, "ambient_temp_c": 6.0,
       "heat_kw": 4.2, "preheat_reason": "NONE",
@@ -305,7 +305,7 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     radar = P4RadarUdpClient(enabled=False)
     sent = []
     radar._sock = types.SimpleNamespace(sendto=lambda msg, addr: sent.append((msg, addr)))
-    radar.p4_ip = "192.168.0.186"
+    radar.p4_ip = "192.168.43.186"
 
     # Mild braking (-2.0 m/s^2) -> should NOT trigger
     self.assertFalse(radar.update_hard_brake(True, 15.0, -2.0, -1.5, False, 50.0, 0.0, now=10.0))
@@ -371,9 +371,9 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     self.assertEqual(radar.center_aeb_accel(5.0, True, False, now=10.15), (False, 0.0))
 
     # 2. Middle 4 probes <= 80 cm: 1st frame debounces (False), 2nd consecutive frame triggers -2.8 m/s^2 (<25 kph)
-    radar.ingest_payload(b'{"ok":true,"front":[500,500,72,500,500,500],"front_min_cm":72,"front_age_ms":10}', now=10.2)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,72,500,500,500],"front_min_cm":72,"front_frames":1,"front_age_ms":10}', now=10.2)
     self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.22), (False, 0.0))
-    radar.ingest_payload(b'{"ok":true,"front":[500,500,68,500,500,500],"front_min_cm":68,"front_age_ms":10}', now=10.3)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,68,500,500,500],"front_min_cm":68,"front_frames":2,"front_age_ms":10}', now=10.3)
     self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.32), (True, -2.8))
     # Above 25 km/h (7.5 m/s = 27 km/h) -> disabled
     self.assertEqual(radar.center_aeb_accel(7.5, True, False, now=10.32), (False, 0.0))
@@ -390,6 +390,65 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 70}), 0.0)
     # >= 30 km/h -> disabled (0.0)
     self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 31.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
+
+
+class TestRadarFrames(unittest.TestCase):
+  def setUp(self):
+    self.r = P4RadarUdpClient(enabled=False)
+
+  def feed(self, frame, t, age=10):
+    import json
+    packet = dict(ok=True, front_frames=frame, front_age_ms=age, front=[55]*6, front_min_cm=55)
+    self.assertTrue(self.r.ingest_payload(json.dumps(packet).encode(), now=t))
+    return self.r.center_aeb_accel(3., True, False, now=t)[0]
+
+  def test_repeat_reorder_and_wrap(self):
+    for frame, t in [(0xffffffff,10.), (0xffffffff,10.1), (0xfffffffe,10.2)]:
+      self.assertFalse(self.feed(frame, t))
+    self.assertTrue(self.feed(0, 10.3))
+
+  def test_age_budget(self):
+    self.feed(1, 10., 450)
+    self.feed(2, 10.1, 450)
+    self.assertFalse(self.r.poll_front_blocked(now=10.26))
+    self.assertFalse(self.r.corner_guard_accel(3.,True,False,now=10.26)[0])
+    self.assertFalse(self.r.center_aeb_accel(3.,True,False,now=10.26)[0])
+    self.assertFalse(self.feed(3, 10.3))
+
+  def test_missing_counter_and_replay(self):
+    for idx, frame in enumerate([None, None, True, 4, 4, 4]):
+      self.assertFalse(self.feed(frame, 10.+idx*.2))
+    self.assertFalse(self.r.poll_front_blocked(now=11.2))
+
+  def test_repeated_frame_does_not_renew_or_hide_expiry(self):
+    self.feed(10, 100.)
+    self.assertTrue(self.feed(11, 100.1))
+    self.assertFalse(self.feed(11, 100.2, 601))
+    self.assertFalse(self.r.poll_front_blocked(now=100.21))
+    self.assertFalse(self.feed(11, 100.3))
+    self.assertFalse(self.feed(12, 100.4))
+
+  def test_packet_interface_and_address(self):
+    from openpilot.selfdrive.controls.lib import p4_link as link
+    import socket
+    import struct
+    sock = unittest.mock.Mock()
+    for iface, ip, ok in [('wlan1', '192.168.43.12', True), ('wlan0', '192.168.43.12', False),
+                          ('wlan1', '192.168.0.12', False), ('wlan1', '192.168.43.255', False)]:
+      info = [(socket.IPPROTO_IP, link.IP_PKTINFO, struct.pack('=I8x', 5))]
+      sock.recvmsg.return_value = (b'{}', info, 0, (ip, 19200))
+      with patch.object(socket, 'if_indextoname', return_value=iface):
+        self.assertEqual(link.receive(sock)[1], ip if ok else "")
+    sock.recvmsg.return_value = (b'{}', [], 0, ('192.168.43.12', 19200))
+    self.assertEqual(link.receive(sock), (b'', ''))
+
+  def test_sender_wins(self):
+    self.r._sock = unittest.mock.Mock()
+    with patch("openpilot.selfdrive.controls.lib.p4_link.receive", side_effect=[
+      (b'{"ok":true,"p4_ip":"192.168.43.66"}', "192.168.43.10"),
+      (b'P4_HELLO 192.168.43.77', "192.168.43.11"), BlockingIOError()]):
+      self.r.poll_front_blocked(now=10.)
+    self.assertEqual(self.r.p4_ip, "192.168.43.10")
 
 
 if __name__ == "__main__":

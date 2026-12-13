@@ -639,6 +639,8 @@ class WifiManager:
         continue
 
       props = reply.body[0]
+      if self._wifi_device and self._wifi_device not in props.get('Devices', ('ao', []))[1]:
+        continue
 
       conn_path = props.get('Connection', ('o', '/'))[1]
       if props.get('Type', ('s', ''))[1] == '802-11-wireless' and conn_path != '/':
@@ -661,7 +663,7 @@ class WifiManager:
         'uuid': ('s', str(uuid.uuid4())),
         'id': ('s', 'Hotspot'),
         'autoconnect-retries': ('i', 0),
-        'interface-name': ('s', 'wlan0'),
+        'interface-name': ('s', DEDICATED_AP_IFACE if dedicated_hotspot_active() else STA_IFACE),
         'autoconnect': ('b', auto_hotspot_enabled()),
       },
       '802-11-wireless': {
@@ -704,13 +706,14 @@ class WifiManager:
           'uuid': ('s', str(uuid.uuid4())),
           'id': ('s', f'sunnypilot connection {ssid}'),
           # Wi-Fi first: NetworkManager reconnects known networks itself (retries 0 = forever)
-          'autoconnect': ('b', not auto_hotspot_enabled()),
+          'autoconnect': ('b', dedicated_hotspot_active() or not auto_hotspot_enabled()),
           'autoconnect-retries': ('i', 0),
         },
         '802-11-wireless': {
           'ssid': ('ay', ssid.encode("utf-8")),
           'hidden': ('b', hidden),
           'mode': ('s', 'infrastructure'),
+          **({'band': ('s', 'bg')} if dedicated_hotspot_active() else {}),
         },
         'ipv4': {
           'method': ('s', 'auto'),
@@ -833,7 +836,13 @@ class WifiManager:
         return
 
       self._tethering_password = password
-      if self.is_tethering_active():
+      if dedicated_hotspot_active():
+        try:
+          subprocess.run(["sudo", "-n", "nmcli", "-w", "12", "con", "up", "Hotspot", "ifname", DEDICATED_AP_IFACE],
+                         timeout=15, check=True, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+          cloudlog.warning("Failed to reactivate P4 hotspot after password update")
+      elif self.is_tethering_active():
         self.activate_connection(self._tethering_ssid, block=True)
 
     self._requests.put(worker)

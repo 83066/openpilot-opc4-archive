@@ -57,6 +57,7 @@ class WifiNetworkButton(BigButton):
   def __init__(self, wifi_manager: WifiManager, *, description: str = ""):
     self._wifi_manager = wifi_manager
     self._lock_txt = gui_app.texture("icons_mici/settings/network/new/lock.png", 28, 36)
+    self.frequency = 0
     self._draw_lock = False
 
     self._wifi_slash_txt = gui_app.texture("icons_mici/settings/network/wifi_strength_slash.png", 64, 56)
@@ -78,7 +79,12 @@ class WifiNetworkButton(BigButton):
       self.set_value("starting" if self._wifi_manager.is_tethering_active() else "connecting...")
     elif wifi_state.status == ConnectStatus.CONNECTED:
       self.set_text(normalize_ssid(wifi_state.ssid or "wi-fi"))
-      self.set_value(self._wifi_manager.ipv4_address or "obtaining IP...")
+      if self.frequency:
+        band = "2.4 GHz" if self.frequency < 3000 else f"{self.frequency} MHz"
+        self.set_text("互联网 Wi-Fi")
+        self.set_value(f"{normalize_ssid(wifi_state.ssid or '')} · {band} · {self._wifi_manager.ipv4_address or '连接中'}")
+      else:
+        self.set_value(self._wifi_manager.ipv4_address or "obtaining IP...")
     else:
       display_network = None
       self.set_text("wi-fi")

@@ -173,7 +173,7 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
       f_cm = int(d.get("front_min_cm", -1))
       r_cm = int(d.get("rear_min_cm", -1))
       max_show_cm = 200 if is_reverse else 120
-      f_valid = (1 <= f_cm <= max_show_cm)
+      f_valid = 1 <= f_cm <= max_show_cm and 0 <= now - float(d.get("front_ts", -1e9)) <= .6
       r_valid = (1 <= r_cm <= max_show_cm)
       if not f_valid and not r_valid:
         self._p4_park_cached_alert = None

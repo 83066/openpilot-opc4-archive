@@ -1,3 +1,10 @@
+import json
+import os
+import time
+
+from openpilot.selfdrive.controls.lib.tesla_custom_config import get_p4_peer, probe_p4_peer_async
+from openpilot.system.hardware.c4_ap_link import STATUS
+from openpilot.system.ui.lib.wifi_manager import dedicated_hotspot_active
 from openpilot.selfdrive.ui.mici.layouts.settings.network import EsimNetworkButton, WifiNetworkButton
 from openpilot.selfdrive.ui.mici.layouts.settings.network.esim_ui import EsimUI
 from openpilot.selfdrive.ui.mici.layouts.settings.network.wifi_ui import WifiUIMici
@@ -46,6 +53,9 @@ class NetworkLayoutMici(NavScroller):
       gui_app.push_widget(dlg)
 
     txt_tethering = gui_app.texture("icons_mici/settings/network/tethering.png", 64, 54)
+    self._ap_status = BigButton("P4 专用热点", "检查中", txt_tethering, scroll=True)
+    self._radar_status = BigButton("P4 雷达", "等待数据", txt_tethering, scroll=True)
+    self._next_status = self._next_probe = 0.
     self._tethering_password_btn = BigButton("tethering password", "", txt_tethering)
     self._tethering_password_btn.set_click_callback(tethering_password_clicked)
 
@@ -93,6 +103,8 @@ class NetworkLayoutMici(NavScroller):
     # Main scroller ----------------------------------
     self._scroller.add_widgets([
       self._wifi_button,
+      self._ap_status,
+      self._radar_status,
       self._esim_button,
       self._network_metered_btn,
       self._tethering_toggle_btn,
@@ -107,11 +119,45 @@ class NetworkLayoutMici(NavScroller):
   def _update_state(self):
     super()._update_state()
 
+    now = time.monotonic()
+    if now >= self._next_status:
+      self._next_status = now + .5
+      self._update_link(now)
+
     show_cell_settings = not ui_state.prime_state.is_full_prime()
     self._wifi_manager.set_ipv4_forward(show_cell_settings)
     self._roaming_btn.set_visible(show_cell_settings)
     self._apn_btn.set_visible(show_cell_settings)
     self._cellular_metered_btn.set_visible(show_cell_settings)
+
+  def _update_link(self, now):
+    dedicated = dedicated_hotspot_active() or os.path.exists(STATUS)
+    self._ap_status.set_visible(dedicated)
+    self._radar_status.set_visible(dedicated)
+    self._tethering_toggle_btn.set_visible(not dedicated)
+    if not dedicated:
+      return
+    self._tethering_password_btn.set_enabled(not ui_state.started)
+    self._tethering_password_btn.set_text("P4 热点密码（需同步到 P4）")
+    status = {}
+    try:
+      with open(STATUS, encoding="utf-8") as f:
+        info = json.load(f)
+      if isinstance(info, dict) and 0 <= now - float(info["ts"]) <= 65:
+        status = info
+    except (OSError, ValueError, KeyError, TypeError):
+      pass
+    active = status.get("active") and dedicated_hotspot_active()
+    self._ap_status.set_value(("运行中 · " + status["ssid"]) if active else "未就绪")
+    self._wifi_button.frequency = status.get("freq", 0)
+    if active and not ui_state.started and now >= self._next_probe:
+      self._next_probe = now + 1.5
+      probe_p4_peer_async()
+    peer = get_p4_peer(3.) if active else None
+    if peer and 0 <= now - peer.get("udp_ts", -10) <= 3.:
+      self._radar_status.set_value(f"已连接 · {peer.get('eff_hz', 0)} Hz · {peer.get('gap_ms', 0)} ms")
+    else:
+      self._radar_status.set_value("等待数据")
 
   def show_event(self):
     super().show_event()
@@ -145,7 +191,7 @@ class NetworkLayoutMici(NavScroller):
     tethering_active = self._wifi_manager.is_tethering_active()
     # TODO: use real signals (like activated/settings changed, etc.) to speed up re-enabling buttons
     self._tethering_toggle_btn.set_enabled(True)
-    self._tethering_password_btn.set_enabled(True)
+    self._tethering_password_btn.set_enabled(not dedicated_hotspot_active() or not ui_state.started)
     self._network_metered_btn.set_enabled(lambda: not tethering_active and bool(self._wifi_manager.ipv4_address))
     self._tethering_toggle_btn.set_checked(tethering_active)
 

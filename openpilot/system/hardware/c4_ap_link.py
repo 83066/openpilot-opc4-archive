@@ -10,7 +10,9 @@ wlan0 stays the client used for internet (model downloads, updates). This daemon
 Only the hotspot carries c4 <-> P4 traffic (tesla_drive_assist drops P4 packets from other subnets).
 Run without arguments as the manager process; `--create-iface` is the root-only helper run through sudo.
 """
+import json
 import os
+import select
 import socket
 import struct
 import subprocess
@@ -21,7 +23,8 @@ STA_IFACE = "wlan0"
 AP_IFACE = "wlan1"
 HOTSPOT_CONN = "Hotspot"
 AP_CHANNEL = "11"
-LOOP_S = 3.0
+STATUS = "/dev/shm/c4_ap_status.json"
+HEALTH_S = 30.0
 
 # Hotspot profile settings enforced on every loop (only written when they differ)
 HOTSPOT_SETTINGS = {
@@ -108,7 +111,7 @@ def create_ap_iface(sta: str = STA_IFACE, ap: str = AP_IFACE) -> None:
 
 def _run(args: list[str], timeout: float = 20.0) -> tuple[int, str]:
   try:
-    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
     return p.returncode, (p.stdout or "") + (p.stderr or "")
   except (OSError, subprocess.TimeoutExpired) as e:
     return -1, str(e)
@@ -116,13 +119,6 @@ def _run(args: list[str], timeout: float = 20.0) -> tuple[int, str]:
 
 def _nmcli(*args: str) -> tuple[int, str]:
   return _run(["sudo", "-n", "nmcli", *args])
-
-
-def _active_on(iface: str) -> str:
-  rc, out = _run(["nmcli", "-t", "-f", "GENERAL.CONNECTION", "dev", "show", iface], timeout=10.0)
-  if rc != 0:
-    return ""
-  return out.strip().split(":", 1)[-1].strip() if out.strip() else ""
 
 
 def sta_freq_mhz() -> int:
@@ -151,50 +147,156 @@ def ensure_hotspot_profile(log) -> bool:
   if changes:
     rc, out = _nmcli("con", "modify", HOTSPOT_CONN, *changes)
     log(f"c4_ap_link: hotspot profile -> {AP_IFACE} ch{AP_CHANNEL} rc={rc} {out.strip()}")
+    return rc == 0
   return True
 
 
-def keep_sta_off_5ghz(log) -> None:
-  freq = sta_freq_mhz()
-  if freq < 4900:
-    return
-  conn = _active_on(STA_IFACE)
-  if not conn:
-    return
-  # 5 GHz STA would drag the hotspot to 5 GHz (single radio, same channel) and drop the 2.4 GHz-only P4
-  _nmcli("con", "modify", conn, "connection.autoconnect", "no")
-  rc, out = _nmcli("con", "down", conn)
-  log(f"c4_ap_link: {STA_IFACE} on {freq} MHz ({conn}) blocked to keep the P4 hotspot on 2.4 GHz rc={rc} {out.strip()}")
+class Retry:
+  def __init__(self):
+    self.until = 0.
+    self.delay = 1.
+
+  def result(self, ok):
+    self.until = 0. if ok else time.monotonic() + self.delay
+    self.delay = 1. if ok else min(30., self.delay * 2)
 
 
-def step(log) -> None:
-  if not os.path.exists(f"/sys/class/net/{AP_IFACE}"):
-    rc, out = _run(["sudo", "-n", sys.executable, os.path.abspath(__file__), "--create-iface"])
-    log(f"c4_ap_link: create {AP_IFACE} rc={rc} {out.strip()}")
-    if rc != 0:
-      return
-    time.sleep(1.0)
-  if not ensure_hotspot_profile(log):
-    return
-  keep_sta_off_5ghz(log)
-  if _active_on(AP_IFACE) != HOTSPOT_CONN:
-    rc, out = _nmcli("con", "up", HOTSPOT_CONN, "ifname", AP_IFACE)
-    log(f"c4_ap_link: hotspot up on {AP_IFACE} rc={rc} {out.strip()}")
+def devices():
+  rc, out = _run(["nmcli", "-t", "-f", "DEVICE,STATE,CON-UUID,CONNECTION", "dev", "status"])
+  if rc:
+    return None
+  result = {}
+  for line in out.splitlines():
+    fields = line.split(":", 3)
+    if len(fields) == 4 and fields[1] == "connected":
+      result[fields[0]] = (fields[3], fields[2])
+  return result
+
+
+def ensure_sta(uuid, freq, log):
+  # Only change the selected client profile. Leave intentionally disabled networks alone.
+  if not uuid:
+    return True
+  fields = "802-11-wireless.mode,802-11-wireless.band,connection.autoconnect,802-11-wireless.channel"
+  rc, out = _run(["nmcli", "-g", fields, "con", "show", "uuid", uuid])
+  values = out.splitlines()
+  if rc or len(values) != 4 or values[0] not in ("infrastructure", ""):
+    return False
+  _, band, auto, channel = values
+  changes = []
+  if band != "bg":
+    changes += ["802-11-wireless.band", "bg"]
+  if channel.isdigit() and int(channel) > 14:
+    changes += ["802-11-wireless.channel", "0"]
+  if auto != "yes":
+    changes += ["connection.autoconnect", "yes"]
+  if changes and _nmcli("con", "modify", "uuid", uuid, *changes)[0]:
+    log("c4_ap_link: failed to constrain STA profile")
+    return False
+  if freq >= 4900:
+    # Never disable autoconnect. NetworkManager retries the saved bg profile.
+    rc, _ = _nmcli("-w", "12", "con", "up", "uuid", uuid, "ifname", STA_IFACE)
+    if rc:
+      log("c4_ap_link: 2.4 GHz association failed")
+    return False
+  return True
+
+
+def write_status(active, freq, ssid):
+  with open(STATUS + ".tmp", "w", encoding="utf-8") as f:
+    json.dump(dict(active=active, freq=freq, ssid=ssid, ts=time.monotonic()), f)
+  os.replace(STATUS + ".tmp", STATUS)
+
+
+class Link:
+  def __init__(self):
+    self.sta, self.ap = Retry(), Retry()
+    self.boot = True
+    self.sta_uuid = ""
+    self.ap_uuid = ""
+    self.ssid = ""
+
+  def step(self, log):
+    now = time.monotonic()
+    exists = os.path.exists(f"/sys/class/net/{AP_IFACE}")
+    if not exists and now >= self.ap.until:
+      rc, _ = _run(["sudo", "-n", sys.executable, os.path.abspath(__file__), "--create-iface"])
+      self.ap.result(rc == 0)
+      write_status(False, 0, "")
+      return 1. if rc == 0 else 2.
+    state = devices()
+    if state is None:
+      write_status(False, 0, "")
+      return 2.5
+    sta_name, uuid = state.get(STA_IFACE, ("", ""))
+    freq = sta_freq_mhz() if uuid else 0
+    if not uuid:
+      self.sta_uuid = ""
+    elif sta_name != HOTSPOT_CONN and now >= self.sta.until and (uuid != self.sta_uuid or freq >= 4900):
+      ok = ensure_sta(uuid, freq, log)
+      self.sta.result(ok)
+      self.sta_uuid = uuid if ok else ""
+    ap_name, ap_uuid = state.get(AP_IFACE, ("", ""))
+    active = ap_name == HOTSPOT_CONN
+    if exists and now >= self.ap.until:
+      ok = ensure_hotspot_profile(log)
+      if ok and not active:
+        rc, _ = _nmcli("-w", "12", "con", "up", HOTSPOT_CONN, "ifname", AP_IFACE)
+        ok = rc == 0
+        if not ok:
+          log("c4_ap_link: hotspot activation failed")
+      self.ap.result(ok)
+    if not active:
+      self.ap_uuid = self.ssid = ""
+    elif ap_uuid != self.ap_uuid or not self.ssid:
+      rc, out = _run(["nmcli", "-g", "802-11-wireless.ssid", "con", "show", HOTSPOT_CONN])
+      if not rc:
+        self.ap_uuid, self.ssid = ap_uuid, out.strip()
+    write_status(active, freq, self.ssid)
+    if self.boot:
+      self.boot = False
+      return 1.
+    if not active or self.ap.until:
+      return 2.5
+    if self.sta.until:
+      return max(1., min(HEALTH_S, self.sta.until - time.monotonic()))
+    return HEALTH_S
 
 
 def main() -> None:
-  if len(sys.argv) > 1 and sys.argv[1] == "--create-iface":
+  if sys.argv[1:2] == ["--create-iface"]:
     create_ap_iface()
     return
 
   from openpilot.common.swaglog import cloudlog
-  log = cloudlog.warning
-  while True:
-    try:
-      step(log)
-    except Exception:
-      cloudlog.exception("c4_ap_link: step failed")
-    time.sleep(LOOP_S)
+  link = Link()
+  monitor = None
+  try:
+    while True:
+      try:
+        if monitor is None or monitor.poll() is not None:
+          if monitor:
+            monitor.stdout.close()
+          monitor = subprocess.Popen(["nmcli", "monitor"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        delay = link.step(cloudlog.warning)
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+          if not select.select([monitor.stdout], [], [], max(0., deadline - time.monotonic()))[0]:
+            break
+          event = os.read(monitor.stdout.fileno(), 16384)
+          if not event:
+            time.sleep(2)
+            break
+          if b"wlan0" in event or b"wlan1" in event or b"Hotspot" in event:
+            time.sleep(.25)  # coalesce state transitions
+            break
+      except Exception:
+        cloudlog.exception("c4_ap_link: step failed")
+        time.sleep(2.5)
+  finally:
+    if monitor and monitor.poll() is None:
+      monitor.terminate()
+      monitor.wait(timeout=2)
 
 
 if __name__ == "__main__":

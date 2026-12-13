@@ -1,6 +1,9 @@
 import json
 import os
 import time
+import threading
+
+from openpilot.selfdrive.controls.lib import p4_link
 
 CONFIG_PATH = "/data/tesla_custom_config.json"
 TLSSC_FLAG_PATH = "/data/tesla_tlssc"
@@ -323,7 +326,7 @@ def _read_p4_peer_raw() -> dict | None:
   try:
     with open(P4_PEER_SHM_PATH, "r", encoding="utf-8") as f:
       d = json.load(f)
-    if isinstance(d, dict) and d.get("p4_ip"):
+    if isinstance(d, dict) and p4_link.valid_peer(d.get("p4_ip")):
       return d
   except (OSError, ValueError, TypeError):
     pass
@@ -343,7 +346,7 @@ def get_p4_peer(max_age_s: float = 8.0) -> dict | None:
   if d is None:
     return None
   try:
-    if (time.monotonic() - float(d.get("ts", 0.0))) <= max_age_s:
+    if 0 <= time.monotonic() - float(d.get("ts", 0.0)) <= max_age_s:
       return d
   except (ValueError, TypeError):
     pass
@@ -496,51 +499,50 @@ def set_p4_preheat_target_c(target_c: float) -> None:
   threading.Thread(target=_send, daemon=True).start()
 
 
+_probe_lock = threading.Lock()
+
+
 def probe_p4_peer_async() -> None:
-  """Background non-blocking P4 discovery & telemetry refresh (works even while parked/offroad)."""
+  """Sample two packets offroad. Never compete with the planner's unicast socket."""
   def _probe():
     import socket
-    now = time.monotonic()
-    # 1. Sniff one live UDP broadcast/unicast packet from P4 (up to 350 ms)
+    if not _probe_lock.acquire(blocking=False):
+      return
     try:
-      s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-      s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-      if hasattr(socket, "SO_REUSEPORT"):
-        try:
-          s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        except OSError:
-          pass
-      s.settimeout(0.35)
-      s.bind(("", P4_UDP_PORT))
-      try:
-        data, addr = s.recvfrom(2048)
-        if data.startswith(b"{"):
-          d = json.loads(data.decode("utf-8"))
-          if isinstance(d, dict) and d.get("ok"):
-            p4_ip = str(d.get("p4_ip") or (addr[0] if addr else ""))
-            if p4_ip:
-              _write_p4_peer_shm({
-                "p4_ip": p4_ip,
-                "udp_mode": str(d.get("udp_mode") or ""),
-                "eff_hz": int(d.get("eff_hz", 0) or 0),
-                "front_min_cm": int(d.get("front_min_cm", -1)),
-                "rear_min_cm": int(d.get("rear_min_cm", -1)),
-                "front_blocked": bool(d.get("front_block_100cm", False)),
-                "preheat_on": bool(d.get("preheat_on", False)),
-                "preheat_active": bool(d.get("preheat_active", False)),
-                "preheat_heating": bool(d.get("preheat_heating", False)),
-                "preheat_target_c": float(d.get("preheat_target_c", 50.0)),
-                "pack_temp_c": float(d["pack_temp_c"]) if d.get("pack_temp_c") is not None else None,
-                "ambient_temp_c": float(d["ambient_temp_c"]) if d.get("ambient_temp_c") is not None else None,
-                "heat_kw": float(d.get("heat_kw", 0.0) or 0.0),
-                "preheat_reason": str(d.get("preheat_reason") or ""),
-                "ts": round(time.monotonic(), 3),
-              })
-              return
-      finally:
-        s.close()
-    except Exception:
+      with open("/data/params/d/IsOffroad", encoding="ascii") as state:
+        if state.read().strip() != "1":
+          return
+      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        p4_link.enable_metadata(sock)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", P4_UDP_PORT))
+        deadline = time.monotonic() + 1.1
+        first = None
+        while time.monotonic() < deadline:
+          sock.settimeout(max(.001, deadline - time.monotonic()))
+          data, ip = p4_link.receive(sock)
+          if not data.startswith(b"{"):
+            continue
+          d = json.loads(data)
+          if not isinstance(d, dict) or d.get("ok") is not True:
+            continue
+          now = time.monotonic()
+          if first is None or first[0] != ip:
+            first = (ip, now)
+            continue
+          age = d.get("front_age_ms")
+          front_ts = now - age / 1000 if type(age) is int and 0 <= age <= 600 else 0.
+          peer = {key: d[key] for key in ("udp_mode", "eff_hz", "front_min_cm", "rear_min_cm", "front_block_100cm",
+                                          "preheat_on", "preheat_active", "preheat_heating", "preheat_target_c",
+                                          "pack_temp_c", "ambient_temp_c", "heat_kw", "preheat_reason") if key in d}
+          peer.update(p4_ip=ip, ts=now, udp_ts=now, front_ts=front_ts, gap_ms=round(1000*(now-first[1])),
+                      front_blocked=bool(front_ts and d.get("front_block_100cm")))
+          _write_p4_peer_shm(peer)
+          return
+    except (OSError, ValueError, TypeError):
       pass
+    finally:
+      _probe_lock.release()
 
     # 2. Fallback: HTTP GET /api/preheat/stats on last known P4 IP if cached
     prev = _read_p4_peer_raw()

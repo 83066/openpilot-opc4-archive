@@ -16,6 +16,7 @@ import socket
 import time
 
 from openpilot.cereal import log
+from openpilot.selfdrive.controls.lib import p4_link
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.tesla_custom_config import (
@@ -385,6 +386,15 @@ P4_NARROW_CURV_BIAS = 0.00050      # very gentle in-lane nudge away from close c
 P4_NARROW_STALE_S = 0.6            # must be fresh from P4 UDP
 
 
+def _p4_probe_cm(value) -> int:
+  return value if type(value) is int and 1 <= value <= 500 else -1
+
+
+def _p4_front_fresh(now: float, rx_ts: float, front_ts: float) -> bool:
+  return (type(rx_ts) in (int, float) and type(front_ts) in (int, float)
+          and 0 < front_ts <= rx_ts <= now <= front_ts + P4_NARROW_STALE_S)
+
+
 class SideAvoidanceOffsetController:
   """Subtle, rate-limited in-lane lateral offset:
   1) Highway adjacent-blindspot gentle nudge (~18 cm);
@@ -562,19 +572,20 @@ class SideAvoidanceOffsetController:
     return curv if escape_left else -curv
 
   def _read_p4_peer_cached(self, now: float) -> dict | None:
-    if (now - self._p4_last_read) < 0.2:
-      return self._p4_cache
-    self._p4_last_read = now
-    try:
-      with open(P4_PEER_SHM_PATH, "r", encoding="utf-8") as f:
-        d = json.load(f)
-      if isinstance(d, dict) and (now - float(d.get("ts", 0.0))) <= P4_NARROW_STALE_S:
-        self._p4_cache = d
-        return d
-    except (OSError, ValueError, TypeError):
-      pass
-    self._p4_cache = None
-    return None
+    if not 0 <= now - self._p4_last_read < 0.2:
+      self._p4_last_read = now
+      self._p4_cache = None
+      try:
+        with open(P4_PEER_SHM_PATH, "r", encoding="utf-8") as f:
+          d = json.load(f)
+        if isinstance(d, dict):
+          self._p4_cache = d
+      except (OSError, ValueError, TypeError):
+        pass
+    d = self._p4_cache
+    if d is None or not _p4_front_fresh(now, d.get("ts"), d.get("front_ts")):
+      self._p4_cache = None
+    return self._p4_cache
 
   def _compute_p4_narrow_corner_bias(self, CS, v_kph: float, p4_peer: dict | None = None) -> float:
     """Gentle < 30 km/h narrow-road nudge using P4 0x20E left/right front corner probes."""
@@ -583,18 +594,23 @@ class SideAvoidanceOffsetController:
     peer = p4_peer if p4_peer is not None else self._read_p4_peer_cached(time.monotonic())
     if not peer:
       return 0.0
-    left_cm = int(peer.get("front_left_corner_cm", -1))
-    right_cm = int(peer.get("front_right_corner_cm", -1))
+    if p4_peer is not None and ("ts" in peer or "front_ts" in peer):
+      if not _p4_front_fresh(time.monotonic(), peer.get("ts"), peer.get("front_ts")):
+        return 0.0
+    left_cm = _p4_probe_cm(peer.get("front_left_corner_cm"))
+    right_cm = _p4_probe_cm(peer.get("front_right_corner_cm"))
+    if left_cm < 0 or right_cm < 0:
+      return 0.0
     left_close = (1 <= left_cm <= P4_NARROW_CLOSE_CM)
     right_close = (1 <= right_cm <= P4_NARROW_CLOSE_CM)
     if left_close == right_close:
       return 0.0
     if left_close:
-      right_clear = (right_cm < 0) or (right_cm >= P4_NARROW_CLEAR_CM)
+      right_clear = right_cm >= P4_NARROW_CLEAR_CM
       if right_clear and not CS.rightBlindspot:
         return -P4_NARROW_CURV_BIAS  # nudge right
     else:
-      left_clear = (left_cm < 0) or (left_cm >= P4_NARROW_CLEAR_CM)
+      left_clear = left_cm >= P4_NARROW_CLEAR_CM
       if left_clear and not CS.leftBlindspot:
         return P4_NARROW_CURV_BIAS   # nudge left
     return 0.0
@@ -699,7 +715,6 @@ LEAD_LAUNCH_E2E_ABORT = -0.60
 LEAD_LAUNCH_MPC_MIN_A = 0.10
 LEAD_LAUNCH_TRIGGER_MAX_V = 3.5   # ~12.6 kph (standstill or slow crawl)
 P4_RADAR_UDP_PORT = 19200
-P4_LINK_PREFIX = "192.168.43."      # c4 dedicated hotspot (wlan1); P4 traffic over any other network is ignored
 P4_RADAR_STALE_S = 0.50           # ignore P4 UDP data older than 500 ms (graceful fallback if P4 offline)
 P4_RADAR_BLOCK_CM = 100           # < 1.0 m physical front bumper obstacle blocks launch assist
 P4_CORNER_GUARD_CM = 60           # < 60 cm front-left/right corner probe (0 or 5) triggers gentle creep ease-off
@@ -737,6 +752,8 @@ class P4RadarUdpClient:
     self._last_op_sent: bool | None = None
     self._hard_brake_active = False
     self._last_brake_tx_ts = 0.0
+    self.front_ts = self.front_rx_ts = self.gap_ms = 0.0
+    self.front_frame = None
     self.last_rx_ts = 0.0
     self.p4_ip = ""
     self.udp_mode = ""
@@ -770,6 +787,7 @@ class P4RadarUdpClient:
           s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         except OSError:
           pass
+      p4_link.enable_metadata(s)
       s.bind(("", self._port))
       s.setblocking(False)
       self._sock = s
@@ -786,6 +804,10 @@ class P4RadarUdpClient:
       with open(P4_PEER_SHM_PATH, "w", encoding="utf-8") as f:
         json.dump({
           "p4_ip": self.p4_ip,
+          "front_ts": self.front_ts,
+          "front_frames": self.front_frame,
+          "udp_ts": self.last_rx_ts,
+          "gap_ms": self.gap_ms,
           "udp_mode": self.udp_mode,
           "eff_hz": self.eff_hz,
           "front_min_cm": self.front_min_cm,
@@ -804,7 +826,7 @@ class P4RadarUdpClient:
           "heat_kw": self.heat_kw,
           "preheat_reason": self.preheat_reason,
           "hard_brake": self._hard_brake_active,
-          "ts": round(now, 3),
+          "ts": now,
         }, f)
     except OSError:
       pass
@@ -813,36 +835,20 @@ class P4RadarUdpClient:
     ts = time.monotonic() if now is None else now
     try:
       d = json.loads(raw.decode("utf-8"))
-      if not isinstance(d, dict) or not d.get("ok"):
+      if not isinstance(d, dict) or d.get("ok") is not True or (sender_ip and not p4_link.valid_peer(sender_ip)):
         return False
-      f_min = int(d.get("front_min_cm", -1))
+      f_min = _p4_probe_cm(d.get("front_min_cm"))
       r_min = int(d.get("rear_min_cm", -1))
-      f_age_ms = int(d.get("front_age_ms", 999999))
-      self.front_min_cm = f_min
-      self.rear_min_cm = r_min
+      f_age_ms = d.get("front_age_ms")
+      fresh_on_p4 = type(f_age_ms) is int and 0 <= f_age_ms <= P4_NARROW_STALE_S * 1000
       front_arr = d.get("front")
-      corner_vals = []
-      center_vals = []
-      l_corner = -1
-      r_corner = -1
-      if isinstance(front_arr, list) and len(front_arr) >= 6:
-        lv = int(front_arr[0])
-        rv = int(front_arr[5])
-        if 1 <= lv <= 500:
-          l_corner = lv
-          corner_vals.append(lv)
-        if 1 <= rv <= 500:
-          r_corner = rv
-          corner_vals.append(rv)
-        for idx in (1, 2, 3, 4):
-          mv = int(front_arr[idx])
-          if 1 <= mv <= 500:
-            center_vals.append(mv)
-      self.front_left_corner_cm = l_corner
-      self.front_right_corner_cm = r_corner
-      self.front_corner_min_cm = min(corner_vals) if corner_vals else -1
-      self.front_center_min_cm = min(center_vals) if center_vals else -1
-      p4_ip = str(sender_ip or d.get("p4_ip") or "")
+      probes = [-1] * 6
+      if fresh_on_p4 and isinstance(front_arr, list) and len(front_arr) == 6:
+        probes = [_p4_probe_cm(v) for v in front_arr]
+      had_corners = self.front_left_corner_cm > 0 and self.front_right_corner_cm > 0
+      lost_corners = had_corners and (probes[0] < 0 or probes[5] < 0)
+      previous_ip = self.p4_ip
+      p4_ip = sender_ip
       if p4_ip:
         self.p4_ip = p4_ip
       self.udp_mode = str(d.get("udp_mode") or "")
@@ -860,22 +866,58 @@ class P4RadarUdpClient:
       self.ambient_temp_c = float(d["ambient_temp_c"]) if d.get("ambient_temp_c") is not None else None
       self.heat_kw = float(d.get("heat_kw", 0.0) or 0.0)
       self.preheat_reason = str(d.get("preheat_reason") or "")
-      fresh_on_p4 = (0 <= f_age_ms <= 600)
+      # front_frames advances on a CAN observation. UDP seq also advances for retransmissions.
+      frame = d.get("front_frames")
+      if type(frame) is not int or not 0 <= frame < 2**32:
+        frame = None
+      self.rear_min_cm = r_min
+      if p4_ip and previous_ip and p4_ip != previous_ip:
+        self.front_frame = None
+        self._center_close_frames = 0
+      self.gap_ms = round((ts - self.last_rx_ts) * 1000) if self.last_rx_ts and ts > self.last_rx_ts else self.gap_ms
+      self.last_rx_ts = ts
+      if frame is not None and self.front_frame is not None:
+        delta = (frame - self.front_frame) & 0xffffffff
+        if delta == 0 or (delta >= 2**31 and ts - self.front_rx_ts <= P4_PEER_EXPIRE_S):
+          # Peer heartbeats may continue long after the last CAN measurement.
+          # A repeated frame can shorten its lifetime, never extend it.
+          if delta == 0:
+            self.front_ts = min(self.front_ts, ts - f_age_ms / 1000.) if fresh_on_p4 else 0.
+          if not self._front_fresh(ts):
+            self._center_close_frames = 0
+            self.front_blocked = self.corner_close = False
+          self._publish_peer(ts)
+          return True
+      if not self._front_fresh(ts) or frame is None:
+        self._center_close_frames = 0
+      if frame is not None:
+        self.front_frame = frame
+      self.front_rx_ts = ts
+      self.front_ts = ts - f_age_ms / 1000.0 if fresh_on_p4 else 0.0
+      self.front_min_cm = f_min if fresh_on_p4 else -1
+      self.front_left_corner_cm, self.front_right_corner_cm = probes[0], probes[5]
+      self.front_corner_min_cm = min((v for v in (probes[0], probes[5]) if v > 0), default=-1)
+      self.front_center_min_cm = min((v for v in probes[1:5] if v > 0), default=-1)
       self.front_blocked = fresh_on_p4 and (
         bool(d.get("front_block_100cm", False)) or (1 <= f_min <= P4_RADAR_BLOCK_CM)
       )
       self.corner_close = fresh_on_p4 and (1 <= self.front_corner_min_cm <= P4_CORNER_GUARD_CM)
-      if fresh_on_p4 and (1 <= self.front_center_min_cm <= P4_CENTER_AEB_CM):
+      if frame is not None and fresh_on_p4 and (1 <= self.front_center_min_cm <= P4_CENTER_AEB_CM):
         self._center_close_frames = min(self._center_close_frames + 1, 10)
       else:
         self._center_close_frames = 0
-      self.last_rx_ts = ts
-      self._publish_peer(ts, force=((self.preheat_on, self.preheat_target_c) != prev_preheat))
+      self._publish_peer(ts, force=lost_corners or (self.preheat_on, self.preheat_target_c) != prev_preheat)
       return True
-    except (ValueError, TypeError, UnicodeDecodeError):
+    except (ValueError, TypeError, OverflowError, UnicodeDecodeError):
       return False
 
+  def _front_fresh(self, now: float) -> bool:
+    return _p4_front_fresh(now, self.front_rx_ts, self.front_ts) and now - self.front_rx_ts <= P4_RADAR_STALE_S
+
   def _clear_offline_peer(self) -> None:
+    self.front_ts = self.front_rx_ts = self.gap_ms = 0.
+    self.front_frame = None
+    self._center_close_frames = 0
     if not self.p4_ip and not self.front_blocked and not self.corner_close:
       return
     self.p4_ip = ""
@@ -914,22 +956,12 @@ class P4RadarUdpClient:
     if self._sock is not None:
       for _ in range(8):
         try:
-          data, addr = self._sock.recvfrom(1024)
-        except BlockingIOError:
-          break
+          data, sender_ip = p4_link.receive(self._sock)
         except OSError:
           break
-        sender_ip = addr[0] if addr else ""
-        if not sender_ip.startswith(P4_LINK_PREFIX):
-          continue  # c4 <-> P4 only over the c4 hotspot, never via an external router
-        if data.startswith(b"{"):
-          if self.ingest_payload(data, now=ts, sender_ip=sender_ip):
-            got_fresh_pkt = True
-        elif data.startswith(b"P4_HELLO "):
-          ip_str = data[9:].decode("utf-8", errors="ignore").strip()
-          if ip_str.startswith(P4_LINK_PREFIX):
-            self.p4_ip = ip_str
-            got_fresh_pkt = True
+        if data.startswith(b"{") and self.ingest_payload(data, now=ts, sender_ip=sender_ip):
+          got_fresh_pkt = True
+        # HELLO is only an acknowledgement. Never change peer or radar freshness from its body.
 
     age = (ts - self.last_rx_ts) if self.last_rx_ts > 0.0 else 999999.0
     if age > P4_PEER_EXPIRE_S:
@@ -950,7 +982,9 @@ class P4RadarUdpClient:
         except OSError:
           pass
 
-    if age > P4_RADAR_STALE_S:
+    if not self._front_fresh(ts):
+      self._center_close_frames = 0
+      self.front_blocked = self.corner_close = False
       return False
     return self.front_blocked
 
@@ -958,7 +992,7 @@ class P4RadarUdpClient:
     """Gentle low-speed (<12 kph) ease-off when front-left/right corner probe <= 60 cm."""
     ts = time.monotonic() if now is None else now
     if (not engaged or gas_pressed or v_ego < 0.3 or v_ego >= P4_CORNER_GUARD_MAX_V
-        or self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S or not self.corner_close):
+        or not self._front_fresh(ts) or not self.corner_close):
       return False, 0.0
     return True, P4_CORNER_GUARD_ACCEL
 
@@ -966,7 +1000,7 @@ class P4RadarUdpClient:
     """Low-speed (<25 kph) firm brake guard when front middle 4 probes (1..4) <= 80 cm for >= 2 frames."""
     ts = time.monotonic() if now is None else now
     if (not engaged or gas_pressed or v_ego < 0.3 or v_ego >= P4_CENTER_AEB_MAX_V
-        or self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S
+        or not self._front_fresh(ts)
         or self._center_close_frames < P4_CENTER_AEB_CONFIRM):
       return False, 0.0
     return True, P4_CENTER_AEB_ACCEL
