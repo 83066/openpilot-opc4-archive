@@ -383,6 +383,7 @@ def _at_cmd(fd: int, cmd: str, timeout_s: float = 2.0) -> list[str]:
 def read_all_pdu_from_modem() -> list[DecodedSms]:
   with _modem_at_session() as fd:
     _at_cmd(fd, "AT", 1.0)
+    _at_cmd(fd, 'AT+CPMS="ME","ME","ME"', 1.5)
     _at_cmd(fd, "AT+CMGF=0", 1.5)
     lines = _at_cmd(fd, "AT+CMGL=4", 4.0)
 
@@ -408,6 +409,7 @@ def delete_sms_indices(indices: list[int]) -> None:
   if not indices:
     return
   with _modem_at_session() as fd:
+    _at_cmd(fd, 'AT+CPMS="ME","ME","ME"', 1.5)
     _at_cmd(fd, "AT+CMGF=0", 1.5)
     for idx in sorted(set(indices)):
       _at_cmd(fd, f"AT+CMGD={idx}", 2.0)
