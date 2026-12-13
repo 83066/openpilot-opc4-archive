@@ -419,6 +419,8 @@ def _upload_file_resumable(url: str, local_path: Path, headers: dict, verify: bo
 
       last_err = None
       for attempt in range(3):
+        if check_offroad and not is_offroad():
+          raise RuntimeError("onroad")
         try:
           resp = requests.patch(url, data=chunk, headers=patch_headers, verify=verify, timeout=60)
           if resp.status_code in (200, 201, 204):
@@ -495,7 +497,7 @@ def list_ready_segments(uploaded: dict, include_rlog: bool, include_qlog: bool) 
     if (now - newest_mtime) < MIN_SEGMENT_AGE_S:
       continue
     ready.append(seg)
-  return ready
+  return sorted(ready, key=lambda seg: seg.stat().st_mtime_ns)
 
 
 def sanitize(src, dest):
@@ -578,15 +580,16 @@ def run_once(cfg: dict, dry_run: bool = False) -> int:
   max_segs = int(cfg.get("max_segments_per_run", 20))
   backend = cfg.get("backend", "webdav")
 
+  p4_count = 0
   if backend == "http_put" and not dry_run:
     try:
-      upload_p4(cfg, state, max_segs)
+      p4_count = upload_p4(cfg, state, max_segs)
     except Exception as e:
       logging.error("P4 upload paused: %s", e)
   ready = list_ready_segments(uploaded, include_rlog, include_qlog)
   if not ready:
     logging.info("No new completed segments to upload.")
-    return 0
+    return p4_count
 
   # Upload newest segments first so latest road tests arrive immediately
   targets = list(reversed(ready))[:max_segs]
@@ -658,7 +661,7 @@ def run_once(cfg: dict, dry_run: bool = False) -> int:
       if tmp_summary:
         tmp_summary.unlink(missing_ok=True)
 
-  return ok_count
+  return max(ok_count, p4_count)
 
 
 def main() -> None:
@@ -705,8 +708,13 @@ def main() -> None:
     os.nice(10)
     prev_offroad = is_offroad()
     last_pass_ts = -interval
+    clock_offset = time.time() - time.monotonic()
     while True:
       now_mono = time.monotonic()
+      offset = time.time() - now_mono
+      if abs(offset - clock_offset) > 5:
+        last_pass_ts = -interval
+      clock_offset = offset
       cur_offroad = is_offroad()
       drive_just_ended = (not prev_offroad) and cur_offroad
       prev_offroad = cur_offroad
@@ -716,21 +724,16 @@ def main() -> None:
         time.sleep(POST_DRIVE_SETTLE_S)
         if not is_offroad():
           continue
+      if cur_offroad and (drive_just_ended or now_mono - last_pass_ts >= interval):
         cfg = load_json(CONFIG_PATH, CONFIG_TEMPLATE)
+        full_batch = False
         try:
           rejoin_saved_wifi_if_parked()
-          run_once(cfg, dry_run=False)
-        except Exception as e:
-          logging.error(f"Post-drive upload pass error: {e}")
-        last_pass_ts = time.monotonic()
-      elif cur_offroad and (now_mono - last_pass_ts >= interval):
-        cfg = load_json(CONFIG_PATH, CONFIG_TEMPLATE)
-        try:
-          rejoin_saved_wifi_if_parked()
-          run_once(cfg, dry_run=False)
+          count = run_once(cfg, dry_run=False)
+          full_batch = count >= max(1, int(cfg.get("max_segments_per_run", 20)))
         except Exception as e:
           logging.error(f"Daemon pass error: {e}")
-        last_pass_ts = time.monotonic()
+        last_pass_ts = -interval if full_batch else time.monotonic()
 
       time.sleep(OFFROAD_CHECK_STEP_S)
   else:
