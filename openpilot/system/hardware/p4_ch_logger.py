@@ -8,8 +8,9 @@ import socket
 import struct
 import time
 
+from opendbc.sunnypilot.car.tesla import map_speed_limit
 from openpilot.selfdrive.controls.lib import p4_link
-from openpilot.system.hardware import p4_diag
+from openpilot.system.hardware import p4_diag, p4_nav
 from openpilot.system.hardware.p4_ch import Decoder
 from openpilot.system.hardware.p4_shadow import Shadow
 from openpilot.system.hardware.p4_observations import DriverProfile, Pedal
@@ -53,7 +54,16 @@ def open_segment(root, route, stamp):
   return (root / f"ch-{route}-{stamp}.jsonl").open("x", encoding="utf-8")
 
 
-def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None):
+def publish_map_limit(writer, frames):
+  for f in frames:
+    if f.get("id") == "0x2f8" and "values" in f:
+      try:
+        writer.update(map_speed_limit.limit_kph(f["values"]))
+      except OSError:
+        pass
+
+
+def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None, map_limit=None):
   start = time.monotonic()
   rotate = renew_at = start
   out = ip = last_rx = None
@@ -63,6 +73,9 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None)
   driver = DriverLog()
   pedal = Pedal()
   profile = DriverProfile()
+  nav = p4_nav.Capture()
+  turns = p4_nav.Turns()
+  turn_at = start
   sample_at = no_radar_at = start
   with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as diag:
     diag.bind(p4_diag.ADDRESS)
@@ -76,18 +89,21 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None)
           if out:
             out.close()
           out = open_segment(root, route, time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+          if root == ROOT:
+            nav.rotate(route, time.clock_gettime_ns(time.CLOCK_BOOTTIME))
           rotate = now + 60
         if now >= renew_at:
           addr = lookup()
           if addr != ip:
             ip, last_rx, decoder = addr, None, Decoder()
             shadow.reset_ch()
+            turns = p4_nav.Turns()
           if ip:
             try:
               renew(sock, ip)
             except OSError:
               pass
-          out.write(json.dumps({"tick": time.clock_gettime_ns(time.CLOCK_BOOTTIME), "peer": bool(ip),
+          out.write(json.dumps({"tick": time.clock_gettime_ns(time.CLOCK_BOOTTIME), "peer": bool(ip), "nav_raw": nav.tick(ip),
                                 "silence_s": None if last_rx is None else round(now-last_rx, 3)}) + "\n")
           out.flush()
           renew_at = now + 1
@@ -97,12 +113,17 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None)
           sm.update(0)
           shadow.update(sm)
           driver.ingest(sm)
+          if now >= turn_at:
+            t = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            cs = sm["carState"] if sm.valid["carState"] and 0 <= t-sm.logMonoTime["carState"] <= 100_000_000 else None
+            out.write(json.dumps({"turn_ns": t, "nav_shadow": turns.sample(t, cs)}, separators=(",", ":")) + "\n")
+            turn_at = now + .09
           sample_at = now + .025
           if now >= no_radar_at:
             stamp = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
             out.write(json.dumps({"driver_ns": stamp, "driver": driver.snapshot(stamp), "pedal": pedal.at(stamp)}, separators=(",", ":")) + "\n")
             no_radar_at = now + .1
-        ready = select.select([diag, sock], [], [], .025)[0]
+        ready = select.select([diag, sock] + ([nav.sock] if nav.sock else []), [], [], .025)[0]
         if diag in ready:
           buf = diag.recv(4096)
           try:
@@ -127,6 +148,8 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None)
             except (KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError):
               row["shadow"] = {"status": "invalid_input"}
           out.write(json.dumps(row, separators=(",", ":")) + "\n")
+        if nav.sock in ready:
+          nav.drain(ip)
         if sock not in ready:
           continue
         try:
@@ -142,8 +165,12 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None)
         last_rx = time.monotonic()
         frames = decoder.batch(data, rx)
         shadow.chassis(rx, frames)
+        turns.chassis(rx, frames)
+        if map_limit is not None:
+          publish_map_limit(map_limit, frames)
         out.write(json.dumps({"rx_ns": rx, "frames": frames}, separators=(",", ":")) + "\n")
     finally:
+      nav.close()
       if out:
         out.close()
 
@@ -155,6 +182,7 @@ def main():
   sm = messaging.SubMaster(list(SERVICES))
   can_sock = messaging.sub_sock("can", conflate=False)
   params = Params()
+  map_limit = map_speed_limit.Writer()
   while True:
     route = params.get("CurrentRoute")
     if not route:
@@ -162,7 +190,7 @@ def main():
       continue
     try:
       record(route.decode() if isinstance(route, bytes) else route, sm=sm,
-             read_can=lambda: messaging.recv_one_or_none(can_sock))
+             read_can=lambda: messaging.recv_one_or_none(can_sock), map_limit=map_limit)
     except (OSError, ValueError):
       cloudlog.exception("P4 CH logger paused")
       time.sleep(5)

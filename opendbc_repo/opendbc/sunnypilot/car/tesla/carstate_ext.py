@@ -10,6 +10,7 @@ from opendbc.car import Bus, create_button_events, structs
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.tesla.values import DBC, CANBUS
+from opendbc.sunnypilot.car.tesla import map_speed_limit
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -21,6 +22,7 @@ class CarStateExt:
     self.CP_SP = CP_SP
 
     self.active_touch_points = 0
+    self.map_limit = map_speed_limit.Reader()
 
   def update(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser]) -> None:
     if self.CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS:
@@ -53,6 +55,11 @@ class CarStateExt:
         ret_sp.speedLimit = speed_limit * CV.KPH_TO_MS
       elif speed_units == "MPH":
         ret_sp.speedLimit = speed_limit * CV.MPH_TO_MS
+
+    # Prefer the navigation map limit relayed by the P4; fall back to the fused limit when it is missing or stale.
+    map_kph = self.map_limit.get()
+    if map_kph > 0.0:
+      ret_sp.speedLimit = map_kph * CV.KPH_TO_MS
 
   @staticmethod
   def get_parser(CP: structs.CarParams, CP_SP: structs.CarParamsSP) -> dict[StrEnum, CANParser]:
