@@ -15,6 +15,7 @@ from openpilot.system.hardware.p4_ch import Decoder
 from openpilot.system.hardware.p4_shadow import Shadow
 from openpilot.system.hardware.p4_signal_review import SignalReview
 from openpilot.system.hardware.p4_stop_history import StopHistory
+from openpilot.system.hardware.p4_tl_log import TrafficLog
 from openpilot.system.hardware.p4_observations import DriverProfile, Pedal
 from openpilot.system.hardware.p4_driver import DriverLog, SERVICES
 
@@ -80,6 +81,9 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
   turns = p4_nav.Turns()
   signals = SignalReview()
   stop_history = StopHistory()
+  traffic = TrafficLog()
+  if read_can is not None:
+    read_can = traffic.tap(read_can)
   turn_at = start
   sample_at = no_radar_at = start
   with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as diag:
@@ -121,6 +125,11 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
           sm.update(0)
           shadow.update(sm)
           driver.ingest(sm)
+          if read_can is not None:
+            cs_ok = sm.valid["carState"] and 0 <= time.monotonic_ns()-sm.logMonoTime["carState"] <= 150_000_000
+            motion = (sm.logMonoTime["carState"]*1e-9, sm["carState"].vEgo, sm["carState"].aEgo) if cs_ok else None
+            for row in traffic.step(motion):
+              out.write(json.dumps(row, separators=(",", ":")) + "\n")
           if now >= turn_at:
             t = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
             for event in signals.sample(sm, t):
@@ -189,6 +198,8 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
     finally:
       nav.close()
       if out:
+        for row in traffic.close():
+          out.write(json.dumps(row, separators=(",", ":")) + "\n")
         out.close()
 
 
