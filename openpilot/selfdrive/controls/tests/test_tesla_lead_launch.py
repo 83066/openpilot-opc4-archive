@@ -37,6 +37,73 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     ctrl._refresh_config = lambda: None
     return ctrl
 
+  def _relax(self, ctrl, **kw):
+    args = dict(v_ego=4.6, engaged=True, red_light_blocking=False, lead_present=True, d_rel=7.9, v_lead=5.5,
+                v_rel=0.9, mpc_a=0.59, mpc_should_stop=False, e2e_a=0.96, dt=0.05)
+    args.update(kw)
+    return ctrl.follow_relax(**args)
+
+  def test_follow_relax_lifts_mpc_while_lead_pulls_away(self):
+    # Route 000000d2 t=412: 17 km/h, lead 7.9 m ahead pulling away at +0.9 m/s; MPC held 0.59, model asked 0.96
+    ctrl = self._make_ctrl(2)
+    ctrl._level = 2
+    out = [self._relax(ctrl) for _ in range(20)]
+    self.assertTrue(all(on for on, _ in out))
+    accels = [a for _, a in out]
+    # Relaxed-gap law: 0.35 * (7.9 - (3.5 + 0.9 * 4.6)) + 0.6 * 0.9 = 0.631 -> a modest lift, never a tailgate
+    self.assertAlmostEqual(accels[-1], 0.35 * (7.9 - (3.5 + 0.9 * 4.6)) + 0.6 * 0.9, places=3)
+    self.assertGreater(accels[-1], 0.59)
+    self.assertLessEqual(accels[-1], 0.96)  # never above the model's own request
+    steps = [b - a for a, b in zip([0.59] + accels, accels, strict=False)]
+    self.assertLessEqual(max(steps), cfg_mod.LEAD_LAUNCH_PROFILES[2]["jerk"] * 0.05 + 1e-9)  # jerk-limited rise
+
+  def test_follow_relax_never_overrides_mpc_when_unsafe_or_not_pulling_away(self):
+    ctrl = self._make_ctrl(2)
+    ctrl._level = 2
+    for kw in (dict(v_rel=0.1),                        # lead not pulling away
+               dict(v_rel=-0.5),                       # closing in
+               dict(d_rel=3.5),                        # too close
+               dict(v_lead=0.5),                       # lead barely moving
+               dict(mpc_should_stop=True),
+               dict(red_light_blocking=True),
+               dict(engaged=False),
+               dict(lead_present=False),
+               dict(e2e_a=0.4),                        # model wants less than MPC
+               dict(v_ego=26 / 3.6),                   # above level-2 v_end
+               dict(a_lead=-1.0),                      # lead braking -> stop with it via MPC
+               dict(v_ego=6.5, d_rel=5.0, v_lead=7.0)):  # could not stop if the lead emergency-brakes
+      self.assertEqual(self._relax(ctrl, **kw), (False, 0.59), kw)
+    # Withdrawn immediately (not ramped) when the lead starts closing
+    for _ in range(20):
+      self._relax(ctrl)
+    self.assertEqual(self._relax(ctrl, v_rel=-0.3), (False, 0.59))
+    for _ in range(20):
+      self._relax(ctrl)
+    self.assertEqual(self._relax(ctrl, a_lead=-0.8), (False, 0.59))  # lead starts braking: withdrawn at once
+
+  def test_follow_relax_never_closer_than_relaxed_gap(self):
+    ctrl = self._make_ctrl(2)
+    ctrl._level = 2
+    # 17 km/h, 7.5 m behind (inside 3.5 m + 0.9 s = 7.75 m), lead barely opening: no lift beyond MPC
+    self.assertEqual(self._relax(ctrl, d_rel=7.0, v_rel=0.45, e2e_a=1.5), (False, 0.59))
+
+  def test_follow_relax_blocked_by_p4_front_obstacle(self):
+    ctrl = self._make_ctrl(2)
+    ctrl._level = 2
+    ctrl._p4_blocked = True
+    self.assertEqual(self._relax(ctrl), (False, 0.59))
+
+  def test_follow_relax_gap_follows_level(self):
+    lifts = []
+    for level in (0, 1, 2):
+      ctrl = self._make_ctrl(level)
+      ctrl._level = level
+      for _ in range(40):
+        on, a = self._relax(ctrl, d_rel=9.0, e2e_a=1.5)
+      lifts.append(a)
+    self.assertLess(lifts[0], lifts[1])
+    self.assertLess(lifts[1], lifts[2])
+
   def test_three_levels_confirm_speed_and_ramp_ordering(self):
     # 迅捷(2): triggers on frame 1 (0.05s) even when lead just started creeping (0.8 m/s, d=3.8m)
     swift = self._make_ctrl(2)

@@ -251,6 +251,25 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_a_target_e2e = max(output_a_target_e2e, a_lead_launch)
       output_should_stop_e2e = False
 
+    # Stop-and-go follow relax: while the lead clearly pulls away, let the model's accel through the lead MPC's
+    # long standoff (bounded by a relaxed city gap and a lead-emergency-brake stop check; see tesla_drive_assist).
+    relax_active, a_relax = self.lead_pullaway.follow_relax(
+      v_ego=v_ego,
+      engaged=engaged,
+      red_light_blocking=red_light_blocking,
+      lead_present=_lead_one.present,
+      d_rel=_lead_one.dRel,
+      v_lead=_lead_one.vLead,
+      v_rel=_lead_one.vRel,
+      mpc_a=output_a_target_mpc,
+      mpc_should_stop=output_should_stop_mpc,
+      e2e_a=float(model_action.desiredAcceleration),
+      dt=self.dt,
+      a_lead=_lead_one.aLeadK,
+    )
+    if relax_active:
+      output_a_target_mpc = a_relax
+
     _use_e2e = self.tesla_cem.should_use_e2e(
       v_ego=v_ego,
       curve_offset=curve_offset,

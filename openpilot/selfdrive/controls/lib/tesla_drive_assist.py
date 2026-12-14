@@ -716,6 +716,22 @@ LEAD_LAUNCH_MAX_DURATION_S = 6.0
 LEAD_LAUNCH_E2E_ABORT = -0.60
 LEAD_LAUNCH_MPC_MIN_A = 0.10
 LEAD_LAUNCH_TRIGGER_MAX_V = 3.5   # ~12.6 kph (standstill or slow crawl)
+# Stop-and-go follow relax: after a launch, the lead MPC holds ~0.6 m/s^2 until the gap reaches its
+# 6 m + 1.45 s standoff even while the lead pulls away (2026-12-14 route 000000d2: 2-4 s at 0.6 with the
+# model asking 0.8-1.5). While the lead is clearly opening the gap, let the model's accel through up to a
+# shorter city gap, and only if we could still stop behind a lead that brakes at -6 m/s^2 right now.
+LEAD_RELAX_MIN_VREL = 0.4         # lead pulling away at least this fast (m/s)
+LEAD_RELAX_MIN_VLEAD = 1.0        # lead actually driving (m/s)
+LEAD_RELAX_MIN_GAP = 4.0          # m
+LEAD_RELAX_STANDOFF = 3.5         # m at standstill
+LEAD_RELAX_TGAP = {0: 1.2, 1: 1.05, 2: 0.9}  # s, by lead_launch_level (MPC uses ~1.45 s + 6 m); never tailgate
+LEAD_RELAX_LEAD_BRAKING = -0.5    # lead decelerating harder than this -> hand straight back to MPC (stop with it)
+LEAD_RELAX_KP_GAP = 0.35          # (m/s^2)/m beyond the relaxed gap
+LEAD_RELAX_KP_VREL = 0.6          # (m/s^2)/(m/s) of opening speed
+LEAD_RELAX_EGO_BRAKE = 3.0        # we can always brake this hard (m/s^2)
+LEAD_RELAX_LEAD_BRAKE = 6.0       # worst-case lead emergency brake (m/s^2)
+LEAD_RELAX_REACTION_S = 0.5
+LEAD_RELAX_MARGIN_M = 2.0
 P4_RADAR_UDP_PORT = 19200
 P4_RADAR_STALE_S = 0.50           # ignore P4 UDP data older than 500 ms (graceful fallback if P4 offline)
 P4_RADAR_BLOCK_CM = 100           # < 1.0 m physical front bumper obstacle blocks launch assist
@@ -1087,11 +1103,15 @@ class LeadPullawayLaunchController:
     self._active = False
     self._elapsed_s = 0.0
     self._a_cmd = 0.0
+    self._level = load_config()["lead_launch_level"]
+    self._p4_blocked = False
+    self._relax_a = None
     self.p4_radar = p4_radar if p4_radar is not None else P4RadarUdpClient()
 
   def _refresh_config(self):
     if self._cfg_cnt % 20 == 0:
-      self._profile = LEAD_LAUNCH_PROFILES[load_config()["lead_launch_level"]]
+      self._level = load_config()["lead_launch_level"]
+      self._profile = LEAD_LAUNCH_PROFILES[self._level]
     self._cfg_cnt += 1
 
   def reset(self):
@@ -1107,6 +1127,7 @@ class LeadPullawayLaunchController:
     self._refresh_config()
     p = self._profile
     p4_front_blocked = self.p4_radar.poll_front_blocked(op_active=(engaged if op_active is None else op_active))
+    self._p4_blocked = p4_front_blocked
 
     if (not engaged or not sensors_valid or red_light_blocking or p4_front_blocked or not lead_present
         or mpc_should_stop or mpc_a < LEAD_LAUNCH_MPC_MIN_A
@@ -1137,3 +1158,31 @@ class LeadPullawayLaunchController:
 
     self._a_cmd = min(p["a_max"], self._a_cmd + p["jerk"] * dt)
     return True, self._a_cmd
+
+  def follow_relax(self, v_ego: float, engaged: bool, red_light_blocking: bool, lead_present: bool,
+                   d_rel: float, v_lead: float, v_rel: float, mpc_a: float, mpc_should_stop: bool,
+                   e2e_a: float, dt: float = DT_MDL, a_lead: float = 0.0) -> tuple[bool, float]:
+    """Call after update() in the same cycle. Returns (active, accel floor for the lead MPC candidate).
+
+    The result never exceeds the model's own request, the launch profile a_max, or the relaxed-gap law, and
+    it is withdrawn at once (back to MPC) when the lead stops pulling away or the stop check fails."""
+    p = self._profile
+    off = (not engaged or red_light_blocking or self._p4_blocked or not lead_present or mpc_should_stop
+           or v_ego >= p["v_end"] or v_rel < LEAD_RELAX_MIN_VREL or v_lead < LEAD_RELAX_MIN_VLEAD
+           or d_rel < LEAD_RELAX_MIN_GAP or e2e_a <= mpc_a or a_lead < LEAD_RELAX_LEAD_BRAKING)
+    if not off:
+      ego_stop = v_ego * LEAD_RELAX_REACTION_S + v_ego ** 2 / (2.0 * LEAD_RELAX_EGO_BRAKE)
+      lead_stop = v_lead ** 2 / (2.0 * LEAD_RELAX_LEAD_BRAKE)
+      off = ego_stop > d_rel + lead_stop - LEAD_RELAX_MARGIN_M
+    if off:
+      self._relax_a = None
+      return False, mpc_a
+
+    gap = LEAD_RELAX_STANDOFF + LEAD_RELAX_TGAP[self._level] * v_ego
+    target = min(LEAD_RELAX_KP_GAP * (d_rel - gap) + LEAD_RELAX_KP_VREL * v_rel, e2e_a, p["a_max"])
+    start = max(mpc_a, 0.0) if self._relax_a is None else self._relax_a
+    self._relax_a = min(target, start + p["jerk"] * dt)
+    if self._relax_a <= mpc_a:
+      self._relax_a = mpc_a
+      return False, mpc_a
+    return True, self._relax_a
