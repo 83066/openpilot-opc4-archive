@@ -6,6 +6,8 @@ import numpy as np
 from opendbc.car.interfaces import ACCEL_MAX
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.controls.lib.tesla_p4_lead import Reader as P4LeadReader
+from openpilot.selfdrive.controls.lib.tesla_tl_shadow import LIGHT_OFF, FlashDetector, required_stop_distance
 from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   CONFIG_PATH as CUSTOM_CONFIG_PATH,
   LAUNCH_PROFILES,
@@ -88,6 +90,20 @@ LAUNCH_A_MAX = 1.35             # m/s^2 brisk, linear pull-away (eliminates two-
 LAUNCH_JERK = 1.6               # m/s^3 responsive ramp
 LAUNCH_E2E_ABORT = -0.60        # model braking harder than this (pedestrian, crossing traffic) aborts assist
 
+# Ported from onemiless/openpilot dev-sp-chcan (MIT) traffic_control, re-implemented here; tesla_tl_shadow replays the
+# same logic on real 0x25D logs (tools/tesla_tl_replay.py).
+ACTUATOR_DELAY_S = 0.15         # brake request -> wheel decel: the planned stop starts after it (P0-3)
+DIST_DEAD_RECKON_MAX_S = 0.6    # 0x25D arrives at 2-4 Hz: subtract our travel since the frame, up to this age (P0-3)
+PRE_ARM_COAST_S = 2.0           # confirmed red within this travel time of braking onset: lift throttle first (P0-2)
+COAST_RELEASE_J = 1.0           # m/s^3 from the current positive accel down to the 0 m/s^2 coast
+QUEUE_GUARD_MIN_M = 5.0         # a queue owns the stop only while our stop target is beyond max(this, stop distance) (P1-1)
+QUEUE_LEAD_CONFIRM_S = 0.5      # lead present this long before it may own the stop
+QUEUE_LEAD_BRAKE = 2.0          # m/s^2 assumed for the lead's own stop when predicting where it ends
+LAUNCH_VETO_DX_M = 10.0         # a car this close ahead that has not moved holds back the green launch assist (P1-2)
+LAUNCH_VETO_MOVING_V = 0.5      # m/s: the car ahead counts as moving off above this
+FLASH_HOLD_S = 1.5              # a confirmed flashing green stays flashing this long after its last OFF edge (P0-4)
+A_FLASH_MAX_COMFORT = 2.0       # a flashing green is still green: stop for it only if this decel (with ramp) is enough
+
 
 def read_tlssc_enabled(param_path: str = TLSSC_PARAM_PATH) -> bool:
   try:
@@ -133,6 +149,10 @@ class TeslaTlsscController:
     self._ui_last_state = "IDLE"
     self._ui_last_chime = 0
     self._ui_last_pub = -10.0
+    self.session_id = 0           # P0-5: +1 per armed stop (red/stoppable yellow/flashing green); never reset
+    self.launch_session = 0       # session whose green started the launch assist
+    self.flash = FlashDetector()
+    self.p4_lead = P4LeadReader()
     self.reset()
 
   def reset(self) -> None:
@@ -151,6 +171,16 @@ class TeslaTlsscController:
     self.dark_s = 0.0
     self.dist_age = 0.0
     self.jump_s = 0.0
+    self.dist_ts = 0.0
+    self.queue_lead_s = 0.0
+    self.queue_owned = False
+    self.queue_handover = False
+    self.coasting = False
+    self.coast_accel = 0.0
+    self.flash_until = -10.0
+    self.last_frame_ts = 0.0
+    self.launch_vetoed = False
+    self.flash.reset()
     self._reset_launch()
 
   def _reset_launch(self) -> None:
@@ -172,6 +202,8 @@ class TeslaTlsscController:
     self.launch_from_signal = from_signal
     self.launch_rolling = rolling
     self.launch_armed = False
+    if from_signal:
+      self.launch_session = self.session_id
     self.launch_until = now + (ROLLING_GREEN_WINDOW_S if rolling else LAUNCH_WINDOW_S)
 
   def _publish_ui_state(self, now: float, should_stop: bool) -> None:
@@ -200,6 +232,7 @@ class TeslaTlsscController:
         "state": state,
         "dist": int(round(max(0.0, self.last_dist))),
         "chime_seq": self._ui_chime_seq,
+        "sid": self.session_id,
       }
       tmp = f"{self.ui_shm_path}.tmp"
       with open(tmp, "w", encoding="utf-8") as f:
@@ -233,6 +266,53 @@ class TeslaTlsscController:
     self.last_accel = 0.0
     self.dark_s = 0.0
     self.jump_s = 0.0
+    self.queue_owned = False
+    self.queue_handover = False
+    self.coasting = False
+
+  def _arm(self) -> None:
+    if not self.red_active:
+      self.session_id += 1
+    self.red_active = True
+
+  def _dist_now(self, v_ego: float, can_now: float) -> float:
+    """Stop-line distance moved to now by our travel since the frame it came from (bounded age)."""
+    age = min(max(can_now - self.dist_ts, 0.0), DIST_DEAD_RECKON_MAX_S) if self.dist_ts > 0.0 else 0.0
+    return max(self.last_dist - v_ego * age, 0.0)
+
+  def _set_dist(self, dist: float, ts: float) -> None:
+    self.last_dist, self.dist_ts = dist, ts
+
+  @staticmethod
+  def _lead(sm):
+    try:
+      lead = sm['radarState'].leadOne
+    except (KeyError, AttributeError):
+      return None
+    return lead if getattr(lead, 'present', False) else None
+
+  def _queue_owns_stop(self, sm, v_ego: float, a_ego: float, d_line: float) -> bool:
+    """P1-1: a confirmed lead that will itself be stopped before our stop target owns the motion; TLSSC steps back
+    while the target is still beyond our own comfortable stop distance, so the lead going away leaves room to stop."""
+    lead = self._lead(sm)
+    if lead is None or not lead.dRel > 0.0:
+      self.queue_lead_s = 0.0
+      return False
+    self.queue_lead_s += self.dt
+    target = d_line - STOP_BUFFER_M
+    lead_stop = lead.dRel + max(float(lead.vLead), 0.0) ** 2 / (2.0 * QUEUE_LEAD_BRAKE)
+    guard = max(QUEUE_GUARD_MIN_M, required_stop_distance(v_ego, a_ego, ACTUATOR_DELAY_S,
+                                                          -self.brake_profile["a_min"], self.brake_profile["j_comfort"]))
+    return self.queue_lead_s >= QUEUE_LEAD_CONFIRM_S and lead_stop <= target and target > guard
+
+  def _launch_blocked_by_lead(self, sm, v_ego: float) -> bool:
+    """P1-2: a car right ahead that has not moved yet holds back the green launch assist. The camera/radar lead
+    decides when it sees one; Tesla's 0x5D9 target (relayed by the P4, ~1 Hz) only covers when it sees none."""
+    lead = self._lead(sm)
+    if lead is not None:
+      return lead.dRel < LAUNCH_VETO_DX_M and lead.vLead < LAUNCH_VETO_MOVING_V
+    target = self.p4_lead.get()
+    return target is not None and target[0] < LAUNCH_VETO_DX_M and v_ego + target[1] < LAUNCH_VETO_MOVING_V
 
   def _refresh_enabled(self) -> bool:
     if not self.is_tesla:
@@ -281,6 +361,13 @@ class TeslaTlsscController:
     vl_now = int(data.get("vL", 0)) if data_ok else 0
     ctype_now = int(data.get("ctype", 0)) if data_ok else 0
     self.tl_red_visible = (ctype_now == CTYPE_TRAFFIC_LIGHT and vl_now == 1 and light_now == LIGHT_RED)
+    if data_ok and source_ts != self.last_frame_ts:
+      # P0-4: feed each new 0x25D frame once. GREEN/OFF alternation (OFF = explicit dark, not NONE) is a flashing green.
+      self.last_frame_ts = source_ts
+      if self.flash.observe(source_ts, light_now if ctype_now == CTYPE_TRAFFIC_LIGHT else LIGHT_NONE, 0):
+        self.flash_until = now + FLASH_HOLD_S
+      if light_now in (LIGHT_RED, LIGHT_YELLOW):
+        self.flash_until = -10.0
 
     if cs.gasPressed:
       # Driver explicitly overrides via accelerator -> release stop/latch immediately and hold off briefly.
@@ -358,9 +445,22 @@ class TeslaTlsscController:
       sm_state in (*SM_ACTIVE_STATES, SM_CONTINUING)
     )
     red_now = valid_tl_red_ctx and light == LIGHT_RED
+    # Yellow keeps the stop-biased constant-decel test: passing a ~3 s yellow from beyond this distance would cross on
+    # red (test_continuing_yellow_arms_fast_and_escalates_urgent_braking, real seg 16: 47 m at 50 km/h must stop).
     yellow_stop_dist = (v_ego ** 2) / (2.0 * A_YELLOW_MAX_COMFORT) + STOP_BUFFER_M
+    # P0-3/P0-4: a flashing green still leaves the rest of the flash plus the yellow, so carrying on is legal; stop only
+    # when the stop fits after the actuator delay and the jerk-limited ramp from the measured accel.
+    a_ego_now = float(getattr(cs, 'aEgo', 0.0))
+    flash_stop_dist = required_stop_distance(v_ego, a_ego_now, ACTUATOR_DELAY_S, A_FLASH_MAX_COMFORT,
+                                             self.brake_profile["j_urgent"]) + STOP_BUFFER_M
     yellow_now = valid_tl_red_ctx and light == LIGHT_YELLOW and (self.red_active or dist >= yellow_stop_dist)
-    green_now = (ctype == CTYPE_TRAFFIC_LIGHT and light == LIGHT_GREEN and (v_light == 1 or sm_state == SM_CONTINUING))
+    # A flashing green (China: green about to end) is never a go. Stop for it like a yellow when that is comfortable,
+    # otherwise carry on through; a car already held keeps its hold.
+    flashing = now < self.flash_until and ctype == CTYPE_TRAFFIC_LIGHT and light in (LIGHT_GREEN, LIGHT_OFF)
+    flash_ctx = flashing and v_light == 1 and dist_valid and sm_state in (*SM_ACTIVE_STATES, SM_CONTINUING)
+    yellow_now = yellow_now or (flash_ctx and (self.red_active or dist >= flash_stop_dist))
+    green_now = (ctype == CTYPE_TRAFFIC_LIGHT and light == LIGHT_GREEN and (v_light == 1 or sm_state == SM_CONTINUING)
+                 and not flashing)
 
     held = self.red_latched or self.braking
     continuing_now = (sm_state == SM_CONTINUING and light in (LIGHT_NONE, LIGHT_GREEN) and
@@ -378,6 +478,10 @@ class TeslaTlsscController:
       if continuing_release or self.green_confirm_s >= confirm_time:
         rolling_launch = held and LAUNCH_TRIGGER_MAX_V <= v_ego < LAUNCH_END_V
         standstill_launch = v_ego < LAUNCH_TRIGGER_MAX_V and (held or self.launch_armed)
+        self.launch_vetoed = standstill_launch and self._launch_blocked_by_lead(sm, v_ego)
+        if self.launch_vetoed:
+          # Keep the launch armed: it starts on this same green once the car ahead moves off.
+          standstill_launch, self.launch_armed = False, True
         if dist_valid and dist < LAUNCH_GREEN_MAX_DIST_M and (rolling_launch or standstill_launch):
           self._start_launch(now, from_signal=True, rolling=rolling_launch)
         self._clear_stop()
@@ -401,20 +505,20 @@ class TeslaTlsscController:
       if self.red_active and dist > self.last_dist + SAME_INTERSECTION_SLACK_M and self.jump_s < DIST_JUMP_ACCEPT_S:
         # Implausible jump away from an armed stop line: dead-reckon instead of easing off the brake
         self.jump_s += self.dt
-        self.last_dist = max(self.last_dist - v_ego * self.dt, 0.0)
+        self._set_dist(max(self._dist_now(v_ego, can_now) - v_ego * self.dt, 0.0), can_now)
       else:
         self.jump_s = 0.0
-        self.last_dist = dist
+        self._set_dist(dist, source_ts)
       confirm_needed = CONFIRM_YELLOW_S if yellow_now else CONFIRM_RED_S
       if self.red_confirm_s >= confirm_needed:
-        self.red_active = True
+        self._arm()
       if self.red_active and dist <= LATCH_DIST_M:
         self.red_latched = True
     elif self.red_latched:
       # Head-car overhead blindspot: 0x25D often switches from TL/RED to STOP/NONE below ~12m while dist keeps counting down
       if ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid:
         if dist <= LATCH_DIST_M + 5.0:
-          self.last_dist = dist
+          self._set_dist(dist, source_ts)
         elif dist > LATCH_DIST_M + 25.0 and v_ego > 2.0:
           # Clearly moved on to a distant next intersection
           self._clear_stop()
@@ -433,7 +537,7 @@ class TeslaTlsscController:
         # Colour dropped to NONE but the stop line is still tracked: keep the stop instead of releasing and
         # re-braking harder when red returns (2026-12-14: NONE at 35/24 m, red back at 16 m -> -2.6).
         self.dark_s += self.dt
-        self.last_dist = dist
+        self._set_dist(dist, source_ts)
         if dist <= LATCH_DIST_M:
           self.red_latched = True
       else:
@@ -450,13 +554,28 @@ class TeslaTlsscController:
       return ACCEL_MAX, False
 
     # 5. Smooth stopping acceleration profile targeting STOP_BUFFER_M before stop line
-    d_eff = max(self.last_dist - STOP_BUFFER_M, 0.0)
+    a_ego = float(getattr(cs, 'aEgo', 0.0))
+    d_line = self._dist_now(v_ego, can_now)
+    d_eff = max(d_line - STOP_BUFFER_M, 0.0)
 
     # Standstill / final hold at stop line
     if v_ego < 1.0 and d_eff <= 2.5:
       self.braking = True
+      self.coasting = False
       self.last_accel = A_TLSSC_HOLD
       return A_TLSSC_HOLD, True
+
+    # P1-1: a queue ahead that stops before our line owns the motion; MPC follows it. TLSSC stays armed (red_active)
+    # and takes over again from the current accel once the line is within our stop distance or the lead goes away.
+    was_owned = self.queue_owned
+    self.queue_owned = self._queue_owns_stop(sm, v_ego, a_ego, d_line)
+    if was_owned and not self.queue_owned:
+      # The car ahead left (turned off, changed lane) with the red still ahead: never speed up toward it again.
+      self.queue_handover = True
+    if self.queue_owned:
+      self.braking = False
+      self.coasting = False
+      return ACCEL_MAX, False
 
     # Stopped far before the stop line behind a traffic queue (>14m): release TLSSC braking hold so
     # ordinary MPC following can resume; TLSSC stays armed and re-engages
@@ -465,17 +584,32 @@ class TeslaTlsscController:
       self.braking = False
       return ACCEL_MAX, False
 
+    # P0-3: the command acts after the actuator delay, so plan the stop over the distance left after it.
     a_req = -(v_ego ** 2) / (2.0 * max(d_eff, 0.5))
     if v_ego < FINAL_SOFT_V and a_req < FINAL_SOFT_A:
       # Crawling inside the 2.5 m buffer: finish just before the line rather than a -2.8 last-second jerk.
-      dist_now = self.last_dist - v_ego * self.dist_age
-      a_req = max(a_req, -(v_ego ** 2) / (2.0 * max(dist_now - FINAL_LINE_BUFFER_M, 0.3)))
+      a_req = max(a_req, -(v_ego ** 2) / (2.0 * max(d_line - FINAL_LINE_BUFFER_M, 0.3)))
 
     if not self.braking:
-      if a_req > self.brake_profile["a_onset"] and self.last_dist > QUEUE_CREEP_REARM_DIST_M:
-        # Still far away for current speed -> cruise/follow normally until braking onset or <=12m
+      # P0-3: start when a jerk-limited onset brake from the measured accel, after the actuator delay, needs the
+      # remaining distance (a car still accelerating starts earlier), or by the old constant-decel test.
+      d_onset = required_stop_distance(v_ego, a_ego, ACTUATOR_DELAY_S, -self.brake_profile["a_onset"],
+                                       self.brake_profile["j_comfort"])
+      onset_due = (a_req <= self.brake_profile["a_onset"] or d_onset >= d_eff
+                   or self.last_dist <= QUEUE_CREEP_REARM_DIST_M)
+      if not onset_due:
+        if v_ego > 1.0 and (self.queue_handover or d_eff - d_onset < v_ego * PRE_ARM_COAST_S):
+          # P0-2: confirmed stop within 2 s of braking onset (or handed back by a queue): lift the throttle first
+          # (ease to 0, never brake here).
+          start = self.coast_accel if self.coasting else max(a_prev, 0.0)
+          self.coast_accel = max(0.0, min(start, ACCEL_MAX) - COAST_RELEASE_J * self.dt)
+          self.coasting = True
+          return self.coast_accel, False
+        self.coasting = False
         return ACCEL_MAX, False
       self.braking = True
+      self.coasting = False
+      self.queue_handover = False
       self.last_accel = min(a_prev, 0.0) if not reset_state else min(cs.aEgo, 0.0)
 
     urgent_escalate = a_req < self.brake_profile["a_min"]

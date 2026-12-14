@@ -1,0 +1,178 @@
+"""Closed-loop checks of the traffic-light items ported from onemiless dev-sp-chcan (pre-arm coast, stop distance,
+flashing green, stop sessions, queue ownership, 0x5D9 launch hold). Runs the controller in openpilot/tools/tesla_tl_sim.py
+against synthetic approaches and the recorded 0x25D windows."""
+import importlib.util
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[4]
+_spec = importlib.util.spec_from_file_location("tesla_tl_sim", ROOT / "openpilot/tools/tesla_tl_sim.py")
+sim = importlib.util.module_from_spec(_spec)
+sys.modules["tesla_tl_sim"] = sim  # dataclasses resolve annotations through sys.modules
+_spec.loader.exec_module(sim)
+TeslaTlsscController = sim.load_controller()
+SCENARIOS = sim.scenarios()
+
+from openpilot.selfdrive.controls.lib import tesla_p4_lead  # noqa: E402
+
+
+def run(name):
+  return sim.run(SCENARIOS[name], TeslaTlsscController, trace=True)
+
+
+def speeds(rows, t_from):
+  return [float(r.split("v=")[1].split()[0]) for r in rows if float(r.split()[0]) >= t_from]
+
+
+class TestStopProfile(unittest.TestCase):
+  def test_steady_red_stops_stop_near_the_target_without_hard_braking(self):
+    for name in ("red_50kph_from_130m", "red_30kph_from_100m", "red_accelerating_30kph", "d2_queue_red_far_green_jump"):
+      with self.subTest(name=name):
+        r = run(name)
+        self.assertFalse(r["crossed_red"])
+        self.assertGreaterEqual(r["stop_margin_m"], 2.0)
+        self.assertLessEqual(r["stop_margin_m"], 3.5)
+        self.assertGreater(r["min_a"], -2.0)
+
+  def test_pre_arm_coast_lifts_throttle_before_braking_and_never_brakes(self):
+    r = run("red_30kph_from_100m")
+    self.assertGreater(r["coast_s"], 1.5)
+    self.assertGreaterEqual(r["coast_min_cmd"], 0.0)
+    self.assertGreater(r["coast_start_m"], r["brake_start_m"])
+
+  def test_no_coast_when_braking_is_already_due(self):
+    self.assertEqual(run("red_50kph_from_130m")["coast_s"], 0.0)
+
+  def test_still_accelerating_starts_braking_earlier(self):
+    # The constant-decel onset alone (a_onset -0.75) gave 60.6 m here; with aEgo +1.0 and the delay it is ~66 m.
+    self.assertGreater(run("red_accelerating_30kph")["brake_start_m"], 64.0)
+
+  def test_recorded_red_at_line_is_unchanged(self):
+    r = run("d1_red_at_line_crossing")
+    self.assertGreater(r["min_a"], -1.6)
+
+
+class TestFlashingGreen(unittest.TestCase):
+  def test_stoppable_flashing_green_stops_gently_before_the_line(self):
+    r = run("flash_green_stoppable")
+    self.assertFalse(r["crossed_red"])
+    self.assertGreater(r["stop_margin_m"], 0.5)
+    self.assertGreater(r["min_a"], -2.1)
+
+  def test_flashing_green_too_close_carries_on_without_braking(self):
+    r = run("flash_green_too_close")
+    self.assertFalse(r["crossed_red"])
+    self.assertGreater(r["min_a"], -0.05)
+
+  def test_single_off_frames_seen_in_real_drives_are_not_a_flash(self):
+    # Real drives: OFF only as single frames inside RED while stopped, or at a GREEN -> RED changeover.
+    ctl, sm = make_controller()
+    t = 100.0
+    for light, n in ((sim.GREEN, 20), (sim.OFF, 5), (sim.RED, 10), (sim.OFF, 5), (sim.RED, 10)):
+      for _ in range(n):
+        t += 0.05
+        ctl.update(sm, 5.0, 0.0, False, now=t, tlssc_data=frame(t, light, 60.0))
+        self.assertLess(ctl.flash_until, t)
+    self.assertEqual(ctl.session_id, 1)
+
+
+class TestSessions(unittest.TestCase):
+  def test_each_stop_gets_its_own_session_id(self):
+    ctl, sm = make_controller()
+    t = hold_at_red(ctl, sm)
+    self.assertEqual(ctl.session_id, 1)
+    for _ in range(10):  # green releases the stop
+      t += 0.05
+      ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=frame(t, sim.GREEN, 3.0))
+    self.assertFalse(ctl.red_active)
+    self.assertEqual(ctl.launch_session, 1)
+    hold_at_red(ctl, sm, t)
+    self.assertEqual(ctl.session_id, 2)
+
+  def test_dropout_inside_one_stop_keeps_the_session(self):
+    ctl, sm = make_controller()
+    t = hold_at_red(ctl, sm)
+    for light in (sim.NONE, sim.OFF, sim.RED):
+      for _ in range(5):
+        t += 0.05
+        ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=frame(t, light, 3.0))
+    self.assertEqual(ctl.session_id, 1)
+
+
+class TestQueue(unittest.TestCase):
+  def test_a_stopping_queue_owns_the_stop(self):
+    r = run("queue_behind_lead")
+    self.assertGreater(r["queue_owned_s"], 20.0)
+    self.assertGreater(r["gap_min_m"], 3.0)
+
+  def test_lead_turning_away_hands_back_without_speeding_up_toward_the_red(self):
+    r = run("queue_lead_turns_away")
+    v = speeds(r["rows"], 5.0)
+    self.assertLessEqual(max(v), v[0] + 0.5)  # km/h: coast, never accelerate toward the red
+    self.assertFalse(r["crossed_red"])
+    self.assertGreaterEqual(r["stop_margin_m"], 1.5)
+    self.assertLessEqual(r["stop_margin_m"], 3.5)
+
+
+class TestLaunchHold(unittest.TestCase):
+  def test_green_with_nobody_ahead_launches_at_once(self):
+    self.assertLessEqual(run("green_no_lead")["launch_t"], 0.35)
+
+  def test_green_waits_for_the_car_ahead_to_move(self):
+    r = run("green_lead_moves_late")  # the car ahead moves off 1.5 s after green
+    self.assertGreaterEqual(r["launch_t"], 1.5)
+    self.assertLessEqual(r["launch_t"], 2.2)
+
+  def test_0x5d9_covers_a_car_the_camera_does_not_report(self):
+    r = run("green_lead_moves_late_5d9_only")  # 1 Hz relay: up to ~1 s later than the camera
+    self.assertGreaterEqual(r["launch_t"], 1.5)
+    self.assertLessEqual(r["launch_t"], 2.8)
+
+
+class TestP4LeadRelay(unittest.TestCase):
+  def test_round_trip_staleness_and_no_target(self):
+    with tempfile.TemporaryDirectory() as d:
+      path = os.path.join(d, "lead")
+      w, r = tesla_p4_lead.Writer(path), tesla_p4_lead.Reader(path, poll_ns=0)
+      w.observe([{"id": "0x5d9", "mux": 3, "hex": "00"},
+                 {"id": "0x5d9", "mux": 4, "values": {"leadTargetDx": 3.875, "leadTargetVxRel": 0.0}}], 1_000)
+      self.assertEqual(r.get(1_000 + 1_000_000_000), (3.875, 0.0))
+      self.assertIsNone(r.get(1_000 + tesla_p4_lead.MAX_AGE_NS + 1))
+      t = 5_000_000_000
+      w.observe([{"id": "0x5d9", "mux": 4, "values": {"leadTargetDx": 0.0, "leadTargetVxRel": 0.0}}], t)
+      self.assertIsNone(r.get(t))
+      w.observe([{"id": "0x5d9", "mux": 4, "values": {"leadTargetDx": 7.9, "leadTargetVxRel": 0.8}}], t + 1)
+      self.assertEqual(r.get(t + 2), (7.9, 0.8))
+      w.clear()
+      self.assertIsNone(r.get(t + 3))
+
+
+def make_controller():
+  ctl = TeslaTlsscController(dt=0.05)
+  ctl._refresh_enabled = lambda: True
+  ctl._publish_ui_state = lambda *a, **k: None
+  ctl.p4_lead = SimpleNamespace(get=lambda now_ns=None: None)
+  sm = {"carState": SimpleNamespace(gasPressed=False, brakePressed=False, aEgo=0.0),
+        "selfdriveState": SimpleNamespace(enabled=True), "controlsState": SimpleNamespace(forceDecel=False),
+        "radarState": SimpleNamespace(leadOne=SimpleNamespace(present=False, dRel=0.0, vLead=0.0))}
+  return ctl, sm
+
+
+def frame(t, light, dist, quantum=0.25):
+  return {"ts": round(int(t / quantum) * quantum, 3), "sm": 5, "ctype": 3, "dist": dist, "light": light, "vL": 1}
+
+
+def hold_at_red(ctl, sm, t=100.0):
+  for _ in range(10):
+    t += 0.05
+    accel, stop = ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=frame(t, sim.RED, 3.0))
+  assert stop and ctl.red_active
+  return t
+
+
+if __name__ == "__main__":
+  unittest.main()
