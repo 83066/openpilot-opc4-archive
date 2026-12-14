@@ -25,8 +25,10 @@ APPROACH_V = [1.5, 1.75, 1.45, 1.05, 0.85, 0.65]  # m/s^2
 # command with no lead by shortfall at 12-38 m/s: 0.32 m/s^2 1 m/s under, 0.40 at 2.2, 0.48 at 4,
 # 0.5-0.7 at 7. In town it is brisker, as stock is, so pulling away from a stop is not held to the
 # highway's pace.
-APPROACH_JERK_BP = [8., 14.]  # m/s
-APPROACH_JERK_V = [0.1, 0.035]  # m/s^3
+APPROACH_JERK_BP = [8., 14., 19.]  # m/s
+# Town doubled from [0.1, 0.035] (2026-12-15, 000000d8): after a scroll-up the lift held 0.45-0.6 m/s^2 and
+# 45 -> 70 kph took 25+ s. Now about 1.0 m/s^2 a long way under the target; highway (19 m/s, 68 kph, on) unchanged.
+APPROACH_JERK_V = [0.2, 0.08, 0.035]  # m/s^3
 # The ceiling is Standard; the others move it by sunnypilot's accel boost step as of #2089
 # (docs/zoompilot/e2e-set-speed.md).
 APPROACH_PERSONALITY_OFFSET = {

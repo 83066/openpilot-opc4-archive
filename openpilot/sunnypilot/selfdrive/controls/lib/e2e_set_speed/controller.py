@@ -72,7 +72,7 @@ LEAD_TTC_BP = [15., 25.]  # s
 # coming back, the floor (a lead pulling away, a higher set speed). Stock ACC builds at 0.08 m/s^3
 # (median rising jerk, the CX-5's MRCC) to 0.6 (its limit). Faster only as the model's own
 # acceleration rises: that is never held back. docs/zoompilot/e2e-set-speed.md, "Rise".
-RISE_JERK = 0.2  # m/s^3
+RISE_JERK = 0.4  # m/s^3 (was 0.2: a scroll-up took 2-3 s just to build the lift)
 # The slowest the lift eases off, e.g. on a lane change or a bend.
 LIFT_FALL = 2.4  # m/s^3
 
