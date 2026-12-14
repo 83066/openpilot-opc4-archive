@@ -54,16 +54,17 @@ def open_segment(root, route, stamp):
   return (root / f"ch-{route}-{stamp}.jsonl").open("x", encoding="utf-8")
 
 
-def publish_map_limit(writer, frames):
-  for f in frames:
-    if f.get("id") == "0x2f8" and "values" in f:
-      try:
-        writer.update(map_speed_limit.limit_kph(f["values"]))
-      except OSError:
-        pass
+def publish_map_limit(writer, frames, now_ns=None):
+  try:
+    writer.observe(frames, map_speed_limit.clock_ns() if now_ns is None else now_ns)
+  except OSError:
+    # Reader expires the last published limit independently.
+    pass
 
 
 def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None, map_limit=None):
+  if map_limit is not None:
+    publish_map_limit(map_limit, [{"boot": None}])
   start = time.monotonic()
   rotate = renew_at = start
   out = ip = last_rx = None
@@ -98,6 +99,8 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
             ip, last_rx, decoder = addr, None, Decoder()
             shadow.reset_ch()
             turns = p4_nav.Turns()
+            if map_limit is not None:
+              publish_map_limit(map_limit, [{"boot": None}])
           if ip:
             try:
               renew(sock, ip)
@@ -162,12 +165,15 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
         if last_rx is not None and now - last_rx >= 3:
           decoder = Decoder()
           shadow.reset_ch()
+          turns = p4_nav.Turns()
+          if map_limit is not None:
+            publish_map_limit(map_limit, [{"boot": None}])
         last_rx = time.monotonic()
         frames = decoder.batch(data, rx)
         shadow.chassis(rx, frames)
         turns.chassis(rx, frames)
         if map_limit is not None:
-          publish_map_limit(map_limit, frames)
+          publish_map_limit(map_limit, frames, rx)
         out.write(json.dumps({"rx_ns": rx, "frames": frames}, separators=(",", ":")) + "\n")
     finally:
       nav.close()

@@ -63,7 +63,7 @@ MESSAGES: dict[int | tuple[int, int], Message] = {
   )),
   GPS_MOTION_ADDRESS: Message("UI_gpsVehicleSpeed", None, 1500 * MS, (
     S("UI_gpsHDOP", 0, 8, 0.1), S("UI_gpsVehicleHeading", 8, 16, 0.0078125), S("UI_gpsVehicleSpeed", 24, 16, 0.00390625),
-    S("UI_gpsNmeaMIA", 53, 2), S("UI_mapSpeedLimitUnits", 46, 1), S("UI_mppSpeedLimit", 48, 5, 5),  # 1 = KPH; raw 31 = SNA
+    S("UI_gpsNmeaMIA", 53, 1), S("UI_mapSpeedLimitUnits", 46, 1), S("UI_mppSpeedLimit", 48, 5, 5),  # 1 = KPH; raw 31 = SNA
   )),
   LANES_ADDRESS: Message("DAS_lanes", 100 * MS, CH_FRESH_NS, (  # 10 Hz
     S("DAS_leftLaneExists", 0, 1), S("DAS_rightLaneExists", 1, 1), S("DAS_virtualLaneWidth", 4, 4, 0.3125, 2.0),
@@ -155,6 +155,8 @@ class Decoder:
       if rx_ns - stamp > msg.fresh_ns:
         row["error"] = "stale"
         continue
+      if addr in (ROAD_ADDRESS, GPS_MOTION_ADDRESS):
+        row["stamp_ns"] = stamp
       frame = decode(key, data, stamp)
       if msg.counter:
         count = frame.raw[msg.counter]

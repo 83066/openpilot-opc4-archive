@@ -11,6 +11,7 @@ Includes:
    (City <65 kph -> crisp, Highway >=75 kph -> smooth; never switches mid-maneuver)
 """
 import json
+import math
 import os
 import socket
 import time
@@ -1084,6 +1085,12 @@ class P4RadarUdpClient:
     return want
 
 
+def launch_inputs_valid(sm, now_ns: int) -> bool:
+  services = ['radarState', 'modelV2', 'carState', 'controlsState', 'selfdriveState', 'carControl']
+  return (sm.all_checks(services) and sm['carState'].canValid and not sm['radarState'].leadTwo.present
+          and all(0 < sm.logMonoTime[k] <= now_ns <= sm.logMonoTime[k] + 150_000_000 for k in services))
+
+
 class LeadPullawayLaunchController:
   """Eliminates E2E standstill hesitation in stop-and-go traffic when the lead vehicle pulls away.
 
@@ -1093,19 +1100,15 @@ class LeadPullawayLaunchController:
   - Hard-blocked if MPC requests stop or acceleration < 0.10 m/s^2 (MPC always owns collision avoidance).
   - Hard-aborted immediately if E2E commands emergency braking (<= -0.60 m/s^2, e.g. crossing pedestrian).
   - Hard-blocked if P4-CAN UDP 0x20E physical front radar detects an obstacle <= 100 cm (fails open if P4 offline).
-  - Output only lifts the E2E floor; final planner accel still takes min(MPC, cruise, TLSSC, E2E).
+  - update() lifts the E2E floor. follow_relax() requires a confirmed start from rest and a single lead.
   """
 
   def __init__(self, p4_radar: P4RadarUdpClient | None = None):
-    self._profile = LEAD_LAUNCH_PROFILES[load_config()["lead_launch_level"]]
-    self._cfg_cnt = 0
-    self._confirm_s = 0.0
-    self._active = False
-    self._elapsed_s = 0.0
-    self._a_cmd = 0.0
     self._level = load_config()["lead_launch_level"]
+    self._profile = LEAD_LAUNCH_PROFILES[self._level]
+    self._cfg_cnt = 0
     self._p4_blocked = False
-    self._relax_a = None
+    self.reset()
     self.p4_radar = p4_radar if p4_radar is not None else P4RadarUdpClient()
 
   def _refresh_config(self):
@@ -1115,6 +1118,9 @@ class LeadPullawayLaunchController:
     self._cfg_cnt += 1
 
   def reset(self):
+    self._relax_a = None
+    self._from_stop = False
+    self._track = None
     self._confirm_s = 0.0
     self._active = False
     self._elapsed_s = 0.0
@@ -1123,23 +1129,33 @@ class LeadPullawayLaunchController:
   def update(self, v_ego: float, engaged: bool, sensors_valid: bool, red_light_blocking: bool,
              lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
              mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL,
-             op_active: bool | None = None) -> tuple[bool, float]:
+             op_active: bool | None = None, track_id: int = -1) -> tuple[bool, float]:
     self._refresh_config()
     p = self._profile
     p4_front_blocked = self.p4_radar.poll_front_blocked(op_active=(engaged if op_active is None else op_active))
     self._p4_blocked = p4_front_blocked
 
-    if (not engaged or not sensors_valid or red_light_blocking or p4_front_blocked or not lead_present
+    # Vision-only leads have no stable radar ID. Reject implausible range or velocity steps too.
+    if self._track is not None:
+      prev_id, prev_gap, prev_rel = self._track
+      if (track_id != prev_id or abs(d_rel - prev_gap - prev_rel * dt) > 1.0 or abs(v_rel - prev_rel) > 2.0):
+        self.reset()
+        return False, 0.0
+    if (not all(map(math.isfinite, (v_ego, d_rel, v_lead, v_rel, mpc_a, e2e_a, dt))) or not 0 < dt <= 0.15
+        or not engaged or not sensors_valid or red_light_blocking or p4_front_blocked or not lead_present
         or mpc_should_stop or mpc_a < LEAD_LAUNCH_MPC_MIN_A
         or e2e_a <= LEAD_LAUNCH_E2E_ABORT or v_ego >= p["v_end"]):
       self.reset()
       return False, 0.0
 
+    self._track = (track_id, d_rel, v_rel)
     if not self._active:
       if (v_ego <= LEAD_LAUNCH_TRIGGER_MAX_V
           and v_lead >= p["v_lead_min"]
           and v_rel >= p["v_rel_min"]
           and d_rel >= p["d_rel_min"]):
+        if not self._confirm_s:
+          self._from_stop = 0 <= v_ego < 0.3
         self._confirm_s += dt
         if self._confirm_s >= p["confirm_s"]:
           self._active = True
@@ -1161,13 +1177,16 @@ class LeadPullawayLaunchController:
 
   def follow_relax(self, v_ego: float, engaged: bool, red_light_blocking: bool, lead_present: bool,
                    d_rel: float, v_lead: float, v_rel: float, mpc_a: float, mpc_should_stop: bool,
-                   e2e_a: float, dt: float = DT_MDL, a_lead: float = 0.0) -> tuple[bool, float]:
+                   e2e_a: float, dt: float = DT_MDL, a_lead: float = 0.0, *, single_lead_valid: bool = False) -> tuple[bool, float]:
     """Call after update() in the same cycle. Returns (active, accel floor for the lead MPC candidate).
 
     The result never exceeds the model's own request, the launch profile a_max, or the relaxed-gap law, and
     it is withdrawn at once (back to MPC) when the lead stops pulling away or the stop check fails."""
     p = self._profile
-    off = (not engaged or red_light_blocking or self._p4_blocked or not lead_present or mpc_should_stop
+    off = (not self._active or not self._from_stop or not single_lead_valid
+           or not all(map(math.isfinite, (v_ego, d_rel, v_lead, v_rel, mpc_a, e2e_a, a_lead, dt)))
+           or not 0 < dt <= 0.15 or mpc_a < LEAD_LAUNCH_MPC_MIN_A
+           or not engaged or red_light_blocking or self._p4_blocked or not lead_present or mpc_should_stop
            or v_ego >= p["v_end"] or v_rel < LEAD_RELAX_MIN_VREL or v_lead < LEAD_RELAX_MIN_VLEAD
            or d_rel < LEAD_RELAX_MIN_GAP or e2e_a <= mpc_a or a_lead < LEAD_RELAX_LEAD_BRAKING)
     if not off:
@@ -1180,7 +1199,7 @@ class LeadPullawayLaunchController:
 
     gap = LEAD_RELAX_STANDOFF + LEAD_RELAX_TGAP[self._level] * v_ego
     target = min(LEAD_RELAX_KP_GAP * (d_rel - gap) + LEAD_RELAX_KP_VREL * v_rel, e2e_a, p["a_max"])
-    start = max(mpc_a, 0.0) if self._relax_a is None else self._relax_a
+    start = mpc_a if self._relax_a is None else self._relax_a
     self._relax_a = min(target, start + p["jerk"] * dt)
     if self._relax_a <= mpc_a:
       self._relax_a = mpc_a

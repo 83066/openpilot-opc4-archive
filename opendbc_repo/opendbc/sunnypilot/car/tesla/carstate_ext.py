@@ -56,10 +56,10 @@ class CarStateExt:
       elif speed_units == "MPH":
         ret_sp.speedLimit = speed_limit * CV.MPH_TO_MS
 
-    # Prefer the navigation map limit relayed by the P4; fall back to the fused limit when it is missing or stale.
+    # Only a matched, confirmed map observation may tighten the fused cap.
     map_kph = self.map_limit.get()
     if map_kph > 0.0:
-      ret_sp.speedLimit = map_kph * CV.KPH_TO_MS
+      ret_sp.speedLimit = map_speed_limit.select_kph(ret_sp.speedLimit * CV.MS_TO_KPH, map_kph) * CV.KPH_TO_MS
 
   @staticmethod
   def get_parser(CP: structs.CarParams, CP_SP: structs.CarParamsSP) -> dict[StrEnum, CANParser]:

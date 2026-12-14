@@ -62,9 +62,6 @@ FINAL_SOFT_A = -1.5             # only when the buffer target would need harder 
 FINAL_LINE_BUFFER_M = 1.2       # finish this far before the (dead-reckoned) stop line
 DARK_HOLD_S = 3.0               # keep braking while Tesla drops the colour (NONE) but still tracks the same intersection
 SAME_INTERSECTION_SLACK_M = 8.0 # stop-line distance may jitter up this much and still be the same intersection
-A_ARM_MAX = 4.0                 # a new red that needs harder than this to stop before the line is proceeded through
-PASSING_CLEAR_DIST_M = 30.0     # ...and red is ignored until the next intersection appears beyond this distance
-PASSING_CLEAR_V = 2.0           # ...or the car has nearly stopped
 DIST_JUMP_ACCEPT_S = 1.0        # single-frame stop-line jumps away (74 -> 118 m, 11 -> 84 m) are ignored this long
 
 # Highway / closed-access suppression thresholds
@@ -151,7 +148,6 @@ class TeslaTlsscController:
     self.highway_confirm_s = 0.0
     self.highway_hold_until = -10.0
     self.highway_suppressed = False
-    self.passing = False
     self.dark_s = 0.0
     self.dist_age = 0.0
     self.jump_s = 0.0
@@ -392,15 +388,12 @@ class TeslaTlsscController:
       self.green_confirm_s = 0.0
 
     # 4. Red / stoppable yellow confirmation + near-line blindspot latch
-    if self.passing and ((dist_valid and dist > PASSING_CLEAR_DIST_M) or v_ego < PASSING_CLEAR_V):
-      self.passing = False
-    if (red_now or yellow_now) and not (self.red_active or self.red_latched):
-      # Red that appears at/after the stop line (Tesla often shows the next or crossing light once dist hits 0):
-      # stopping before the line is no longer possible, so do not slam the brakes in the intersection.
-      if self.passing or (v_ego ** 2) / (2.0 * A_ARM_MAX) > dist:
-        self.passing = True
-        self.red_confirm_s = 0.0
-        return ACCEL_MAX, False
+    # A continuing intersection can report a crossing light at the line. Discard only that
+    # observation. A corrected distance or a stopping state must be evaluated immediately.
+    if (red_now and not held and not self.red_active and sm_state == SM_CONTINUING
+        and v_ego > 2.0 and dist <= 1.0):
+      self.red_confirm_s = 0.0
+      return ACCEL_MAX, False
     if red_now or yellow_now:
       self.red_confirm_s += self.dt
       self.lost_s = 0.0
@@ -466,7 +459,7 @@ class TeslaTlsscController:
       return A_TLSSC_HOLD, True
 
     # Stopped far before the stop line behind a traffic queue (>14m): release TLSSC braking hold so
-    # MPC + lead-pullaway assist can creep forward with the queue; TLSSC stays armed and re-engages
+    # ordinary MPC following can resume; TLSSC stays armed and re-engages
     # automatically once speed/distance reaches the braking curve or <= 12m before the stop line.
     if self.braking and v_ego < 0.5 and self.last_dist > QUEUE_CREEP_RELEASE_DIST_M:
       self.braking = False

@@ -27,26 +27,33 @@ except ImportError:
   sys.modules["openpilot.common.realtime"] = rt_mod
 
 from openpilot.selfdrive.controls.lib import tesla_custom_config as cfg_mod
-from openpilot.selfdrive.controls.lib.tesla_drive_assist import LeadPullawayLaunchController, P4RadarUdpClient
+from openpilot.selfdrive.controls.lib.tesla_drive_assist import LeadPullawayLaunchController, P4RadarUdpClient, launch_inputs_valid
 
 
 class TestLeadPullawayLaunch(unittest.TestCase):
   def _make_ctrl(self, level: int) -> LeadPullawayLaunchController:
     ctrl = LeadPullawayLaunchController(p4_radar=P4RadarUdpClient(enabled=False))
+    ctrl._level = level
     ctrl._profile = cfg_mod.LEAD_LAUNCH_PROFILES[level]
     ctrl._refresh_config = lambda: None
     return ctrl
 
+  def _started(self, level):
+    ctrl = self._make_ctrl(level)
+    for _ in range(7):
+      active, _ = ctrl.update(0, True, True, False, True, 7.9, 1.8, 1.8, .59, False, .96)
+    self.assertTrue(active)
+    return ctrl
+
   def _relax(self, ctrl, **kw):
     args = dict(v_ego=4.6, engaged=True, red_light_blocking=False, lead_present=True, d_rel=7.9, v_lead=5.5,
-                v_rel=0.9, mpc_a=0.59, mpc_should_stop=False, e2e_a=0.96, dt=0.05)
+                v_rel=0.9, mpc_a=0.59, mpc_should_stop=False, e2e_a=0.96, dt=0.05, single_lead_valid=True)
     args.update(kw)
     return ctrl.follow_relax(**args)
 
   def test_follow_relax_lifts_mpc_while_lead_pulls_away(self):
     # Route 000000d2 t=412: 17 km/h, lead 7.9 m ahead pulling away at +0.9 m/s; MPC held 0.59, model asked 0.96
-    ctrl = self._make_ctrl(2)
-    ctrl._level = 2
+    ctrl = self._started(2)
     out = [self._relax(ctrl) for _ in range(20)]
     self.assertTrue(all(on for on, _ in out))
     accels = [a for _, a in out]
@@ -58,8 +65,7 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     self.assertLessEqual(max(steps), cfg_mod.LEAD_LAUNCH_PROFILES[2]["jerk"] * 0.05 + 1e-9)  # jerk-limited rise
 
   def test_follow_relax_never_overrides_mpc_when_unsafe_or_not_pulling_away(self):
-    ctrl = self._make_ctrl(2)
-    ctrl._level = 2
+    ctrl = self._started(2)
     for kw in (dict(v_rel=0.1),                        # lead not pulling away
                dict(v_rel=-0.5),                       # closing in
                dict(d_rel=3.5),                        # too close
@@ -82,27 +88,61 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     self.assertEqual(self._relax(ctrl, a_lead=-0.8), (False, 0.59))  # lead starts braking: withdrawn at once
 
   def test_follow_relax_never_closer_than_relaxed_gap(self):
-    ctrl = self._make_ctrl(2)
-    ctrl._level = 2
+    ctrl = self._started(2)
     # 17 km/h, 7.5 m behind (inside 3.5 m + 0.9 s = 7.75 m), lead barely opening: no lift beyond MPC
     self.assertEqual(self._relax(ctrl, d_rel=7.0, v_rel=0.45, e2e_a=1.5), (False, 0.59))
 
   def test_follow_relax_blocked_by_p4_front_obstacle(self):
-    ctrl = self._make_ctrl(2)
-    ctrl._level = 2
+    ctrl = self._started(2)
     ctrl._p4_blocked = True
     self.assertEqual(self._relax(ctrl), (False, 0.59))
 
   def test_follow_relax_gap_follows_level(self):
     lifts = []
     for level in (0, 1, 2):
-      ctrl = self._make_ctrl(level)
-      ctrl._level = level
+      ctrl = self._started(level)
       for _ in range(40):
-        on, a = self._relax(ctrl, d_rel=9.0, e2e_a=1.5)
+        on, a = self._relax(ctrl, v_ego=4.0, d_rel=8.3, e2e_a=1.5)
       lifts.append(a)
     self.assertLess(lifts[0], lifts[1])
     self.assertLess(lifts[1], lifts[2])
+
+  def test_relax_requires_fresh_inputs_and_single_target(self):
+    sm = unittest.mock.MagicMock()
+    sm.all_checks.return_value = True
+    sm.__getitem__.return_value.canValid = True
+    sm.__getitem__.return_value.leadTwo.present = False
+    sm.logMonoTime = {k: 1_000_000_000 for k in ('carState', 'modelV2', 'radarState', 'carControl', 'controlsState', 'selfdriveState')}
+    self.assertTrue(launch_inputs_valid(sm, 1_050_000_000))
+    sm.__getitem__.return_value.leadTwo.present = True
+    self.assertFalse(launch_inputs_valid(sm, 1_050_000_000))
+    sm.__getitem__.return_value.leadTwo.present = False
+    sm.logMonoTime["radarState"] -= 110_000_000
+    self.assertFalse(launch_inputs_valid(sm, 1_050_000_000))
+    sm.all_checks.return_value = False
+    self.assertFalse(launch_inputs_valid(sm, 1_000_000_000))
+    c = self._started(2)
+    self.assertEqual(self._relax(c, single_lead_valid=False), (False, .59))
+    for a in (-1.2, 0., .09):
+      self.assertEqual(self._relax(c, mpc_a=a), (False, a))
+    self.assertTrue(self._relax(c)[0])
+    self.assertFalse(c.update(4.6, True, False, False, True, 7.9, 5.5, .9, .59, False, .96)[0])
+    self.assertIsNone(c._relax_a)
+    self.assertEqual(self._relax(c), (False, .59))
+
+  def test_relax_only_during_same_standing_launch(self):
+    c = self._make_ctrl(2)
+    self.assertFalse(self._relax(c)[0])
+    c.update(2, True, True, False, True, 7.9, 3, 1, .59, False, .96)
+    self.assertFalse(self._relax(c)[0])
+    for gap, track in ((7.9, 42), (4.5, -1)):
+      c = self._started(2)
+      self.assertFalse(c.update(1, True, True, False, True, gap, 2, 1, .59, False, .96, track_id=track)[0])
+      self.assertFalse(self._relax(c)[0])
+    c = self._started(2)
+    for _ in range(122):
+      c.update(4.6, True, True, False, True, 7.9, 5.5, .9, .59, False, .96)
+    self.assertFalse(self._relax(c)[0])
 
   def test_three_levels_confirm_speed_and_ramp_ordering(self):
     # 迅捷(2): triggers on frame 1 (0.05s) even when lead just started creeping (0.8 m/s, d=3.8m)

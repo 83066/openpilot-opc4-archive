@@ -302,6 +302,16 @@ class TestTrafficLightCAN(unittest.TestCase):
       controller.update(sm, v, 0.0, False, now=now, tlssc_data={**data, "ts": now, "sm": 2, "dist": 80.0})
     self.assertTrue(controller.red_active)
 
+  def test_spurious_zero_distance_does_not_mask_corrected_near_red(self):
+    for state in (2, 6):
+      controller, sm, data = self.make_planner()
+      for tick in range(22):
+        now = 100.0 + tick * .05
+        dist = 0.0 if tick == 0 else 20.0 - tick * .4
+        a, _ = controller.update(sm, 8., 0., False, now=now, tlssc_data={**data, "ts": now, "sm": state, "dist": dist})
+      self.assertTrue(controller.red_active and controller.red_latched)
+      self.assertLess(a, 0)
+
   def test_reachable_late_red_still_stops(self):
     # Route 000000d1 t=60: red first at 23 m @ 40 km/h needs ~-3.3 m/s^2 -> still stop (do not run the red)
     controller, sm, data = self.make_planner()

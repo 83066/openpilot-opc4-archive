@@ -1,5 +1,6 @@
 import io
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -25,7 +26,8 @@ class TestNav(unittest.TestCase):
     with tempfile.TemporaryDirectory() as tmp:
       root, switch = Path(tmp) / 'raw', Path(tmp) / 'p4_nav_raw_enabled'
       c = Capture(root, switch)
-      with mock.patch('socket.socket') as sock_cls, mock.patch('openpilot.system.hardware.p4_nav.p4_link'), \
+      with mock.patch('time.CLOCK_BOOTTIME', time.CLOCK_MONOTONIC, create=True), \
+           mock.patch('socket.socket') as sock_cls, mock.patch('openpilot.system.hardware.p4_nav.p4_link'), \
            mock.patch('shutil.disk_usage', return_value=SimpleNamespace(free=10 * 1024**3)), \
            mock.patch('socket.if_nametoindex', return_value=3):
         c.rotate('r1', 1)  # no switch file -> off: no socket, no file, no lease

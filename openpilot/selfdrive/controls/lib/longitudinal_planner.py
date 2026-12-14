@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import time
+
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
@@ -18,6 +20,7 @@ from openpilot.selfdrive.controls.lib.tesla_drive_assist import (
   CutinPreDecelController,
   HybridLatOnlyController,
   LeadPullawayLaunchController,
+  launch_inputs_valid,
   TeslaSpeedLimitAssist,
 )
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
@@ -211,9 +214,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     a_tlssc, should_stop_tlssc = self.tesla_tlssc.update(sm, v_ego, a_prev, reset_state)
     _lead_one = sm['radarState'].leadOne
     model_action = sm['modelV2'].action
+    # Match the monotonic timestamps from messaging.new_message for these Python services.
+    now_ns = time.monotonic_ns()
+    launch_valid = launch_inputs_valid(sm, now_ns)
+    model_stop = model_action.shouldStop or output_should_stop_e2e
+    model_braking = min(output_a_target_e2e, model_action.desiredAcceleration) < 0
     allow_rolling_launch = (
-      sm.all_checks(['radarState', 'modelV2']) and not _lead_one.present
-      and not (model_action.shouldStop or output_should_stop_e2e)
+      launch_valid and not _lead_one.present
+      and not model_stop
       and model_action.desiredAcceleration > LAUNCH_E2E_ABORT
     )
     # Green-light launch assist: lift the e2e candidate out of its ~+0.1 m/s^2 standstill dither so longcontrol
@@ -226,16 +234,20 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_should_stop_e2e = False
 
     # Stop-and-go lead pull-away launch assist: clears E2E standstill hesitation when lead car moves off.
-    # Hard-blocked when TLSSC is actively braking/holding or within <=12m of a latched red stop line
-    # (far-queue >14m allows creeping up behind a moving queue; near-line never follows a red-light runner unless driver taps gas).
     red_light_blocking = (
-      self.tesla_tlssc.braking or a_tlssc < ACCEL_MAX or should_stop_tlssc
-      or (self.tesla_tlssc.red_latched and self.tesla_tlssc.last_dist <= 12.0)
+      self.tesla_tlssc.tl_red_visible or self.tesla_tlssc.red_active or self.tesla_tlssc.red_latched
+      or self.tesla_tlssc.braking or a_tlssc < ACCEL_MAX or should_stop_tlssc
     )
+    launch_ok = (launch_valid and engaged and not reset_state and self.CP.openpilotLongitudinalControl and sm['carControl'].longActive
+                 and not sm['carState'].gasPressed and not sm['carState'].stockFcw and not sm['carState'].stockAeb
+                 and not self.fcw and not self.mpc.solution_status
+                 and self.mpc.source == LongitudinalPlanSource.lead0 and not cruise_should_stop
+                 and not model_stop and not model_braking and self.a_cruise > 0)
     lead_launch_active, a_lead_launch = self.lead_pullaway.update(
       v_ego=v_ego,
-      engaged=engaged,
-      sensors_valid=sm.all_checks(['radarState', 'modelV2']),
+      engaged=launch_ok,
+      sensors_valid=launch_valid,
+      track_id=_lead_one.radarTrackId,
       red_light_blocking=red_light_blocking,
       lead_present=_lead_one.present,
       d_rel=_lead_one.dRel,
@@ -263,9 +275,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       v_rel=_lead_one.vRel,
       mpc_a=output_a_target_mpc,
       mpc_should_stop=output_should_stop_mpc,
-      e2e_a=float(model_action.desiredAcceleration),
+      e2e_a=min(float(model_action.desiredAcceleration), output_a_target_e2e),
       dt=self.dt,
       a_lead=_lead_one.aLeadK,
+      single_lead_valid=lead_launch_active and launch_ok,
     )
     if relax_active:
       output_a_target_mpc = a_relax
