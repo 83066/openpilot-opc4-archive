@@ -260,6 +260,50 @@ class TestBlindLineModelGo(unittest.TestCase):
     self.assertFalse(ctl.launch_assist(0.5, 0.3, allowed=True)[0])
 
 
+def tl(t, light, dist, sm_state=2):
+  return {"ts": round(int(t / 0.1) * 0.1, 3), "sm": sm_state, "ctype": 3, "dist": dist, "light": light, "vL": 1}
+
+
+class TestD8RedAndGreen(unittest.TestCase):
+  """000000d8 (2026-12-15)."""
+
+  def test_a_red_already_at_the_line_starts_no_stop(self):
+    # 209 s: past the intersection on green at 30 kph, a red at 1 m then 0 m braked to -2.1
+    ctl, sm = make_controller()
+    t, v = 100.0, 30 / 3.6
+    for i in range(20):
+      t += 0.05
+      accel, stop = ctl.update(sm, v, 0.5, False, now=t, tlssc_data=tl(t, sim.RED, 1.0 if i < 8 else 0.0))
+      self.assertEqual((accel, stop), (2.0, False))
+    self.assertFalse(ctl.red_active or ctl.red_latched)
+
+  def test_a_red_that_can_be_stopped_for_still_brakes(self):
+    ctl, sm = make_controller()
+    t, v, low = 100.0, 30 / 3.6, 2.0
+    for _ in range(20):
+      t += 0.05
+      low = min(low, ctl.update(sm, v, 0.0, False, now=t, tlssc_data=tl(t, sim.RED, 25.0))[0])
+    self.assertTrue(ctl.red_active)
+    self.assertLess(low, 0.0)
+
+  def test_a_short_continuing_green_releases_despite_a_jumpy_red(self):
+    # 369 s: the red's line jittered 96 -> 105 -> 115 m (a distance-jump flag), then a 0.75 s green with CONTINUING
+    ctl, sm = make_controller()
+    t, v = 100.0, 50 / 3.6
+    for d in [100.0] * 10 + [106.0] * 10 + [112.0] * 10 + [70.0] * 20:
+      t += 0.05
+      ctl.update(sm, v, -0.8, False, now=t, tlssc_data=tl(t, sim.RED, d))
+    self.assertTrue(ctl.red_active)
+    released = None
+    for _ in range(15):
+      t += 0.05
+      accel, stop = ctl.update(sm, 35 / 3.6, -0.8, False, now=t, tlssc_data=tl(t, sim.GREEN, 60.0, sm_state=6))
+      if accel == 2.0 and released is None:
+        released = t
+    self.assertIsNotNone(released)
+    self.assertFalse(ctl.red_active)
+
+
 class TestP4LeadRelay(unittest.TestCase):
   def test_round_trip_staleness_and_no_target(self):
     with tempfile.TemporaryDirectory() as d:

@@ -96,6 +96,8 @@ QUEUE_LEAD_BRAKE = 2.0          # m/s^2 assumed for the lead's own stop when pre
 LAUNCH_VETO_DX_M = 10.0         # a car this close ahead that has not moved holds back the green launch assist (P1-2)
 LAUNCH_VETO_MOVING_V = 0.5      # m/s: the car ahead counts as moving off above this
 FLASH_HOLD_S = 1.5              # a confirmed flashing green stays flashing this long after its last OFF edge (P0-4)
+RED_AT_LINE_M = 2.0             # a new red this close while moving is a light we are already at or past
+GREEN_CONTINUING_AMBIGUOUS_S = 0.3  # green confirm while moving with Tesla CONTINUING, despite a distance-jump flag
 MODEL_GO_ACCEL = 0.15           # held at a line whose light is out of view: the driving model's go (m/s^2) ...
 MODEL_GO_S = 0.5                # ... held this long releases the stop (000000d6: no green on 0x25D, model went 3.9 s early)
 MODEL_GO_RED_QUIET_S = 2.0      # ... and only with no RED on 0x25D this long
@@ -519,7 +521,10 @@ class TeslaTlsscController:
       confirm_time = CONFIRM_GREEN_MOVING_S if moving else CONFIRM_GREEN_S
       if self.signal_ambiguous:
         self.launch_active = False
-        confirm_time = 0.8
+        # Tesla's own state already says continue: the flag (a red's stop line jittering >= 4 m) must not hold a
+        # moving car on the brake through a short green (000000d8 369 s: 0.75 s green, braked 1.9 s more).
+        continuing = moving and sm_state == SM_CONTINUING and v_light == 1
+        confirm_time = GREEN_CONTINUING_AMBIGUOUS_S if continuing else 0.8
       if self.green_last is None or source_ts - self.green_last > SHM_STALE_S:
         self.green_since = source_ts
         self.launch_active = False
@@ -564,6 +569,12 @@ class TeslaTlsscController:
     # observation. A corrected distance or a stopping state must be evaluated immediately.
     if (red_now and not held and not self.red_active and sm_state == SM_CONTINUING
         and v_ego > 2.0 and dist <= 1.0):
+      self.red_confirm_s = 0.0
+      return ACCEL_MAX, False
+    # A red first reported at the line while moving is a light the car is already at or past (a far-side or crossing
+    # head): 000000d8 209 s, a red at 0-1 m after crossing on green at 30 kph braked to -2.1. Never start a stop on it.
+    # A late red further out (d1_late_red_stop) is still stopped for.
+    if red_now and not held and not self.red_active and v_ego > 3.0 and dist_valid and dist <= RED_AT_LINE_M:
       self.red_confirm_s = 0.0
       return ACCEL_MAX, False
     if red_now or yellow_now:
