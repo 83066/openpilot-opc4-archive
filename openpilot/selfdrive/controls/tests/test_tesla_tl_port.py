@@ -203,6 +203,63 @@ class TestGreenReversal(unittest.TestCase):
     self.assertTrue(ctl.red_active)
 
 
+def blind(t, dist=4.0):
+  """What 0x25D reports at the line once the light is overhead: the stop line (STOP), no colour."""
+  return {"ts": round(int(t / 0.25) * 0.25, 3), "sm": 2, "ctype": 2, "dist": dist, "light": sim.NONE, "vL": 1}
+
+
+class TestBlindLineModelGo(unittest.TestCase):
+  """000000d6 (2026-12-15): held at 4 m with the light out of view, the GREEN never came on 0x25D."""
+
+  def held_blind(self, ma, stop=False, quiet_s=3.0, lead=None):
+    ctl, sm = make_controller()
+    act = SimpleNamespace(shouldStop=True, desiredAcceleration=0.0)
+    sm["modelV2"] = SimpleNamespace(action=act)
+    if lead:
+      sm["radarState"].leadOne = SimpleNamespace(present=True, dRel=lead, vLead=0.0)
+    t = self.red_end = hold_at_red(ctl, sm)
+    for _ in range(int(quiet_s / 0.05)):     # the red goes out of view, the car waits
+      t += 0.05
+      ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=blind(t))
+    self.assertTrue(ctl.red_latched)
+    act.shouldStop, act.desiredAcceleration = stop, ma
+    released_at, launched = None, False
+    for _ in range(40):
+      t += 0.05
+      accel, held = ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=blind(t))
+      if not held and released_at is None:
+        released_at = t
+        launched = ctl.launch_assist(0.0, ma, allowed=True)[0]
+    return released_at, launched, ctl, sm, t
+
+  def test_the_models_go_releases_and_launches(self):
+    released, launched, ctl, sm, t = self.held_blind(0.3)
+    self.assertIsNotNone(released)
+    self.assertTrue(launched)
+    for _ in range(10):                       # the launch survives the colourless frames that follow
+      t += 0.05
+      ctl.update(sm, 0.5, 0.5, False, now=t, tlssc_data=blind(t))
+    self.assertTrue(ctl.launch_assist(0.5, 0.3, allowed=True)[0])
+
+  def test_no_release_while_the_model_stops_or_barely_creeps(self):
+    self.assertIsNone(self.held_blind(0.3, stop=True)[0])
+    self.assertIsNone(self.held_blind(0.06)[0])         # what the model gave during the d6 red
+
+  def test_no_release_right_after_a_red(self):
+    from openpilot.selfdrive.controls.lib.tesla_tlssc import MODEL_GO_RED_QUIET_S
+    released = self.held_blind(0.3, quiet_s=0.5)[0]
+    self.assertGreaterEqual(released - self.red_end, MODEL_GO_RED_QUIET_S - 0.3)
+
+  def test_no_release_into_a_stopped_car_close_ahead(self):
+    self.assertIsNone(self.held_blind(0.3, lead=4.0)[0])
+
+  def test_visible_red_cancels_a_model_launch(self):
+    released, launched, ctl, sm, t = self.held_blind(0.3)
+    t += 0.05
+    ctl.update(sm, 0.5, 0.5, False, now=t, tlssc_data=frame(t, sim.RED, 3.0))
+    self.assertFalse(ctl.launch_assist(0.5, 0.3, allowed=True)[0])
+
+
 class TestP4LeadRelay(unittest.TestCase):
   def test_round_trip_staleness_and_no_target(self):
     with tempfile.TemporaryDirectory() as d:

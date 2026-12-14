@@ -96,6 +96,9 @@ QUEUE_LEAD_BRAKE = 2.0          # m/s^2 assumed for the lead's own stop when pre
 LAUNCH_VETO_DX_M = 10.0         # a car this close ahead that has not moved holds back the green launch assist (P1-2)
 LAUNCH_VETO_MOVING_V = 0.5      # m/s: the car ahead counts as moving off above this
 FLASH_HOLD_S = 1.5              # a confirmed flashing green stays flashing this long after its last OFF edge (P0-4)
+MODEL_GO_ACCEL = 0.15           # held at a line whose light is out of view: the driving model's go (m/s^2) ...
+MODEL_GO_S = 0.5                # ... held this long releases the stop (000000d6: no green on 0x25D, model went 3.9 s early)
+MODEL_GO_RED_QUIET_S = 2.0      # ... and only with no RED on 0x25D this long
 GREEN_REVERSAL_IGNORE_S = 6.0   # one signal head cannot go GREEN -> RED this fast without a yellow (China: flash + 3 s yellow)
 A_FLASH_MAX_COMFORT = 2.0       # a flashing green is still green: stop for it only if this decel (with ramp) is enough
 
@@ -174,6 +177,9 @@ class TeslaTlsscController:
     self.green_seen_ts = None     # last GREEN frame of this intersection since its last YELLOW (CAN time)
     self.green_seen_dist = 0.0
     self.green_seen_frame_ts = 0.0
+    self.model_go_s = 0.0
+    self.last_red_ts = -10.0
+    self.launch_by_model = False
     self.red_reversal_ignored = False
     self.flash.reset()
     self._reset_launch()
@@ -188,7 +194,8 @@ class TeslaTlsscController:
     self.engaged = False
     self.now = 0.0
 
-  def _start_launch(self, now: float, *, rolling: bool = False) -> None:
+  def _start_launch(self, now: float, *, rolling: bool = False, by_model: bool = False) -> None:
+    self.launch_by_model = by_model
     if not self.launch_active:
       self.launch_accel = self.launch_profile["a_start"]
       self.launch_announced = False
@@ -309,6 +316,14 @@ class TeslaTlsscController:
       return False  # unknown: never discount a red
     return not action.shouldStop and action.desiredAcceleration >= 0.0
 
+  @staticmethod
+  def _model_go(sm) -> bool:
+    try:
+      action = sm['modelV2'].action
+    except (KeyError, AttributeError):
+      return False
+    return not action.shouldStop and action.desiredAcceleration >= MODEL_GO_ACCEL
+
   def _launch_blocked_by_lead(self, sm, v_ego: float) -> bool:
     """P1-2: a car right ahead that has not moved yet holds back the green launch assist. The camera/radar lead
     decides when it sees one; Tesla's 0x5D9 target (relayed by the P4, ~1 Hz) only covers when it sees none."""
@@ -364,6 +379,8 @@ class TeslaTlsscController:
     vl_now = int(data.get("vL", 0)) if data_ok else 0
     ctype_now = int(data.get("ctype", 0)) if data_ok else 0
     self.tl_red_visible = (ctype_now == CTYPE_TRAFFIC_LIGHT and vl_now == 1 and light_now == LIGHT_RED)
+    if self.tl_red_visible or (data_ok and light_now in (LIGHT_RED, LIGHT_YELLOW)):
+      self.last_red_ts = can_now
     if data_ok and source_ts != self.last_frame_ts:
       # P0-4: feed each new 0x25D frame once. Regular GREEN/dark alternation (dark = NONE or OFF; the dark half may drop
       # the control point for a frame) is a flashing green.
@@ -493,8 +510,9 @@ class TeslaTlsscController:
     if not green_now or (self.green_last is not None and source_ts < self.green_last):
       # CONTINUING with no colour cannot authorise a launch or release a stopped car.
       self.green_since = self.green_last = None
-      self.launch_active = False
-      self.launch_accel = 0.0
+      if not (self.launch_by_model and self.launch_active and not red_now and not yellow_now):
+        self.launch_active = False
+        self.launch_accel = 0.0
     else:
       self.red_confirm_s = 0.0
       moving = v_ego >= GREEN_MOVING_MIN_V
@@ -524,6 +542,22 @@ class TeslaTlsscController:
       # A single colour change cannot cancel an existing stop.
       if self.red_active or self.red_latched:
         self._set_dist(max(0., self._dist_now(v_ego, can_now) - v_ego * self.dt), can_now)
+
+    # Stopped at the line of a held red whose light is out of view: below ~18 m 0x25D reports the stop line (STOP) with no
+    # colour, so the GREEN never arrives. 000000d6 (2026-12-15): held at 4 m for 19 s; the driving model saw the green
+    # 3.9 s before the driver gave up and pressed the pedal. Release on the model's own sustained go, never with a RED
+    # in view or recently, never with the model asking to stop, never into a stopped car close ahead.
+    if (held and v_ego < 1.0 and not (red_now or yellow_now or green_now) and can_now - self.last_red_ts >= MODEL_GO_RED_QUIET_S
+        and self._model_go(sm)):
+      self.model_go_s += self.dt
+      if self.model_go_s >= MODEL_GO_S - 1e-6 and not self._launch_blocked_by_lead(sm, v_ego):
+        self.model_go_s = 0.0
+        self._start_launch(now, by_model=True)
+        self.launch_session, self.launch_pending = self.session_id, 0
+        self._clear_stop()
+        return ACCEL_MAX, False
+    else:
+      self.model_go_s = 0.0
 
     # 4. Red / stoppable yellow confirmation + near-line blindspot latch
     # A continuing intersection can report a crossing light at the line. Discard only that
