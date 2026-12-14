@@ -56,6 +56,7 @@ from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 from openpilot.sunnypilot import jetlink_adapter
+from openpilot.sunnypilot.modeld_v2 import chestnut_recovery
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
@@ -350,6 +351,10 @@ def main(demo=False):
   assert model is not None
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
+  if CHESTNUT and getattr(model, "chestnut", False):
+    # loaded and warmed up: a healthy run is ~26 ms, so a hung GPU now falls back to the small model in 0.25 s, not 3 s
+    AMDDevice.wait_timeout_ms = chestnut_recovery.RUN_TIMEOUT_MS
+
   config_realtime_process(7, 54)
 
   # messaging
@@ -392,6 +397,11 @@ def main(demo=False):
   DH = DesireHelper()
   meta_constants = load_meta_constants()
   RELC = RoadEdgeLaneChangeController()
+  def probe_big(big):
+    def clear_error():
+      Device[big.DEV].error_state.host.view(fmt='q')[0] = 0
+    return chestnut_recovery.probe(big, clear_error, time.perf_counter)
+  recovery = chestnut_recovery.ChestnutRecovery(probe_big, log=cloudlog.warning)
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -425,6 +435,14 @@ def main(demo=False):
       # Use single camera
       buf_extra = buf_main
       meta_extra = meta_main
+
+    if (back := recovery.take_ready()) is not None:
+      model = back
+      params.put_bool("ChestnutActive", True)
+      if chestnut_state is not None:
+        chestnut_state.big = True
+      run_count = 0
+      cloudlog.warning(f"chestnut recovered, back on the big model (recovery {recovery.recoveries})")
 
     sm.update(0)
     desire = DH.desire
@@ -493,6 +511,7 @@ def main(demo=False):
       cloudlog.exception("big model failed, fall back to small")
       params.put_bool("ChestnutActive", False)
       assert small_model is not None
+      recovery.failed(model)  # re-tested in the background; back on the big model as soon as it is healthy
       model = small_model
       if chestnut_state is not None:
         chestnut_state.big = False
@@ -543,6 +562,7 @@ def main(demo=False):
       pm.send('cameraOdometry', posenet_send)
       pm.send('modelDataV2SP', mdv2sp_send)
     last_vipc_frame_id = meta_main.frame_id
+
 
 if __name__ == "__main__":
   try:

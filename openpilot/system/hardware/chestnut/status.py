@@ -50,6 +50,9 @@ class ChestnutStatus:
 
     self.model_loading_seen |= model_loading
     self.model_attempted |= self.model_loading_seen and not model_loading and model_active is not None
+    # modeld switches back to the GPU model by itself after a mid-drive failure (chestnut_recovery): clear it then
+    if model_active is True:
+      self.model_failed = False
     self.model_failed |= not offroad and self.model_attempted and model_active is False and len(detected) > 0
 
     if not offroad and self.usb_seen and len(devices) != 1:
