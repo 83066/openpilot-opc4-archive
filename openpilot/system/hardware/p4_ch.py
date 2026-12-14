@@ -110,7 +110,7 @@ class Decoder:
     self.counter = None
     self.anchor = None
 
-  def batch(self, packet: bytes, rx_ns: int):
+  def batch(self, packet: bytes, rx_ns: int, *, stop_history=None):
     if not packet or len(packet) % RECORD.size or len(packet) > 25 * RECORD.size:
       return [{"error": "length"}]
     records = list(RECORD.iter_unpack(packet))
@@ -122,6 +122,8 @@ class Decoder:
     for addr, _, _, data, kind, _, src in records:
       if kind == 2:
         self.__init__()
+        if stop_history is not None:
+          stop_history.latest.clear()
         result.append({"boot": src})
         continue
       # Unwrap the P4 clock. Only relative queue delay can be inferred without clock sync.
@@ -165,5 +167,7 @@ class Decoder:
           continue
         self.counter = count
       self.stamps[key] = stamp
+      if stop_history is not None:
+        stop_history.observe(frame)
       row["values"] = {"accuracy": frame.values["accuracy"]} if addr == GPS_POSITION_ADDRESS else frame.values
     return result

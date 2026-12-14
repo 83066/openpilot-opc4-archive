@@ -13,6 +13,8 @@ from openpilot.selfdrive.controls.lib import p4_link
 from openpilot.system.hardware import p4_diag, p4_nav
 from openpilot.system.hardware.p4_ch import Decoder
 from openpilot.system.hardware.p4_shadow import Shadow
+from openpilot.system.hardware.p4_signal_review import SignalReview
+from openpilot.system.hardware.p4_stop_history import StopHistory
 from openpilot.system.hardware.p4_observations import DriverProfile, Pedal
 from openpilot.system.hardware.p4_driver import DriverLog, SERVICES
 
@@ -76,6 +78,8 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
   profile = DriverProfile()
   nav = p4_nav.Capture()
   turns = p4_nav.Turns()
+  signals = SignalReview()
+  stop_history = StopHistory()
   turn_at = start
   sample_at = no_radar_at = start
   with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as diag:
@@ -97,6 +101,7 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
           addr = lookup()
           if addr != ip:
             ip, last_rx, decoder = addr, None, Decoder()
+            stop_history.latest.clear()
             shadow.reset_ch()
             turns = p4_nav.Turns()
             if map_limit is not None:
@@ -118,6 +123,11 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
           driver.ingest(sm)
           if now >= turn_at:
             t = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            for event in signals.sample(sm, t):
+              match = stop_history.compare(event, t)
+              if match:
+                event["gps_repeat"] = match
+              out.write(json.dumps({"signal_ns": t, "signal_review": event}, separators=(",", ":")) + "\n")
             cs = sm["carState"] if sm.valid["carState"] and 0 <= t-sm.logMonoTime["carState"] <= 100_000_000 else None
             out.write(json.dumps({"turn_ns": t, "nav_shadow": turns.sample(t, cs)}, separators=(",", ":")) + "\n")
             turn_at = now + .09
@@ -164,12 +174,13 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
         rx = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         if last_rx is not None and now - last_rx >= 3:
           decoder = Decoder()
+          stop_history.latest.clear()
           shadow.reset_ch()
           turns = p4_nav.Turns()
           if map_limit is not None:
             publish_map_limit(map_limit, [{"boot": None}])
         last_rx = time.monotonic()
-        frames = decoder.batch(data, rx)
+        frames = decoder.batch(data, rx, stop_history=stop_history)
         shadow.chassis(rx, frames)
         turns.chassis(rx, frames)
         if map_limit is not None:
