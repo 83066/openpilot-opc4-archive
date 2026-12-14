@@ -12,6 +12,7 @@ from openpilot.selfdrive.controls.lib import p4_link
 from openpilot.system.hardware import p4_diag
 from openpilot.system.hardware.p4_ch import Decoder
 from openpilot.system.hardware.p4_shadow import Shadow
+from openpilot.system.hardware.p4_driver import DriverLog, SERVICES
 
 ROOT = Path("/data/p4_ch_logs")
 PORT = 19201
@@ -58,6 +59,8 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
   decoder = Decoder()
   tracker = p4_diag.Tracker()
   shadow = Shadow()
+  driver = DriverLog()
+  sample_at = no_radar_at = start
   with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as diag:
     diag.bind(p4_diag.ADDRESS)
     p4_link.enable_metadata(sock)
@@ -85,7 +88,16 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
                                 "silence_s": None if last_rx is None else round(now-last_rx, 3)}) + "\n")
           out.flush()
           renew_at = now + 1
-        ready = select.select([diag, sock], [], [], .05)[0]
+        if sm is not None and now >= sample_at:
+          sm.update(0)
+          shadow.update(sm)
+          driver.ingest(sm)
+          sample_at = now + .025
+          if now >= no_radar_at:
+            stamp = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            out.write(json.dumps({"driver_ns": stamp, "driver": driver.snapshot(stamp)}, separators=(",", ":")) + "\n")
+            no_radar_at = now + .1
+        ready = select.select([diag, sock], [], [], .025)[0]
         if diag in ready:
           buf = diag.recv(4096)
           try:
@@ -99,6 +111,10 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
             try:
               shadow.update(sm)
               row["shadow"] = shadow.evaluate(row)
+              if sm is not None:
+                driver.ingest(sm)
+                row["driver"] = driver.compare(row)
+                no_radar_at = time.monotonic() + .2
             except (KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError):
               row["shadow"] = {"status": "invalid_input"}
           out.write(json.dumps(row, separators=(",", ":")) + "\n")
@@ -127,7 +143,7 @@ def main():
   from openpilot.common.params import Params
   from openpilot.common.swaglog import cloudlog
   import openpilot.cereal.messaging as messaging
-  sm = messaging.SubMaster(["modelV2", "carState", "radarState"])
+  sm = messaging.SubMaster(list(SERVICES))
   params = Params()
   while True:
     route = params.get("CurrentRoute")
