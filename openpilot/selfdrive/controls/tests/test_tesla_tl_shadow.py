@@ -113,19 +113,27 @@ class TestFlash(unittest.TestCase):
       out.append(det.observe(i * period, light, 1))
     return out
 
-  def test_green_off_alternation_confirms_on_second_off_edge(self):
+  def test_green_off_alternation_confirms_on_third_dark_edge(self):
     G, O = LIGHT_GREEN, LIGHT_OFF
-    out = self.feed([G, G, O, O, G, G, O, O, G, G])
-    self.assertEqual(out.index(True), 6)
+    out = self.feed([G, G, O, O, G, G, O, O, G, G, O, O, G])
+    self.assertEqual(out.index(True), 10)
 
-  def test_none_alternation_is_not_flashing(self):
+  def test_green_none_alternation_is_this_cars_flash(self):
+    # 000000d3 at 288.6-291.6 s: GREEN ~0.5 s / NONE ~0.5 s, then YELLOW.
     G, N = LIGHT_GREEN, LIGHT_NONE
-    self.assertFalse(any(self.feed([G, G, N, N, G, G, N, N, G, G])))
+    out = self.feed([G, G, G, G, N, N, G, G, N, N, G, G, N, N, G])
+    self.assertEqual(out.index(True), 12)
+
+  def test_one_dropout_cycle_or_long_phases_are_not_flashing(self):
+    G, N = LIGHT_GREEN, LIGHT_NONE
+    self.assertFalse(any(self.feed([G] * 8 + [N, N] + [G, G] + [N, N] + [G] * 8)))          # only two dark edges
+    self.assertFalse(any(self.feed([G] * 4 + ([N, N] + [G] * 5) * 4)))                       # green 1.25 s: not a flash
+    self.assertFalse(any(self.feed([G] * 4 + ([N] * 5 + [G, G]) * 4)))                       # dark 1.25 s: lost light
 
   def test_single_off_or_too_fast_is_not_flashing(self):
     G, O = LIGHT_GREEN, LIGHT_OFF
     self.assertFalse(any(self.feed([G, G, G, O, G, G, G, G, G, G])))
-    self.assertFalse(any(self.feed([G, O, G, O, G, O, G, O], period=0.05)))
+    self.assertFalse(any(self.feed([G, O, G, O, G, O, G, O, G, O, G, O], period=0.05)))
 
   def test_track_change_resets(self):
     det = FlashDetector()

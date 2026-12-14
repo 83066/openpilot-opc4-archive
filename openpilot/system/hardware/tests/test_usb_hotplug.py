@@ -89,3 +89,33 @@ class TestUsbHotplug(unittest.TestCase):
           usb_worker.join(2.0)
       self.assertFalse(network_worker.is_alive())
       self.assertFalse(usb_worker.is_alive())
+
+  def test_root_hub_strings_are_never_opened(self):
+    with (patch.object(usb, "usb_devices", return_value=[Path("/sys/bus/usb/devices/usb4")]),
+          patch.object(usb, "read_int", return_value=0), patch.object(usb, "read") as read):
+      self.assertEqual(usb.get_usb_state()[0]["product"], "")
+      read.assert_not_called()
+
+  def test_partial_runtime_descriptor_does_not_start_flash(self):
+    chestnut = hardwared.Chestnut()
+    dev = {"vendorId": 0x3801, "productId": 1, "product": ""}
+    with patch.object(hardwared.threading, "Thread") as thread:
+      chestnut.update(True, [dev])
+      self.assertFalse(chestnut.mismatch)
+      chestnut.update(True, [dict(dev, product=usb.CHESTNUT_USB_PRODUCT)])
+      thread.assert_not_called()
+      chestnut.update(True, [dict(dev, product="custom other-CLEAN")])
+      thread.assert_called_once()
+
+  def test_incomplete_descriptor_rechecked_after_one_second(self):
+    stop = Mock()
+    stop.is_set.side_effect = [False, False, False, True]
+    dev = {"vendorId": 0x3801, "productId": 1, "product": ""}
+    snapshots = queue.Queue(maxsize=1)
+    with (patch.object(hardwared, "get_usb_topology", return_value={("4-1", "2")}),
+          patch.object(hardwared, "time") as clock,
+          patch.object(hardwared, "get_usb_state", side_effect=[[dev], [dict(dev, product=usb.CHESTNUT_USB_PRODUCT)]]) as read):
+      clock.monotonic.side_effect = [0., .5, 1.]
+      hardwared.usb_state_thread(stop, snapshots)
+    self.assertEqual(read.call_count, 2)
+    self.assertEqual(snapshots.get_nowait()[0]["product"], usb.CHESTNUT_USB_PRODUCT)

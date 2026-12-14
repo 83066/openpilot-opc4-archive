@@ -140,49 +140,58 @@ class StopLineTracker:
 
 # ---- 5. flashing green ------------------------------------------------------------------------------------------
 
-FLASH_HALF_MIN_S = 0.15
-FLASH_PERIOD_MIN_S = 0.5
-FLASH_PERIOD_MAX_S = 1.5
+# China: a green about to end flashes about 0.5 s on / 0.5 s off for 3 s, then yellow. This car's 0x25D reports the dark
+# half as NONE (sometimes with the control point dropped for a frame or two) or, less often, explicit OFF. A plain
+# detection dropout looks the same for one cycle, so confirmation needs two complete flash-sized cycles: green phases
+# 0.3-0.8 s between dark phases 0.25-0.75 s, confirmed on the third green->dark edge. Tuned on ten drives (c7-d3,
+# 2026-12): all 4 real flashes found 0.9-4.1 s before the yellow, no false alarm (one cycle alone gave 7-13).
+FLASH_GREEN_MIN_S = 0.3
+FLASH_GREEN_MAX_S = 0.8
+FLASH_DARK_MIN_S = 0.25
+FLASH_DARK_MAX_S = 0.75
+FLASH_EDGES = 3
+FLASH_FIRST_GREEN_MIN_S = 0.15
 FLASH_STALE_S = 0.75
 
 
 class FlashDetector:
-  """Confirms a flashing green on the second GREEN->OFF edge of one control point. Uses CAN frame times only.
-  NONE (0) means 'no light recognised' and resets the pattern; only explicit OFF (4) counts as dark."""
+  """Flashing-green detector over CAN frame times only. GREEN is lit; NONE and OFF are dark; any other light, a frame
+  gap or a track change resets it."""
 
   def __init__(self):
     self.reset()
 
   def reset(self):
-    self.color = None
+    self.color = None   # 'G' or 'D'
     self.since = self.last = 0.0
-    self.first_off = None
-    self.off_ok = False
+    self.edges = 0      # green->dark edges in a row whose phases had flash timing
     self.track = None
 
   def observe(self, t: float, light: int, track_id: int) -> bool:
-    if light not in (LIGHT_GREEN, LIGHT_OFF) or (self.track is not None and track_id != self.track) \
-       or (self.last and t - self.last > FLASH_STALE_S):
+    c = 'G' if light == LIGHT_GREEN else ('D' if light in (LIGHT_NONE, LIGHT_OFF) else None)
+    if c is None or (self.track is not None and track_id != self.track) or (self.last and t - self.last > FLASH_STALE_S):
       self.reset()
-      if light not in (LIGHT_GREEN, LIGHT_OFF):
+      if c is None:
         return False
     if t <= self.last:
       return False
     self.track = track_id
-    held = t - self.since
     confirmed = False
-    if self.color == LIGHT_OFF and self.first_off is not None and not self.off_ok and held >= FLASH_HALF_MIN_S:
-      self.off_ok = True
-    if light != self.color:
-      if light == LIGHT_OFF:
-        green_ok = self.color == LIGHT_GREEN and held >= FLASH_HALF_MIN_S
-        period_ok = self.first_off is not None and FLASH_PERIOD_MIN_S <= t - self.first_off <= FLASH_PERIOD_MAX_S
-        confirmed = green_ok and period_ok and self.off_ok
-        if green_ok:
-          self.first_off, self.off_ok = t, False
+    held = t - self.since
+    if c != self.color:
+      if self.color == 'D' and not FLASH_DARK_MIN_S <= held <= FLASH_DARK_MAX_S:
+        self.edges = 0
+      elif self.color == 'G' and c == 'D':
+        if self.edges == 0:
+          self.edges = 1 if held >= FLASH_FIRST_GREEN_MIN_S else 0  # the green before the flash may be long
+        elif FLASH_GREEN_MIN_S <= held <= FLASH_GREEN_MAX_S:
+          self.edges += 1
+          confirmed = self.edges >= FLASH_EDGES
         else:
-          self.first_off = None
-      self.color, self.since = light, t
+          self.edges = 1
+      self.color, self.since = c, t
+    elif c == 'D' and held > FLASH_DARK_MAX_S:
+      self.edges = 0  # a long dark is lost detection, not a flash
     self.last = t
     return confirmed
 

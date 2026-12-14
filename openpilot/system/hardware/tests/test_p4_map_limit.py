@@ -79,7 +79,7 @@ class TestMapLimit(unittest.TestCase):
         (S, [self.speed(S)], 0),
         (2*S, [self.road(2*S), self.speed(2*S), self.speed(2*S)], 0),
         (3*S, [self.road(3*S), self.speed(3*S)], 60),
-        (4*S, [self.road(4*S), self.speed(4*S, 30)], 0),
+        (4*S, [self.road(4*S), self.speed(4*S, 30)], 60),
         (5*S, [self.road(5*S), self.speed(5*S, 30)], 30),
         (6*S, [self.road(6*S, 0)], 0),
       ]:
@@ -95,3 +95,27 @@ class TestMapLimit(unittest.TestCase):
       self.assertEqual(m.observe(self.road(3*S), 3*S), (60, 2*S))
       self.assertEqual(m.observe(invalid, 4*S)[0], 0)
       self.assertEqual(m.observe(self.speed(4*S), 4*S)[0], 0)
+
+  def test_no_spike_between_lower_limits(self):
+    m = msl.MatchedLimit()
+    selected = []
+    for i, kph in enumerate((30, 30, 20, 20, 60, 60), 1):
+      m.observe(self.road(i*S), i*S)
+      value, _ = m.observe(self.speed(i*S, kph), i*S)
+      selected.append(msl.select_kph(50, value))
+    self.assertEqual(selected, [50, 30, 30, 20, 20, 50])
+
+  def test_transition_is_bounded_and_cannot_survive_loss_of_match(self):
+    for lost in (False, True):
+      m = msl.MatchedLimit()
+      for t in (S, 2*S):
+        m.observe(self.road(t), t)
+        m.observe(self.speed(t, 30), t)
+      self.assertEqual(m.observe(self.road(3*S, road=2), 3*S)[0], 30)
+      self.assertEqual(m.observe(self.speed(3*S, 20), 3*S)[0], 30)
+      if lost:
+        self.assertEqual(m.observe(self.road(4*S, match=0), 4*S)[0], 0)
+      else:
+        m.observe(self.road(4*S, road=2), 4*S)
+        m.observe(self.speed(4*S, 40), 4*S)
+        self.assertEqual(m.observe(self.road(5*S, road=2), 5*S)[0], 0)

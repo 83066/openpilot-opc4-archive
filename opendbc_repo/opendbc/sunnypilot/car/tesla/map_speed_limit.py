@@ -42,6 +42,20 @@ class MatchedLimit:
     self.road = self.candidate = None
     self.road_ns = self.speed_ns = 0
     self.confirmed = False
+    self.bridge = None
+
+  def _transition(self, stamp, now, *, new_speed=None):
+    # A matched transition may retain the previous cap for one confirmation window.
+    # Neither road heartbeats nor alternating candidates can extend this window.
+    if self.confirmed and 0 <= now - self.speed_ns <= MAX_AGE_NS:
+      self.bridge = (self.candidate, stamp)
+    self.confirmed = False
+    if new_speed is not None:
+      self.candidate, self.speed_ns = new_speed, stamp
+    if self.bridge is not None and 0 <= now - self.bridge[1] <= MAX_AGE_NS:
+      return self.bridge[0], min(self.road_ns, self.speed_ns, self.bridge[1])
+    self.bridge = None
+    return 0, now
 
   def observe(self, frame, now):
     """Return (limit, source_ns), or None if no publication is needed."""
@@ -63,26 +77,37 @@ class MatchedLimit:
         return 0, now
       if stamp <= self.road_ns:
         return None
-      changed = road != self.road or stamp - self.road_ns > ROAD_TTL_NS
+      if stamp - self.road_ns > ROAD_TTL_NS:
+        self.__init__()
+      changed = road != self.road
       self.road, self.road_ns = road, stamp
       if changed:
+        result = self._transition(stamp, now)
         self.candidate = None
-        self.confirmed = False
-        return 0, now
+        return result
       if self.confirmed and 0 <= now-self.speed_ns <= MAX_AGE_NS:
         return self.candidate, min(stamp, self.speed_ns)
+      if self.bridge is not None:
+        return self._transition(stamp, now)
       return None
     limit = limit_kph(v)
     if not limit or self.road is None or not 0 <= now-self.road_ns <= ROAD_TTL_NS:
-      self.candidate = None
+      self.bridge = self.candidate = None
       self.confirmed = False
       return 0, now
     if stamp <= self.speed_ns:
       return None
-    self.confirmed = limit == self.candidate and 500_000_000 <= stamp-self.speed_ns <= MAX_AGE_NS
-    self.candidate, self.speed_ns = limit, stamp
-    # Expire at the earlier of the two source deadlines, even if the logger dies.
-    return (limit, min(self.road_ns, stamp)) if self.confirmed else (0, now)
+    if stamp - self.speed_ns > MAX_AGE_NS:
+      self.bridge = self.candidate = None
+      self.confirmed = False
+    if limit == self.candidate and stamp-self.speed_ns < 500_000_000:
+      return None
+    if limit == self.candidate:
+      self.confirmed = True
+      self.bridge = None
+      self.speed_ns = stamp
+      return limit, min(self.road_ns, stamp)
+    return self._transition(stamp, now, new_speed=limit)
 
 
 class Writer:

@@ -783,7 +783,8 @@ class P4RadarUdpClient:
     self._hard_brake_active = False
     self._last_brake_tx_ts = 0.0
     self.front_ts = self.front_rx_ts = self.gap_ms = 0.0
-    self.front_frame = None
+    self._boot = None
+    self._reset_measurements()
     self.last_rx_ts = 0.0
     self.p4_ip = ""
     self.udp_mode = ""
@@ -807,6 +808,16 @@ class P4RadarUdpClient:
     self.ambient_temp_c: float | None = None
     self.heat_kw = 0.0
     self.preheat_reason = ""
+
+  def _reset_measurements(self):
+    self.front_frame = self._front_ms = self._front_seq = None
+    self.front_ts = self.front_rx_ts = 0.
+    self._center_close_frames = self._center_mask = 0
+    self._clear_probes = False
+    self.front_blocked = self.corner_close = False
+
+  def launch_clear(self, now):
+    return self._clear_probes and self._front_fresh(now) and not self.front_blocked
 
   def _ensure_socket(self, now: float) -> None:
     if not self._enabled or self._sock is not None or now < self._next_bind_ts:
@@ -871,6 +882,12 @@ class P4RadarUdpClient:
       d = json.loads(raw.decode("utf-8"))
       if not isinstance(d, dict) or d.get("ok") is not True or (sender_ip and not p4_link.valid_peer(sender_ip)):
         return False
+      boot, seq, source = (d.get(k) for k in ("boot", "seq", "front_ms"))
+      if any(v is not None and (type(v) is not int or not 0 <= v < 2**32) for v in (boot, seq, source)):
+        return False
+      reboot = boot is not None and self._boot != boot
+      if self._boot is not None and (boot is None or ((boot - self._boot) & 0xffffffff) >= 2**31):
+        return False  # delayed packet from a prior boot
       f_min = _p4_probe_cm(d.get("front_min_cm"))
       r_min = int(d.get("rear_min_cm", -1))
       f_age_ms = d.get("front_age_ms")
@@ -905,9 +922,10 @@ class P4RadarUdpClient:
       if type(frame) is not int or not 0 <= frame < 2**32:
         frame = None
       self.rear_min_cm = r_min
-      if p4_ip and previous_ip and p4_ip != previous_ip:
-        self.front_frame = None
-        self._center_close_frames = 0
+      if reboot or (p4_ip and previous_ip and p4_ip != previous_ip):
+        self._reset_measurements()
+        self._boot = boot
+        self._last_op_sent = None
       self.gap_ms = round((ts - self.last_rx_ts) * 1000) if self.last_rx_ts and ts > self.last_rx_ts else self.gap_ms
       self.last_rx_ts = ts
       if frame is not None and self.front_frame is not None:
@@ -922,10 +940,20 @@ class P4RadarUdpClient:
             self.front_blocked = self.corner_close = False
           self._publish_peer(ts)
           return True
-      if not self._front_fresh(ts) or frame is None:
-        self._center_close_frames = 0
+      # 10 Hz UDP samples a faster CAN stream. Require consecutive packets, not CAN IDs + 1.
+      rx_gap = ts - self.front_rx_ts
+      sample_gap = (ts - f_age_ms / 1000. - self.front_ts) if fresh_on_p4 else 0.
+      if source is not None and self._front_ms is not None:
+        sample_gap = ((source - self._front_ms) & 0xffffffff) / 1000.
+      seq_ok = ((seq is None and self._front_seq is None) or
+                (seq is not None and self._front_seq is not None and (seq - self._front_seq) & 0xffffffff == 1))
+      continuous = (frame is not None and self.front_frame is not None and self._front_fresh(ts)
+                    and seq_ok and 0.02 <= rx_gap <= 0.20 and 0.02 <= sample_gap <= 0.20)
       if frame is not None:
         self.front_frame = frame
+      self._front_seq, self._front_ms = seq, source
+      self._clear_probes = (frame is not None and fresh_on_p4 and f_min > P4_RADAR_BLOCK_CM
+                            and all(v > P4_RADAR_BLOCK_CM for v in probes))
       self.front_rx_ts = ts
       self.front_ts = ts - f_age_ms / 1000.0 if fresh_on_p4 else 0.0
       self.front_min_cm = f_min if fresh_on_p4 else -1
@@ -940,12 +968,13 @@ class P4RadarUdpClient:
       self.front_right_corner_confirmed = fresh_on_p4 and 1 <= probes[4] <= P4_NEIGHBOR_CONFIRM_CM
       self.corner_close = fresh_on_p4 and (_p4_probe_confirmed(probes, 0, P4_CORNER_GUARD_CM) or
                                            _p4_probe_confirmed(probes, 5, P4_CORNER_GUARD_CM))
-      center_confirmed = any(_p4_probe_confirmed(probes, i, P4_CENTER_AEB_CM) for i in range(1, 5))
-      if frame is not None and fresh_on_p4 and center_confirmed:
-        self._center_close_frames = min(self._center_close_frames + 1, 10)
-      else:
+      mask = sum(1 << i for i in range(1, 5) if _p4_probe_confirmed(probes, i, P4_CENTER_AEB_CM))
+      if not continuous or not (mask & self._center_mask):
         self._center_close_frames = 0
-      self._publish_peer(ts, force=lost_corners or (self.preheat_on, self.preheat_target_c) != prev_preheat)
+      self._center_mask = mask if frame is not None and fresh_on_p4 else 0
+      if self._center_mask:
+        self._center_close_frames = min(self._center_close_frames + 1, 10)
+      self._publish_peer(ts, force=reboot or lost_corners or (self.preheat_on, self.preheat_target_c) != prev_preheat)
       return True
     except (ValueError, TypeError, OverflowError, UnicodeDecodeError):
       return False
@@ -954,10 +983,9 @@ class P4RadarUdpClient:
     return _p4_front_fresh(now, self.front_rx_ts, self.front_ts) and now - self.front_rx_ts <= P4_RADAR_STALE_S
 
   def _clear_offline_peer(self) -> None:
-    self.front_ts = self.front_rx_ts = self.gap_ms = 0.
-    self.front_frame = None
-    self._center_close_frames = 0
-    if not self.p4_ip and not self.front_blocked and not self.corner_close:
+    self._reset_measurements()
+    self.gap_ms = 0.
+    if not self.p4_ip and self.front_min_cm < 0 and not self.preheat_active and not self.preheat_on:
       return
     self.p4_ip = ""
     self.udp_mode = ""
@@ -1087,7 +1115,9 @@ class P4RadarUdpClient:
 
 def launch_inputs_valid(sm, now_ns: int) -> bool:
   services = ['radarState', 'modelV2', 'carState', 'controlsState', 'selfdriveState', 'carControl']
+  errors = sm['radarState'].radarErrors
   return (sm.all_checks(services) and sm['carState'].canValid and not sm['radarState'].leadTwo.present
+          and not (errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary)
           and all(0 < sm.logMonoTime[k] <= now_ns <= sm.logMonoTime[k] + 150_000_000 for k in services))
 
 
@@ -1099,7 +1129,7 @@ class LeadPullawayLaunchController:
     driver must explicitly tap the gas pedal to override a red light).
   - Hard-blocked if MPC requests stop or acceleration < 0.10 m/s^2 (MPC always owns collision avoidance).
   - Hard-aborted immediately if E2E commands emergency braking (<= -0.60 m/s^2, e.g. crossing pedestrian).
-  - Hard-blocked if P4-CAN UDP 0x20E physical front radar detects an obstacle <= 100 cm (fails open if P4 offline).
+  - The planner also requires a fresh, clear P4 front reading before permitting extra acceleration.
   - update() lifts the E2E floor. follow_relax() requires a confirmed start from rest and a single lead.
   """
 
@@ -1129,11 +1159,12 @@ class LeadPullawayLaunchController:
   def update(self, v_ego: float, engaged: bool, sensors_valid: bool, red_light_blocking: bool,
              lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
              mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL,
-             op_active: bool | None = None, track_id: int = -1) -> tuple[bool, float]:
+             op_active: bool | None = None, track_id: int = -1, p4_blocked: bool | None = None) -> tuple[bool, float]:
     self._refresh_config()
     p = self._profile
-    p4_front_blocked = self.p4_radar.poll_front_blocked(op_active=(engaged if op_active is None else op_active))
-    self._p4_blocked = p4_front_blocked
+    if p4_blocked is None:
+      p4_blocked = self.p4_radar.poll_front_blocked(op_active=engaged if op_active is None else op_active)
+    self._p4_blocked = p4_blocked
 
     # Vision-only leads have no stable radar ID. Reject implausible range or velocity steps too.
     if self._track is not None:
@@ -1142,7 +1173,7 @@ class LeadPullawayLaunchController:
         self.reset()
         return False, 0.0
     if (not all(map(math.isfinite, (v_ego, d_rel, v_lead, v_rel, mpc_a, e2e_a, dt))) or not 0 < dt <= 0.15
-        or not engaged or not sensors_valid or red_light_blocking or p4_front_blocked or not lead_present
+        or not engaged or not sensors_valid or red_light_blocking or p4_blocked or not lead_present
         or mpc_should_stop or mpc_a < LEAD_LAUNCH_MPC_MIN_A
         or e2e_a <= LEAD_LAUNCH_E2E_ABORT or v_ego >= p["v_end"]):
       self.reset()

@@ -45,6 +45,7 @@ class TestTrafficLightCAN(unittest.TestCase):
     controller = TeslaTlsscController(dt=0.05)
     controller._refresh_enabled = lambda: True
     controller._publish_ui_state = Mock()
+    controller.p4_lead = SimpleNamespace(get=lambda now_ns=None: None)  # never the live /dev/shm 0x5D9 relay
     sm = {
       "carState": SimpleNamespace(gasPressed=False, brakePressed=False),
       "selfdriveState": SimpleNamespace(enabled=True),
@@ -88,26 +89,48 @@ class TestTrafficLightCAN(unittest.TestCase):
 
   def test_expired_signal_cancels_green_launch(self):
     controller, sm, data = self.make_planner()
-    data["light"] = 2
-    for tick in range(1, 7):
-      controller.update(sm, 0.0, 0.0, False, now=100.0 + tick * 0.05, tlssc_data=data)
-    self.assertTrue(controller.launch_assist(0.0, 0.1)[0])
-    controller.update(sm, 0.0, 0.0, False, now=101.15, tlssc_data=data)
-    self.assertFalse(controller.launch_assist(0.0, 0.1)[0])
+    self.latch_red(controller, sm, data, 0.)
+    for t in (100.25, 100.50):
+      controller.update(sm, 0., 0., False, now=t, tlssc_data={**data, "ts": t, "light": 2})
+    self.assertTrue(controller.launch_assist(0., .1, allowed=True)[0])
+    controller.update(sm, 0., 0., False, now=101.65, tlssc_data={**data, "ts": 100.5, "light": 2})
+    self.assertFalse(controller.launch_assist(0., .1, allowed=True)[0])
+
+  def test_cached_green_never_releases_stopped_car(self):
+    c, sm, red = self.make_planner()
+    self.latch_red(c, sm, red, 0.)
+    for i in range(20):
+      _, stop = c.update(sm, 0., 0., False, now=100.25+i*.05, tlssc_data={**red, "ts": 100.25, "light": 2})
+      self.assertTrue(stop)
+      self.assertFalse(c.launch_assist(0., .1, allowed=True)[0])
+
+  def test_launch_cancels_on_dark_or_denied_and_cannot_resume(self):
+    for dark in (False, True):
+      c, sm, red = self.make_planner()
+      self.latch_red(c, sm, red, 0.)
+      for t in (100.25, 100.5):
+        c.update(sm, 0., 0., False, now=t, tlssc_data={**red, "ts": t, "light": 2})
+      self.assertTrue(c.launch_assist(0., .1, allowed=True)[0])
+      if dark:
+        c.update(sm, 0., 0., False, now=100.6, tlssc_data={**red, "ts": 100.6, "light": 0})
+      self.assertFalse(c.launch_assist(0., .1, allowed=dark)[0])
+      self.assertFalse(c.launch_assist(0., .1, allowed=True)[0])
 
   def latch_red(self, controller, sm, data, v_ego):
     for tick in range(5):
       controller.update(sm, v_ego, 0.0, False, now=100.0 + tick * 0.05, tlssc_data=data)
     self.assertTrue(controller.red_latched)
 
-  def test_first_moving_green_releases_braking_before_confirmation(self):
+  def test_first_moving_green_keeps_brake_until_confirmation(self):
     controller, sm, red = self.make_planner()
     self.latch_red(controller, sm, red, 2.0)
     green = {**red, "ts": 100.25, "light": 2}
-    self.assertEqual(controller.update(sm, 2.0, 0.0, False, now=100.25, tlssc_data=green), (ACCEL_MAX, False))
-    self.assertTrue(controller.red_latched)
+    self.assertLess(controller.update(sm, 2.0, 0.0, False, now=100.25, tlssc_data=green)[0], 0.)
+    self.assertTrue(controller.red_latched and controller.green_pending)
     self.assertFalse(controller.launch_assist(2.0, 0.08)[0])
-    self.assertEqual(controller.update(sm, 2.0, 0.0, False, now=100.30, tlssc_data=green), (ACCEL_MAX, False))
+    self.assertLess(controller.update(sm, 2.0, 0.0, False, now=100.30, tlssc_data=green)[0], 0.)
+    self.assertTrue(controller.red_latched)
+    controller.update(sm, 2., 0., False, now=100.35, tlssc_data={**green, "ts": 100.35})
     self.assertFalse(controller.red_latched)
 
   def test_reappearing_red_restores_braking_and_stopped_green_still_debounces(self):
@@ -123,9 +146,20 @@ class TestTrafficLightCAN(unittest.TestCase):
       accel, stop = controller.update(sm, 0.0, 0.0, False, now=100.35 + tick * 0.05, tlssc_data=green)
       self.assertLess(accel, 0.0)
       self.assertTrue(stop)
-    self.assertEqual(controller.update(sm, 0.0, 0.0, False, now=100.55, tlssc_data=green), (ACCEL_MAX, False))
+    self.assertTrue(controller.update(sm, 0., 0., False, now=100.60, tlssc_data={**green, "ts": 100.60})[1])
+    self.assertTrue(controller.signal_ambiguous)
+    self.assertEqual(controller.update(sm, 0., 0., False, now=101.2, tlssc_data={**green, "ts": 101.2}), (ACCEL_MAX, False))
+    self.assertFalse(controller.launch_active)
 
-  def test_nearby_continuing_releases_latch_but_dark_stop_and_front_car_do_not(self):
+  def test_green_with_distance_jump_keeps_stop(self):
+    c, sm, red = self.make_planner()
+    self.latch_red(c, sm, red, 0.)
+    for t in (100.25, 100.55):
+      c.update(sm, 0., 0., False, now=t, tlssc_data={**red, "ts": t, "dist": 9., "light": 2})
+    self.assertTrue(c.signal_ambiguous and c.red_latched)
+    self.assertFalse(c.launch_active)
+
+  def test_continuing_without_green_does_not_release_stopped_car(self):
     controller, sm, red = self.make_planner()
     self.latch_red(controller, sm, red, 0.0)
     sm["radarState"] = SimpleNamespace(leadOne=SimpleNamespace(present=True, vLead=5.0, aLeadK=1.0, dRel=18.0))
@@ -133,8 +167,9 @@ class TestTrafficLightCAN(unittest.TestCase):
     self.assertTrue(controller.update(sm, 0.0, 0.0, False, now=100.25, tlssc_data=dark)[1])
     continuing = {**dark, "ts": 100.30, "sm": 6}
     self.assertTrue(controller.update(sm, 0.0, 0.0, False, now=100.30, tlssc_data={**continuing, "light": 1})[1])
-    self.assertEqual(controller.update(sm, 0.0, 0.0, False, now=100.35, tlssc_data=continuing), (ACCEL_MAX, False))
-    self.assertFalse(controller.red_latched)
+    self.assertTrue(controller.update(sm, 0., 0., False, now=100.35, tlssc_data=continuing)[1])
+    self.assertTrue(controller.red_latched)
+    self.assertFalse(controller.launch_assist(0., .1, allowed=True)[0])
 
   def test_rolling_green_coasts_only_with_prior_red_and_no_stop_conflict(self):
     speed = 15.0 / 3.6
@@ -150,10 +185,10 @@ class TestTrafficLightCAN(unittest.TestCase):
           self.latch_red(controller, sm, red, speed)
         green = {**red, "ts": 100.25, "light": 2}
         controller.update(sm, speed, 0.0, False, now=100.25, tlssc_data=green)
-        controller.update(sm, speed, 0.0, False, now=100.30, tlssc_data=green)
-        self.assertEqual(controller.launch_assist(speed, model_accel, allow_rolling=allow_rolling), (expected, 0.0))
+        controller.update(sm, speed, 0.0, False, now=100.35, tlssc_data={**green, "ts": 100.35})
+        self.assertEqual(controller.launch_assist(speed, model_accel, allowed=True, allow_rolling=allow_rolling), (expected, 0.0))
         if expected:
-          self.assertFalse(controller.launch_assist(18.0 / 3.6, model_accel, allow_rolling=True)[0])
+          self.assertFalse(controller.launch_assist(18.0 / 3.6, model_accel, allowed=True, allow_rolling=True)[0])
 
   def test_rolling_green_ends_on_signal_loss_or_after_one_second(self):
     speed = 15.0 / 3.6
@@ -163,14 +198,14 @@ class TestTrafficLightCAN(unittest.TestCase):
         self.latch_red(controller, sm, red, speed)
         green = {**red, "ts": 100.25, "light": 2}
         controller.update(sm, speed, 0.0, False, now=100.25, tlssc_data=green)
-        controller.update(sm, speed, 0.0, False, now=100.30, tlssc_data=green)
-        self.assertTrue(controller.launch_assist(speed, -0.4, allow_rolling=True)[0])
-        now = 100.35 if signal_lost else 101.35
+        controller.update(sm, speed, 0.0, False, now=100.35, tlssc_data={**green, "ts": 100.35})
+        self.assertTrue(controller.launch_assist(speed, -0.4, allowed=True, allow_rolling=True)[0])
+        now = 100.40 if signal_lost else 101.4
         sample = {**green, "ts": now, "light": 0 if signal_lost else 2}
         controller.update(sm, speed, 0.0, False, now=now, tlssc_data=sample)
-        self.assertFalse(controller.launch_assist(speed, -0.4, allow_rolling=True)[0])
+        self.assertFalse(controller.launch_assist(speed, -0.4, allowed=True, allow_rolling=True)[0])
 
-  def test_pedal_override_in_dark_stop_requires_fresh_signal_for_launch_assist(self):
+  def test_pedal_override_in_dark_stop_never_arms_launch(self):
     for source_age in (0.0, 1.2):
       with self.subTest(source_age=source_age):
         controller, sm, red = self.make_planner()
@@ -179,7 +214,7 @@ class TestTrafficLightCAN(unittest.TestCase):
         dark = {**red, "ts": now - source_age, "ctype": 2, "light": 0, "vL": 0}
         sm["carState"].gasPressed = True
         self.assertEqual(controller.update(sm, 0.0, 0.0, False, now=now, tlssc_data=dark), (ACCEL_MAX, False))
-        self.assertEqual(controller.launch_assist(0.0, 0.08)[0], source_age == 0.0)
+        self.assertFalse(controller.launch_assist(0., .08, allowed=True)[0])
 
   def test_continuing_yellow_arms_fast_and_escalates_urgent_braking(self):
     controller, sm, data = self.make_planner()
@@ -234,14 +269,15 @@ class TestTrafficLightCAN(unittest.TestCase):
     self.assertEqual(v2, 0.0)
     self.assertGreaterEqual(min_accel2, controller2.brake_profile["a_min"] - 1e-6)
 
-  def drive_to_stop(self, controller, sm, data, v, dist, frames, light_at=lambda tick, dist: 1, dist_at=None):
+  def drive_to_stop(self, controller, sm, data, v, dist, frames, light_at=lambda tick, dist: 1, dist_at=None, period=1):
     """Closed-loop approach: TLSSC alone brakes; returns (min accel, final speed, final distance, accels)."""
     accels = []
     for tick in range(1, frames):
       now = 100.0 + tick * 0.05
       reported = dist if dist_at is None else dist_at(tick, dist)
       light = light_at(tick, dist)
-      sample = {**data, "ts": now, "sm": 2, "ctype": 3, "light": light, "vL": 1 if light else 0, "dist": float(round(reported))}
+      if (tick - 1) % period == 0:
+        sample = {**data, "ts": now, "sm": 2, "ctype": 3, "light": light, "vL": 1 if light else 0, "dist": float(round(reported))}
       accel, stop = controller.update(sm, v, 0.0, False, now=now, tlssc_data=sample)
       if accel < ACCEL_MAX:
         v = max(0.0, v + accel * 0.05)
@@ -312,13 +348,39 @@ class TestTrafficLightCAN(unittest.TestCase):
       self.assertTrue(controller.red_active and controller.red_latched)
       self.assertLess(a, 0)
 
-  def test_reachable_late_red_still_stops(self):
-    # Route 000000d1 t=60: red first at 23 m @ 40 km/h needs ~-3.3 m/s^2 -> still stop (do not run the red)
-    controller, sm, data = self.make_planner()
-    controller.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[2]
-    _, _, _, accels = self.drive_to_stop(controller, sm, data, 40.0 / 3.6, 23.0, 10)
-    self.assertTrue(controller.red_active and controller.red_latched)
-    self.assertLess(accels[-1], 0.0)  # jerk-limited ramp has started
+  def test_first_red_budget_against_final_stop_position(self):
+    from openpilot.selfdrive.controls.lib.tesla_signal import stop_envelope
+    for kmh, start, risk in ((40, 23, True), (50, 35, True), (30, 45, False), (40, 60, False), (50, 80, False)):
+      for period in (1, 2, 10):  # 20, 10 and 2 Hz CAN input against the 20 Hz planner
+        with self.subTest(kmh=kmh, start=start, period=period):
+          controller, sm, data = self.make_planner()
+          controller.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[2]
+          estimate = stop_envelope(kmh/3.6, start, 0., controller.brake_profile)
+          self.assertEqual(estimate["risk"] == "line", risk)
+          _, v, margin, _ = self.drive_to_stop(controller, sm, data, kmh/3.6, start, 400, dist_at=lambda i, d: max(0., d), period=period)
+          self.assertEqual(v, 0.)
+          if margin <= 0:
+            self.assertEqual(estimate["risk"], "line")
+          if not risk:
+            self.assertGreater(margin, 0.)
+
+  def test_delay_and_terminal_ramp(self):
+    from openpilot.tools.tesla_stop_replay import approach
+    for kmh, distance in ((40, 23), (50, 35), (30, 45), (40, 60), (50, 80)):
+      for period in (2, 10):
+        for lag in (0, 3, 6, 10):
+          results = []
+          for soften in (False, True):
+            c, sm, _ = self.make_planner()
+            c.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[2]
+            results.append(approach(c, sm, kmh/3.6, distance, delay_ticks=lag, period=period, soften=soften))
+          (base, peak), (candidate, modified_peak) = results
+          if distance in (23, 35):
+            self.assertLess(base, 0.)
+            self.assertAlmostEqual(candidate, base)
+          else:
+            self.assertGreater(min(base, candidate), 0.)
+            self.assertLessEqual(modified_peak, peak + 1e-6)
 
   def test_single_frame_distance_jump_does_not_ease_braking(self):
     controller, sm, data = self.make_planner()

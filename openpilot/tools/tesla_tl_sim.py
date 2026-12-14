@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import inspect
 import json
 import math
 import subprocess
@@ -143,11 +144,11 @@ def synthetic_frames(timeline, line: float, until: float, hz: float = 4.0, sm: i
   return frames
 
 
-def flashing(t_from: float, t_to: float, period: float = 1.0):
-  """GREEN/OFF alternation (half a period each) from t_from, then YELLOW at t_to."""
+def flashing(t_from: float, t_to: float, period: float = 1.0, dark: int = OFF):
+  """GREEN/dark alternation (half a period each) from t_from, then YELLOW at t_to."""
   out, t = [], t_from
   while t < t_to:
-    out += [(t, GREEN), (t + period / 2, OFF)]
+    out += [(t, GREEN), (t + period / 2, dark)]
     t += period
   return out + [(t_to, YELLOW)]
 
@@ -164,14 +165,19 @@ def scenarios() -> dict[str, Scenario]:
   # 30 km/h steady, red seen at 100 m: room to lift the throttle before braking starts.
   s["red_30kph_from_100m"] = Scenario("red_30kph_from_100m", 30 * kph, 30 * kph, 25.0,
                                       synthetic_frames([(0.0, RED)], 100.0, 25.0))
-  # Flashing green that is comfortably stoppable: confirmed ~70 m from the line at 50 km/h.
-  s["flash_green_stoppable"] = Scenario("flash_green_stoppable", 50 * kph, 50 * kph, 22.0,
+  # Flashing green that is comfortably stoppable: confirmed (third dark edge) ~88 m from the line at 50 km/h, as in
+  # drive 000000d3 at 290.7 s.
+  s["flash_green_stoppable"] = Scenario("flash_green_stoppable", 50 * kph, 50 * kph, 25.0,
                                         synthetic_frames([(0.0, GREEN)] + flashing(2.0, 5.0) + [(8.0, RED)],
-                                                         120.0, 22.0), green_t=None)
+                                                         150.0, 25.0, hz=10.0), green_t=None)
+  # Same, the way this car reports it: the dark half of the flash comes as NONE (drive 000000d3 at 288-291 s).
+  s["flash_green_none_stoppable"] = Scenario("flash_green_none_stoppable", 50 * kph, 50 * kph, 25.0,
+                                             synthetic_frames([(0.0, GREEN)] + flashing(2.0, 5.0, dark=NONE) +
+                                                              [(8.0, RED)], 150.0, 25.0, hz=10.0), green_t=None)
   # Flashing green too close to stop comfortably: starts ~25 m from the line at 50 km/h -> carry on through.
   s["flash_green_too_close"] = Scenario("flash_green_too_close", 50 * kph, 50 * kph, 8.0,
                                         synthetic_frames([(0.0, GREEN)] + flashing(1.0, 4.0) + [(7.0, RED)],
-                                                         39.0, 8.0))
+                                                         39.0, 8.0, hz=10.0))
   # Queue: red at 80 m, a car ahead braking to a stop ~22 m before the line, then crawling up after green.
   s["queue_behind_lead"] = Scenario("queue_behind_lead", 40 * kph, 40 * kph, 45.0,
                                     synthetic_frames([(0.0, RED), (30.0, GREEN)], 80.0, 45.0),
@@ -274,7 +280,11 @@ def run(sc: Scenario, controller_cls, trace: bool = False) -> dict:
       s_star = 3.5 + v * 1.2 + v * (v - lead.v) / (2 * math.sqrt(1.5 * 2.0))
       a_lead = max(-3.5, min(1.5, 1.5 * (1 - (v / max(sc.v_set, 1.0)) ** 4 - (max(s_star, 0.1) / max(gap - 0.0, 0.1)) ** 2)))
     a_base = a_cruise
-    launch_active, a_launch = ctl.launch_assist(v, a_cruise) if hasattr(ctl, "launch_assist") else (False, 0.0)
+    if "allowed" in inspect.signature(ctl.launch_assist).parameters:
+      # Refactored planner: the green boost never runs while the camera/radar reports a car ahead.
+      launch_active, a_launch = ctl.launch_assist(v, a_cruise, allowed=not lead_ns.present, allow_rolling=True)
+    else:
+      launch_active, a_launch = ctl.launch_assist(v, a_cruise)
     if launch_active:
       a_base = max(a_base, a_launch)
       if out["launch_t"] is None:

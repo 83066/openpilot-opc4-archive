@@ -13,7 +13,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.tesla_custom_config import GAS_COAST_PROFILES, load_config as load_custom_config
-from openpilot.selfdrive.controls.lib.tesla_tlssc import LAUNCH_E2E_ABORT, TeslaTlsscController
+from openpilot.selfdrive.controls.lib.tesla_tlssc import TeslaTlsscController
 from openpilot.selfdrive.controls.lib.tesla_drive_assist import (
   AutoPersonalityController,
   ConditionalExperimentalController,
@@ -218,34 +218,29 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     now_ns = time.monotonic_ns()
     launch_valid = launch_inputs_valid(sm, now_ns)
     model_stop = model_action.shouldStop or output_should_stop_e2e
-    model_braking = min(output_a_target_e2e, model_action.desiredAcceleration) < 0
-    allow_rolling_launch = (
-      launch_valid and not _lead_one.present
-      and not model_stop
-      and model_action.desiredAcceleration > LAUNCH_E2E_ABORT
-    )
-    # Green-light launch assist: lift the e2e candidate out of its ~+0.1 m/s^2 standstill dither so longcontrol
-    # leaves 'stopping'. MPC (lead) and cruise still bind through min(); a hard e2e brake aborts the assist.
-    launch_active, a_launch = self.tesla_tlssc.launch_assist(v_ego, output_a_target_e2e, allow_rolling=allow_rolling_launch)
-    standstill_launch_active = launch_active and not self.tesla_tlssc.launch_rolling
-    if launch_active:
-      output_a_target_e2e = max(output_a_target_e2e, a_launch)
-    if standstill_launch_active:
-      output_should_stop_e2e = False
-
-    # Stop-and-go lead pull-away launch assist: clears E2E standstill hesitation when lead car moves off.
+    # Read the P4 once, before either launch path. Missing measurements cannot authorise a boost.
+    p4 = self.lead_pullaway.p4_radar
+    p4_blocked = p4.poll_front_blocked(op_active=bool(sm['selfdriveState'].active or sm['selfdriveState'].enabled))
     red_light_blocking = (
-      self.tesla_tlssc.tl_red_visible or self.tesla_tlssc.red_active or self.tesla_tlssc.red_latched
+      self.tesla_tlssc.signal_ambiguous or self.tesla_tlssc.green_pending
+      or self.tesla_tlssc.tl_red_visible or self.tesla_tlssc.red_active or self.tesla_tlssc.red_latched
       or self.tesla_tlssc.braking or a_tlssc < ACCEL_MAX or should_stop_tlssc
     )
     launch_ok = (launch_valid and engaged and not reset_state and self.CP.openpilotLongitudinalControl and sm['carControl'].longActive
                  and not sm['carState'].gasPressed and not sm['carState'].stockFcw and not sm['carState'].stockAeb
                  and not self.fcw and not self.mpc.solution_status
-                 and self.mpc.source == LongitudinalPlanSource.lead0 and not cruise_should_stop
-                 and not model_stop and not model_braking and self.a_cruise > 0)
+                 and not red_light_blocking and not p4_blocked and p4.launch_clear(time.monotonic())
+                 and not cruise_should_stop and self.a_cruise > 0 and not output_should_stop_mpc and output_a_target_mpc > 0
+                 and not model_stop and output_a_target_e2e >= 0 and model_action.desiredAcceleration >= 0)
+    launch_active, a_launch = self.tesla_tlssc.launch_assist(
+      v_ego, output_a_target_e2e, allowed=launch_ok and not _lead_one.present, allow_rolling=launch_ok)
+    if launch_active:
+      output_a_target_e2e = max(output_a_target_e2e, a_launch)
+
+    lead_ok = launch_ok and self.mpc.source == LongitudinalPlanSource.lead0
     lead_launch_active, a_lead_launch = self.lead_pullaway.update(
       v_ego=v_ego,
-      engaged=launch_ok,
+      engaged=lead_ok,
       sensors_valid=launch_valid,
       track_id=_lead_one.radarTrackId,
       red_light_blocking=red_light_blocking,
@@ -257,11 +252,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       mpc_should_stop=output_should_stop_mpc,
       e2e_a=output_a_target_e2e,
       dt=self.dt,
-      op_active=bool(sm['selfdriveState'].active or sm['selfdriveState'].enabled),
+      p4_blocked=p4_blocked,
     )
     if lead_launch_active:
       output_a_target_e2e = max(output_a_target_e2e, a_lead_launch)
-      output_should_stop_e2e = False
 
     # Stop-and-go follow relax: while the lead clearly pulls away, let the model's accel through the lead MPC's
     # long standoff (bounded by a relaxed city gap and a lead-emergency-brake stop check; see tesla_drive_assist).
@@ -278,7 +272,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       e2e_a=min(float(model_action.desiredAcceleration), output_a_target_e2e),
       dt=self.dt,
       a_lead=_lead_one.aLeadK,
-      single_lead_valid=lead_launch_active and launch_ok,
+      single_lead_valid=lead_launch_active and lead_ok,
     )
     if relax_active:
       output_a_target_mpc = a_relax
@@ -325,9 +319,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     else:
       output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
       self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
-    if standstill_launch_active or lead_launch_active:
-      # Only a real stop request (final target still below should_stop()'s threshold, e.g. lead MPC) keeps it stopped
-      self.output_should_stop = should_stop(v_ego, output_a_target)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
     if _corner_on or _center_aeb_on:
       brake_trace(self.lead_pullaway.p4_radar, candidates, _corner_on, _center_aeb_on,

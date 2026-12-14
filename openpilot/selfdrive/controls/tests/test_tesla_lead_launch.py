@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 import types
 import unittest
 from unittest.mock import patch
@@ -111,9 +112,15 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     sm = unittest.mock.MagicMock()
     sm.all_checks.return_value = True
     sm.__getitem__.return_value.canValid = True
+    errors = types.SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False)
+    sm.__getitem__.return_value.radarErrors = errors
     sm.__getitem__.return_value.leadTwo.present = False
     sm.logMonoTime = {k: 1_000_000_000 for k in ('carState', 'modelV2', 'radarState', 'carControl', 'controlsState', 'selfdriveState')}
     self.assertTrue(launch_inputs_valid(sm, 1_050_000_000))
+    for key in vars(errors):
+      setattr(errors, key, True)
+      self.assertFalse(launch_inputs_valid(sm, 1_050_000_000))
+      setattr(errors, key, False)
     sm.__getitem__.return_value.leadTwo.present = True
     self.assertFalse(launch_inputs_valid(sm, 1_050_000_000))
     sm.__getitem__.return_value.leadTwo.present = False
@@ -281,6 +288,7 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     from openpilot.selfdrive.controls.lib.tesla_tlssc import ACCEL_MAX, TeslaTlsscController
 
     tlssc = TeslaTlsscController(dt=0.05)
+    tlssc.p4_lead = SimpleNamespace(get=lambda now_ns=None: None)  # never the live /dev/shm 0x5D9 relay
     tlssc._refresh_enabled = lambda: True
     tlssc._publish_ui_state = lambda *_a, **_kw: None
     sm = {
@@ -536,7 +544,40 @@ class TestRadarFrames(unittest.TestCase):
   def test_repeat_reorder_and_wrap(self):
     for frame, t in [(0xffffffff,10.), (0xffffffff,10.1), (0xfffffffe,10.2)]:
       self.assertFalse(self.feed(frame, t))
-    self.assertTrue(self.feed(0, 10.3))
+    self.assertFalse(self.feed(0, 10.3))  # old observation outside the confirmation window
+    self.assertEqual(self.r.front_frame, 0)
+    self.assertTrue(self.feed(1, 10.4))
+
+  def packet(self, boot, seq, frame, t, source, probes):
+    import json
+    d = dict(ok=True, boot=boot, seq=seq, front_frames=frame, front_ms=source, front_age_ms=10,
+             front=probes, front_min_cm=min(probes))
+    return self.r.ingest_payload(json.dumps(d).encode(), now=t, sender_ip="192.168.43.131")
+
+  def test_reboot_recovers_immediately_and_rejects_previous_boot(self):
+    clear, near = [500]*6, [45]*6
+    self.packet(22, 4000, 10000, 10., 700000, clear)
+    self.assertTrue(self.r.launch_clear(10.01))
+    self.assertTrue(self.packet(23, 1, 1, 12., 40, near))
+    self.assertTrue(self.r.front_blocked)
+    self.assertFalse(self.r.launch_clear(12.01))
+    self.assertFalse(self.packet(22, 4001, 10003, 12.05, 700100, clear))
+    self.assertEqual(self.r.front_frame, 1)
+    self.packet(23, 2, 4, 12.1, 140, near)
+    self.assertTrue(self.r.center_aeb_accel(3., True, False, now=12.11)[0])
+
+  def test_only_consistent_samples_count(self):
+    near = [500, 70, 130, 500, 500, 500]
+    for t, seq, source, probes in ((10.45, 2, 1450, near), (10., 2, 1100, near),
+                                  (10.1, 3, 1100, near), (10.1, 2, 1450, near),
+                                  (10.1, 2, 1100, near[::-1])):
+      self.r = P4RadarUdpClient(enabled=False)
+      self.packet(22, 1, 10, 10., 1000, near)
+      self.packet(22, seq, 13, t, source, probes)
+      self.assertFalse(self.r.center_aeb_accel(3., True, False, now=t+.01)[0])
+      self.packet(22, seq+1, 16, t+.1, source+100, probes)
+      self.assertTrue(self.r.center_aeb_accel(3., True, False, now=t+.11)[0])
+
 
   def test_age_budget(self):
     self.feed(1, 10., 450)
