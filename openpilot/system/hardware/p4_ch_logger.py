@@ -12,6 +12,7 @@ from openpilot.selfdrive.controls.lib import p4_link
 from openpilot.system.hardware import p4_diag
 from openpilot.system.hardware.p4_ch import Decoder
 from openpilot.system.hardware.p4_shadow import Shadow
+from openpilot.system.hardware.p4_observations import DriverProfile, Pedal
 from openpilot.system.hardware.p4_driver import DriverLog, SERVICES
 
 ROOT = Path("/data/p4_ch_logs")
@@ -52,7 +53,7 @@ def open_segment(root, route, stamp):
   return (root / f"ch-{route}-{stamp}.jsonl").open("x", encoding="utf-8")
 
 
-def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
+def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None):
   start = time.monotonic()
   rotate = renew_at = start
   out = ip = last_rx = None
@@ -60,6 +61,8 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
   tracker = p4_diag.Tracker()
   shadow = Shadow()
   driver = DriverLog()
+  pedal = Pedal()
+  profile = DriverProfile()
   sample_at = no_radar_at = start
   with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as diag:
     diag.bind(p4_diag.ADDRESS)
@@ -89,13 +92,15 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
           out.flush()
           renew_at = now + 1
         if sm is not None and now >= sample_at:
+          if read_can is not None:
+            pedal.receive(read_can)
           sm.update(0)
           shadow.update(sm)
           driver.ingest(sm)
           sample_at = now + .025
           if now >= no_radar_at:
             stamp = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-            out.write(json.dumps({"driver_ns": stamp, "driver": driver.snapshot(stamp)}, separators=(",", ":")) + "\n")
+            out.write(json.dumps({"driver_ns": stamp, "driver": driver.snapshot(stamp), "pedal": pedal.at(stamp)}, separators=(",", ":")) + "\n")
             no_radar_at = now + .1
         ready = select.select([diag, sock], [], [], .025)[0]
         if diag in ready:
@@ -114,6 +119,10 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
               if sm is not None:
                 driver.ingest(sm)
                 row["driver"] = driver.compare(row)
+                row["pedal"] = pedal.at(row["rx_ns"])
+                lead, _ = shadow.at("radarState", row["rx_ns"])
+                cs, _ = shadow.at("carState", row["rx_ns"])
+                row["profile"] = profile.update(row, lead, signal=not cs or cs[4])
                 no_radar_at = time.monotonic() + .2
             except (KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError):
               row["shadow"] = {"status": "invalid_input"}
@@ -144,6 +153,7 @@ def main():
   from openpilot.common.swaglog import cloudlog
   import openpilot.cereal.messaging as messaging
   sm = messaging.SubMaster(list(SERVICES))
+  can_sock = messaging.sub_sock("can", conflate=False)
   params = Params()
   while True:
     route = params.get("CurrentRoute")
@@ -151,7 +161,8 @@ def main():
       time.sleep(.05)
       continue
     try:
-      record(route.decode() if isinstance(route, bytes) else route, sm=sm)
+      record(route.decode() if isinstance(route, bytes) else route, sm=sm,
+             read_can=lambda: messaging.recv_one_or_none(can_sock))
     except (OSError, ValueError):
       cloudlog.exception("P4 CH logger paused")
       time.sleep(5)

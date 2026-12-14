@@ -2,6 +2,8 @@
 from collections import deque
 import math
 
+from openpilot.system.hardware.p4_observations import SecondTrend, proximity
+
 MS = 1_000_000
 TTL = {"carState": 100, "modelV2": 150, "radarState": 150, "0x239": 250, "0x247": 250,
        "0x24a": 250, "0x399": 700, "0x389": 750, "0x238": 1000, "0x5d9": 1000,
@@ -12,7 +14,8 @@ def sample(key, msg):
   if key == "carState":
     return [msg.vEgo, msg.leftBlindspot, msg.rightBlindspot, msg.steeringPressed, msg.leftBlinker or msg.rightBlinker]
   if key == "radarState":
-    return [lead.dRel if lead.present else None for lead in (msg.leadOne, msg.leadTwo)]
+    return [msg.leadOne.dRel if msg.leadOne.present else None, msg.leadTwo.dRel if msg.leadTwo.present else None,
+            msg.leadOne.vRel, msg.leadOne.yRel]
   if len(msg.laneLines) < 4 or len(msg.roadEdges) < 2 or len(msg.laneLineProbs) < 4 or len(msg.roadEdgeStds) < 2:
     return None
   lines = [msg.laneLines[1], msg.laneLines[2], msg.roadEdges[0], msg.roadEdges[1]]
@@ -47,6 +50,8 @@ class Shadow:
   def __init__(self):
     self.history = {k: deque(maxlen=24) for k in TTL}
     self.last = self.rear_since = self.boot = self.peer = None
+    self.trend = SecondTrend()
+    self.prev_front = self.last_near = None
 
   def add(self, key, t, value):
     q = self.history[key]
@@ -63,6 +68,7 @@ class Shadow:
           self.add(k, sm.logMonoTime[k], sample(k, sm[k]) if sm.valid[k] else None)
 
   def reset_ch(self):
+    self.trend = SecondTrend()
     for k in TTL:
       if k.startswith("0x"):
         self.history[k].clear()
@@ -74,7 +80,10 @@ class Shadow:
       k = f.get("id")
       if k not in TTL or (k == "0x5d9" and f.get("mux", f.get("values", {}).get("mux")) != 4):
         continue
-      self.add(k, t, None if "error" in f else f.get("values"))
+      value = None if "error" in f else f.get("values")
+      self.add(k, t, value)
+      if k == "0x5d9":
+        self.trend.observe(t, value or {})
 
   def at(self, key, t):
     for stamp, value in reversed(self.history[key]):
@@ -117,6 +126,13 @@ class Shadow:
       self.rear_since = None
     elif self.rear_since is None or not continuous:
       self.rear_since = t
+    near = proximity(f, b, self.prev_front, continuous)
+    self.prev_front = f
+    if not continuous or space in ("unknown", "outside_speed"):
+      self.last_near = None
+    if space in ("both", "front_only"):
+      self.last_near = t
+    near["after_front"] = bool(space == "rear_only" and self.last_near and t-self.last_near <= 3000*MS)
     self.last = (t, frames)
     lanes = ch("0x239")
     width = None
@@ -158,9 +174,15 @@ class Shadow:
         change_check = "oem_only" if active else "op_only"
       else:
         change_check = "both_active" if active else "neither_active"
-    return {"status": "shadow", "age_ms": ages, "space": space,
+    direction = vision_check(f, cs, m)
+    # Unknown, insufficient room or a near rear return must not imply clearance.
+    gate = "not_requested" if direction == "none" else "hold"
+    if direction == "no_near_conflict" and b and min(b) > 100 and continuous:
+      gate = "review"
+    return {"near": near, "direction_gate": gate, "trend": self.trend.at(t, diff1),
+            "status": "shadow", "age_ms": ages, "space": space,
             "rear_only_ms": (t-self.rear_since)//MS if self.rear_since is not None else 0,
-            "direction": vision_check(f, cs, m), "lane_delta_m": diff,
+            "direction": direction, "lane_delta_m": diff,
             "lane_check": "unknown" if diff is None else ("disagree" if abs(diff) > .5 else "within_0.5"),
             "first_delta_m": diff1, "second": second, "second_ch_m": two,
             "road_type": road_type, "road_class": road_class, "controlled_access": road.get("UI_controlledAccess") if road_class is not None else None,
