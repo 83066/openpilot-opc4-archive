@@ -361,7 +361,14 @@ class ModelManagerSP:
       if self._download_interrupted():
         raise DownloadCancelled("Download cancelled")
       self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.downloaded
-      self.params.put(ACTIVE_BUNDLE_KEYS[source], model_bundle.to_dict(), block=True)
+      entry = model_bundle.to_dict()
+      held = self.params.get(ACTIVE_BUNDLE_KEYS[source]) if source == "chestnut" else None
+      if (not entry.get("models") and self.chestnut_owner and isinstance(held, dict) and held.get("models")
+          and held.get("ref") == entry.get("ref")):
+        # jetlink's entry of the chestnut's own model (no files: a Jetson holds them): keep the files the
+        # slot already has, or modeld starts on the small model (2026-12-15)
+        entry["models"] = held["models"]
+      self.params.put(ACTIVE_BUNDLE_KEYS[source], entry, block=True)
       self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
 
     except Exception:
@@ -401,7 +408,7 @@ class ModelManagerSP:
       if not any(bundle.ref == ref for bundle in self.source_models.get("chestnut", [])):
         return  # the catalog has not loaded yet
       bundle = None
-    elif (bundle := get_selected_bundle(self.params, "chestnut")) is None:
+    elif (bundle := get_selected_bundle(self.params, "chestnut")) is None or not bundle.models:
       return
     self._big_files_checked.add(ref)
     if bundle is None or not _bundle_is_valid_locally(bundle):
@@ -423,7 +430,20 @@ class ModelManagerSP:
       last_ref = ref_to_download
       resolved = resolve_bundle_by_ref(ref_to_download, self.source_models)
       if not resolved:
-        return
+        big_models = self.source_models.get("chestnut", [])
+        # A pending pick can outlive a cable change and refer to the other catalog's build.
+        other = self.model_fetcher.big_cache.for_hardware(self.chestnut_present) if big_models else {}
+        old_pick = next((b for b in other.get("bundles", []) if b.get("ref") == ref_to_download), None)
+        if old_pick is None:
+          return
+        replacement = max((b for b in big_models if b.internalName == old_pick.get("short_name")
+                           or b.displayName == old_pick.get("display_name")), key=lambda b: b.index, default=None)
+        if replacement is None:
+          cloudlog.warning(f"Queued model {ref_to_download} is unavailable for the current accelerator")
+          self._download_ref = ref_to_download
+          self._release_download_ref()
+          return
+        resolved = (replacement, "chestnut")
       model_to_download, source = resolved
       self._download_ref = ref_to_download
       try:

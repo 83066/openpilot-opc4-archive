@@ -149,7 +149,8 @@ def _big_files_ready(params: Params, bundle: custom.ModelManagerSP.ModelBundle) 
   if downloading == bundle.ref:
     return False
   model_root = Paths.model_root()
-  return all(os.path.isfile(os.path.join(model_root, name)) for name, _ in _bundle_artifacts(bundle))
+  artifacts = _bundle_artifacts(bundle)
+  return bool(artifacts) and all(os.path.isfile(os.path.join(model_root, name)) for name, _ in artifacts)
 
 
 def resolve_bundle_by_ref(
@@ -175,7 +176,7 @@ def _validate_active_bundle(params: Params, source: str, available_bundles: list
   if not raw_bundle:
     return None
 
-  if _LAST_VALIDATED_RAW.get(key) == raw_bundle:
+  if source != "chestnut" and _LAST_VALIDATED_RAW.get(key) == raw_bundle:
     return None
 
   active_bundle = _parse_active_bundle(raw_bundle)
@@ -184,9 +185,18 @@ def _validate_active_bundle(params: Params, source: str, available_bundles: list
     # the catalog lists the big pick under another entry (jetlink's list in place of sunnypilot's, or
     # a rebuild): the slot takes the new entry in place. Emptied, even for the tick before the pick is
     # carried over, jetlink would take it for the Default chosen and pick that on the Jetson too
-    cloudlog.warning(f"Active model bundle for {source} is listed anew; updating it in place")
     listed.status = custom.ModelManagerSP.DownloadStatus.downloaded
-    params.put(key, listed.to_dict(), block=True)
+    entry = listed.to_dict()
+    if not _bundle_artifacts(listed) and _bundle_artifacts(active_bundle) and params.get_bool("ChestnutSeen"):
+      # jetlink's list (no files: a Jetson holds them) stands in while the chestnut is not yet found at boot.
+      # On a comma that has a chestnut the slot keeps its files, or modeld starts on the small model
+      # (2026-12-15: the car was started 30 s after boot and drove without the chestnut).
+      entry["models"] = raw_bundle["models"]
+      if entry == raw_bundle:
+        _LAST_VALIDATED_RAW[key] = raw_bundle
+        return None
+    cloudlog.warning(f"Active model bundle for {source} is listed anew; updating it in place")
+    params.put(key, entry, block=True)
     _LAST_VALIDATED_RAW[key] = params.get(key)
     return None
   if active_bundle is None or _bundle_needs_reset(active_bundle, available_bundles, check_files):

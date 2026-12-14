@@ -382,6 +382,20 @@ class TestRefreshOnAJetlinkDevice(RefreshTest):
     self.assertEqual((slot['ref'], slot['models']), (V4, []))
     self.assertEqual(jetlink_adapter.status().model, 'Cinque Terre V4 (October 01, 2026)')
 
+  def test_a_comma_with_a_chestnut_keeps_its_files_while_jetlinks_list_stands_in(self):
+    # at boot the chestnut is found some seconds late and jetlink's list stands in: the slot must keep the
+    # chestnut's files, or a car started then drives on the small model (2026-12-15)
+    self.params.put_bool("ChestnutSeen", True)
+    held = ModelParser.parse_models({'bundles': [bundle(V4, 13, 'Cinque Terre V4')]})[0].to_dict()
+    self.params.put(KEYS.big_model, held, block=True)
+    self.new_process()
+    for _ in range(2):
+      self.tick()
+    slot = self.params.get(KEYS.big_model)
+    self.assertEqual(slot['ref'], V4)
+    self.assertEqual(slot['models'], held['models'])
+    self.assertTrue(slot['models'])
+
   def test_with_the_link_off_a_refresh_is_the_same(self):
     # the list follows the hardware, not the setting, so a pick made with the
     # link off is still listed when it is turned on
