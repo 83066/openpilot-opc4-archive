@@ -2,6 +2,7 @@
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
+from openpilot.system.hardware.p4_diag import brake_trace
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.cereal import log
 from openpilot.common.constants import CV
@@ -296,6 +297,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       # Only a real stop request (final target still below should_stop()'s threshold, e.g. lead MPC) keeps it stopped
       self.output_should_stop = should_stop(v_ego, output_a_target)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    if _corner_on or _center_aeb_on:
+      brake_trace(self.lead_pullaway.p4_radar, candidates, _corner_on, _center_aeb_on,
+                  _hybrid_on, self.output_a_target, sm.logMonoTime["modelV2"])
     self.lead_pullaway.p4_radar.update_hard_brake(
       engaged=engaged,
       v_ego=v_ego,

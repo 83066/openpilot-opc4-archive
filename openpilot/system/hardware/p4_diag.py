@@ -22,6 +22,24 @@ def mirror(data, ip):
     _drops += 1
 
 
+def brake_trace(radar, candidates, corner, center, hybrid, target, model_ns):
+  """Mirror active candidates only. The first minimum wins ties, as in the planner."""
+  if not (corner or center):
+    return
+  try:
+    first = len(candidates) - int(corner) - int(center)
+    names = (["corner"] if corner else []) + (["center"] if center else [])
+    winner = min(range(len(candidates)), key=lambda i: candidates[i][0])
+    reason = "hybrid_override" if hybrid else ("other" if winner < first else names[winner-first])
+    trace = {"model_ns": int(model_ns), "front_frames": radar.front_frame,
+             "corner_min_cm": radar.front_corner_min_cm, "center_min_cm": radar.front_center_min_cm,
+             "confirm": radar._center_close_frames, "selected": reason, "plan_a": float(target),
+             "requests": {name: float(candidates[first+i][0]) for i, name in enumerate(names)}}
+    mirror(json.dumps(trace, allow_nan=False, separators=(",", ":")).encode(), "0.0.0.0")
+  except (TypeError, AttributeError, ValueError, IndexError, OverflowError):
+    pass
+
+
 def context(sm):
   if sm is None:
     return {}
@@ -50,6 +68,9 @@ class Tracker:
   def packet(self, buf, sm=None):
     now, drops, addr = HEADER.unpack_from(buf)
     d = json.loads(buf[HEADER.size:])
+    # This local-only tag cannot pass the wlan1 sender filter.
+    if addr == bytes(4) and isinstance(d, dict) and "requests" in d:
+      return [{"event": "p4_brake", "at_ns": now, "brake": d}]
     if not isinstance(d, dict) or d.get("ok") is not True:
       raise ValueError("invalid radar payload")
     for k in ("seq", "ms", "front_frames", "rear_frames", "front_age_ms", "rear_age_ms"):

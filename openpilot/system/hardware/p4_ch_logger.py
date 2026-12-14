@@ -1,17 +1,17 @@
 """Onroad CH diagnostics only. No CAN publisher or control dependencies."""
 import json
-import os
 from pathlib import Path
 import re
 import select
 import shutil
-from openpilot.system.hardware import p4_diag
 import socket
 import struct
 import time
 
 from openpilot.selfdrive.controls.lib import p4_link
+from openpilot.system.hardware import p4_diag
 from openpilot.system.hardware.p4_ch import Decoder
+from openpilot.system.hardware.p4_shadow import Shadow
 
 ROOT = Path("/data/p4_ch_logs")
 PORT = 19201
@@ -57,6 +57,7 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
   out = ip = last_rx = None
   decoder = Decoder()
   tracker = p4_diag.Tracker()
+  shadow = Shadow()
   with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as diag:
     diag.bind(p4_diag.ADDRESS)
     p4_link.enable_metadata(sock)
@@ -74,6 +75,7 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
           addr = lookup()
           if addr != ip:
             ip, last_rx, decoder = addr, None, Decoder()
+            shadow.reset_ch()
           if ip:
             try:
               renew(sock, ip)
@@ -93,6 +95,12 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
         else:
           rows = tracker.expire(time.clock_gettime_ns(time.CLOCK_BOOTTIME))
         for row in rows:
+          if "radar" in row:
+            try:
+              shadow.update(sm)
+              row["shadow"] = shadow.evaluate(row)
+            except (KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError):
+              row["shadow"] = {"status": "invalid_input"}
           out.write(json.dumps(row, separators=(",", ":")) + "\n")
         if sock not in ready:
           continue
@@ -105,8 +113,11 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None):
         rx = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         if last_rx is not None and now - last_rx >= 3:
           decoder = Decoder()
+          shadow.reset_ch()
         last_rx = time.monotonic()
-        out.write(json.dumps({"rx_ns": rx, "frames": decoder.batch(data, rx)}, separators=(",", ":")) + "\n")
+        frames = decoder.batch(data, rx)
+        shadow.chassis(rx, frames)
+        out.write(json.dumps({"rx_ns": rx, "frames": frames}, separators=(",", ":")) + "\n")
     finally:
       if out:
         out.close()
