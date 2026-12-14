@@ -602,8 +602,9 @@ class SideAvoidanceOffsetController:
     right_cm = _p4_probe_cm(peer.get("front_right_corner_cm"))
     if left_cm < 0 or right_cm < 0:
       return 0.0
-    left_close = (1 <= left_cm <= P4_NARROW_CLOSE_CM)
-    right_close = (1 <= right_cm <= P4_NARROW_CLOSE_CM)
+    # A close corner counts only when the adjacent inner probe also sees the object (no single-probe nudges)
+    left_close = (1 <= left_cm <= P4_NARROW_CLOSE_CM) and bool(peer.get("front_left_corner_confirmed"))
+    right_close = (1 <= right_cm <= P4_NARROW_CLOSE_CM) and bool(peer.get("front_right_corner_confirmed"))
     if left_close == right_close:
       return 0.0
     if left_close:
@@ -725,6 +726,17 @@ P4_CENTER_AEB_CM = 80             # front middle 4 probes (1..4) <= 80 cm -> sud
 P4_CENTER_AEB_MAX_V = 25.0 / 3.6  # < 25 km/h urban low-speed ultrasonic guard
 P4_CENTER_AEB_ACCEL = -2.8        # firm emergency stop (m/s^2)
 P4_CENTER_AEB_CONFIRM = 2         # 2 consecutive fresh frames (~0.20 s) to reject wind/curb spikes
+# A close reading only counts when an adjacent probe also sees something: ultrasonic fields overlap, so a real
+# obstacle within 80 cm echoes on a neighbour too. One probe alone (2026-12-14, rain: probe 3 = 61 cm with both
+# neighbours at 500 cm, 23 km/h) braked -2.8 with nothing ahead.
+P4_NEIGHBOR_CONFIRM_CM = 150
+
+
+def _p4_probe_confirmed(probes: list, idx: int, limit_cm: int) -> bool:
+  """probes[idx] is within limit_cm and at least one adjacent probe sees an object within P4_NEIGHBOR_CONFIRM_CM."""
+  if not 1 <= probes[idx] <= limit_cm:
+    return False
+  return any(0 <= j < len(probes) and 1 <= probes[j] <= P4_NEIGHBOR_CONFIRM_CM for j in (idx - 1, idx + 1))
 P4_PEER_SHM_PATH = "/dev/shm/p4_peer.json"
 P4_HELLO_INTERVAL_S = 1.0         # 1 Hz C4_HELLO heartbeat (+ instant send on op_active change)
 P4_PEER_EXPIRE_S = 6.0            # clear cached P4 IP & stop sending heartbeats after 6 s offline
@@ -767,6 +779,8 @@ class P4RadarUdpClient:
     self.rear_min_cm = -1
     self.front_blocked = False
     self.corner_close = False
+    self.front_left_corner_confirmed = False
+    self.front_right_corner_confirmed = False
     self._center_close_frames = 0
     self.preheat_on = False
     self.preheat_active = False
@@ -816,6 +830,8 @@ class P4RadarUdpClient:
           "front_left_corner_cm": self.front_left_corner_cm,
           "front_right_corner_cm": self.front_right_corner_cm,
           "front_corner_min_cm": self.front_corner_min_cm,
+          "front_left_corner_confirmed": self.front_left_corner_confirmed,
+          "front_right_corner_confirmed": self.front_right_corner_confirmed,
           "rear_min_cm": self.rear_min_cm,
           "front_blocked": self.front_blocked,
           "preheat_on": self.preheat_on,
@@ -902,8 +918,13 @@ class P4RadarUdpClient:
       self.front_blocked = fresh_on_p4 and (
         bool(d.get("front_block_100cm", False)) or (1 <= f_min <= P4_RADAR_BLOCK_CM)
       )
-      self.corner_close = fresh_on_p4 and (1 <= self.front_corner_min_cm <= P4_CORNER_GUARD_CM)
-      if frame is not None and fresh_on_p4 and (1 <= self.front_center_min_cm <= P4_CENTER_AEB_CM):
+      # Corner nudge/guard and centre AEB act only on readings confirmed by an adjacent probe
+      self.front_left_corner_confirmed = fresh_on_p4 and 1 <= probes[1] <= P4_NEIGHBOR_CONFIRM_CM
+      self.front_right_corner_confirmed = fresh_on_p4 and 1 <= probes[4] <= P4_NEIGHBOR_CONFIRM_CM
+      self.corner_close = fresh_on_p4 and (_p4_probe_confirmed(probes, 0, P4_CORNER_GUARD_CM) or
+                                           _p4_probe_confirmed(probes, 5, P4_CORNER_GUARD_CM))
+      center_confirmed = any(_p4_probe_confirmed(probes, i, P4_CENTER_AEB_CM) for i in range(1, 5))
+      if frame is not None and fresh_on_p4 and center_confirmed:
         self._center_close_frames = min(self._center_close_frames + 1, 10)
       else:
         self._center_close_frames = 0
@@ -932,6 +953,8 @@ class P4RadarUdpClient:
     self.rear_min_cm = -1
     self.front_blocked = False
     self.corner_close = False
+    self.front_left_corner_confirmed = False
+    self.front_right_corner_confirmed = False
     self._center_close_frames = 0
     self.preheat_on = False
     self.preheat_active = False

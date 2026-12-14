@@ -370,24 +370,48 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     radar.ingest_payload(b'{"ok":true,"front":[45,200,200,200,200,500],"front_min_cm":45,"front_age_ms":10}', now=10.1)
     self.assertEqual(radar.center_aeb_accel(5.0, True, False, now=10.15), (False, 0.0))
 
-    # 2. Middle 4 probes <= 80 cm: 1st frame debounces (False), 2nd consecutive frame triggers -2.8 m/s^2 (<25 kph)
-    radar.ingest_payload(b'{"ok":true,"front":[500,500,72,500,500,500],"front_min_cm":72,"front_frames":1,"front_age_ms":10}', now=10.2)
-    self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.22), (False, 0.0))
-    radar.ingest_payload(b'{"ok":true,"front":[500,500,68,500,500,500],"front_min_cm":68,"front_frames":2,"front_age_ms":10}', now=10.3)
-    self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.32), (True, -2.8))
+    # 2. A single middle probe <= 80 cm with both neighbours clear is a lone-sensor reading: never brakes
+    #    (2026-12-14 rain: probe 3 = 61 cm, neighbours 500 cm, 23 km/h, nothing ahead on camera)
+    for frame, now in ((1, 10.2), (2, 10.3), (3, 10.4)):
+      radar.ingest_payload(('{"ok":true,"front":[500,500,500,61,500,500],"front_min_cm":61,"front_frames":%d,"front_age_ms":10}'
+                            % frame).encode(), now=now)
+      self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=now + 0.02), (False, 0.0))
+
+    # 3. Middle probe <= 80 cm confirmed by its neighbour (<= 150 cm): 1st frame debounces, 2nd triggers -2.8 (<25 kph)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,72,140,500,500],"front_min_cm":72,"front_frames":4,"front_age_ms":10}', now=10.5)
+    self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.52), (False, 0.0))
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,68,130,500,500],"front_min_cm":68,"front_frames":5,"front_age_ms":10}', now=10.6)
+    self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.62), (True, -2.8))
+    # Neighbour drops out -> the next frame is unconfirmed and the brake releases
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,66,500,500,500],"front_min_cm":66,"front_frames":6,"front_age_ms":10}', now=10.7)
+    self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.72), (False, 0.0))
     # Above 25 km/h (7.5 m/s = 27 km/h) -> disabled
-    self.assertEqual(radar.center_aeb_accel(7.5, True, False, now=10.32), (False, 0.0))
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,68,130,500,500],"front_min_cm":68,"front_frames":7,"front_age_ms":10}', now=10.8)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,66,130,500,500],"front_min_cm":66,"front_frames":8,"front_age_ms":10}', now=10.9)
+    self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.92), (True, -2.8))
+    self.assertEqual(radar.center_aeb_accel(7.5, True, False, now=10.92), (False, 0.0))
+
+    # 4. Corner guard: a lone corner reading does nothing; confirmed by the inner neighbour it eases off
+    radar.ingest_payload(b'{"ok":true,"front":[45,500,500,500,500,500],"front_min_cm":45,"front_frames":9,"front_age_ms":10}', now=11.0)
+    self.assertEqual(radar.corner_guard_accel(2.0, True, False, now=11.02), (False, 0.0))
+    radar.ingest_payload(b'{"ok":true,"front":[45,120,500,500,500,500],"front_min_cm":45,"front_frames":10,"front_age_ms":10}', now=11.1)
+    self.assertEqual(radar.corner_guard_accel(2.0, True, False, now=11.12), (True, -1.0))
 
     # 3. < 30 km/h narrow-road corner differential nudge
     sa = SideAvoidanceOffsetController()
     sa._enabled = True
     cs = types.SimpleNamespace(vEgo=5.0, leftBlindspot=False, rightBlindspot=False)
     # Left corner 65 cm, right corner 250 cm -> gentle nudge right (-0.00050)
-    self.assertLess(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
+    self.assertLess(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250,
+                                                                       "front_left_corner_confirmed": True}), 0.0)
+    # Lone left corner reading (inner neighbour sees nothing) -> no nudge
+    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
     # Right corner 70 cm, left corner 500 cm -> gentle nudge left (+0.00050)
-    self.assertGreater(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 500, "front_right_corner_cm": 70}), 0.0)
+    self.assertGreater(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 500, "front_right_corner_cm": 70,
+                                                                          "front_right_corner_confirmed": True}), 0.0)
     # Both corners close -> stay centered (0.0)
-    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 70}), 0.0)
+    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 70,
+                                                                        "front_left_corner_confirmed": True, "front_right_corner_confirmed": True}), 0.0)
     # >= 30 km/h -> disabled (0.0)
     self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 31.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
 

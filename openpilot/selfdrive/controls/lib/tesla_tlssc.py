@@ -56,6 +56,17 @@ J_TLSSC_COMFORT = 1.2           # m/s^3 comfortable braking onset jerk
 J_TLSSC_URGENT = 2.2            # m/s^3 firm braking onset jerk
 J_TLSSC_RELEASE = 2.0           # m/s^3 jerk when easing off
 
+# Route 000000d1 (2026-12-14) fixes
+FINAL_SOFT_V = 18.0 / 3.6       # below this, a stop that overran the 2.5 m buffer finishes at the line instead of -2.8
+FINAL_SOFT_A = -1.5             # only when the buffer target would need harder than this
+FINAL_LINE_BUFFER_M = 1.2       # finish this far before the (dead-reckoned) stop line
+DARK_HOLD_S = 3.0               # keep braking while Tesla drops the colour (NONE) but still tracks the same intersection
+SAME_INTERSECTION_SLACK_M = 8.0 # stop-line distance may jitter up this much and still be the same intersection
+A_ARM_MAX = 4.0                 # a new red that needs harder than this to stop before the line is proceeded through
+PASSING_CLEAR_DIST_M = 30.0     # ...and red is ignored until the next intersection appears beyond this distance
+PASSING_CLEAR_V = 2.0           # ...or the car has nearly stopped
+DIST_JUMP_ACCEPT_S = 1.0        # single-frame stop-line jumps away (74 -> 118 m, 11 -> 84 m) are ignored this long
+
 # Highway / closed-access suppression thresholds
 HIGHWAY_CONFIRM_S = 0.40        # Debounce UI_controlledAccess=1
 HIGHWAY_HOLDOFF_S = 2.50        # Stay suppressed briefly when leaving controlled access
@@ -140,6 +151,10 @@ class TeslaTlsscController:
     self.highway_confirm_s = 0.0
     self.highway_hold_until = -10.0
     self.highway_suppressed = False
+    self.passing = False
+    self.dark_s = 0.0
+    self.dist_age = 0.0
+    self.jump_s = 0.0
     self._reset_launch()
 
   def _reset_launch(self) -> None:
@@ -220,6 +235,8 @@ class TeslaTlsscController:
     self.red_latched = False
     self.braking = False
     self.last_accel = 0.0
+    self.dark_s = 0.0
+    self.jump_s = 0.0
 
   def _refresh_enabled(self) -> bool:
     if not self.is_tesla:
@@ -263,6 +280,7 @@ class TeslaTlsscController:
     data = tlssc_data if tlssc_data is not None else read_tlssc_shm(self.shm_path)
     source_ts = float(data.get("ts", 0.0)) if data else 0.0
     data_ok = source_ts > 0.0 and -CAN_FUTURE_TOLERANCE_S <= can_now - source_ts <= SHM_STALE_S
+    self.dist_age = max(0.0, can_now - source_ts) if data_ok else 0.0
     light_now = int(data.get("light", 0)) if data_ok else LIGHT_NONE
     vl_now = int(data.get("vL", 0)) if data_ok else 0
     ctype_now = int(data.get("ctype", 0)) if data_ok else 0
@@ -374,10 +392,26 @@ class TeslaTlsscController:
       self.green_confirm_s = 0.0
 
     # 4. Red / stoppable yellow confirmation + near-line blindspot latch
+    if self.passing and ((dist_valid and dist > PASSING_CLEAR_DIST_M) or v_ego < PASSING_CLEAR_V):
+      self.passing = False
+    if (red_now or yellow_now) and not (self.red_active or self.red_latched):
+      # Red that appears at/after the stop line (Tesla often shows the next or crossing light once dist hits 0):
+      # stopping before the line is no longer possible, so do not slam the brakes in the intersection.
+      if self.passing or (v_ego ** 2) / (2.0 * A_ARM_MAX) > dist:
+        self.passing = True
+        self.red_confirm_s = 0.0
+        return ACCEL_MAX, False
     if red_now or yellow_now:
       self.red_confirm_s += self.dt
       self.lost_s = 0.0
-      self.last_dist = dist
+      self.dark_s = 0.0
+      if self.red_active and dist > self.last_dist + SAME_INTERSECTION_SLACK_M and self.jump_s < DIST_JUMP_ACCEPT_S:
+        # Implausible jump away from an armed stop line: dead-reckon instead of easing off the brake
+        self.jump_s += self.dt
+        self.last_dist = max(self.last_dist - v_ego * self.dt, 0.0)
+      else:
+        self.jump_s = 0.0
+        self.last_dist = dist
       confirm_needed = CONFIRM_YELLOW_S if yellow_now else CONFIRM_RED_S
       if self.red_confirm_s >= confirm_needed:
         self.red_active = True
@@ -399,12 +433,22 @@ class TeslaTlsscController:
           self._clear_stop()
           return ACCEL_MAX, False
     elif self.red_active:
-      # Far unlatched red signal disappeared -> release after debounce
       self.red_confirm_s = 0.0
-      self.lost_s += self.dt
-      if self.lost_s >= FAR_DROP_RELEASE_S:
-        self._clear_stop()
-        return ACCEL_MAX, False
+      same_intersection = (ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid and
+                           dist <= self.last_dist + SAME_INTERSECTION_SLACK_M)
+      if same_intersection and self.dark_s < DARK_HOLD_S:
+        # Colour dropped to NONE but the stop line is still tracked: keep the stop instead of releasing and
+        # re-braking harder when red returns (2026-12-14: NONE at 35/24 m, red back at 16 m -> -2.6).
+        self.dark_s += self.dt
+        self.last_dist = dist
+        if dist <= LATCH_DIST_M:
+          self.red_latched = True
+      else:
+        # Far unlatched red signal disappeared -> release after debounce
+        self.lost_s += self.dt
+        if self.lost_s >= FAR_DROP_RELEASE_S:
+          self._clear_stop()
+          return ACCEL_MAX, False
     else:
       self.red_confirm_s = 0.0
       return ACCEL_MAX, False
@@ -429,6 +473,10 @@ class TeslaTlsscController:
       return ACCEL_MAX, False
 
     a_req = -(v_ego ** 2) / (2.0 * max(d_eff, 0.5))
+    if v_ego < FINAL_SOFT_V and a_req < FINAL_SOFT_A:
+      # Crawling inside the 2.5 m buffer: finish just before the line rather than a -2.8 last-second jerk.
+      dist_now = self.last_dist - v_ego * self.dist_age
+      a_req = max(a_req, -(v_ego ** 2) / (2.0 * max(dist_now - FINAL_LINE_BUFFER_M, 0.3)))
 
     if not self.braking:
       if a_req > self.brake_profile["a_onset"] and self.last_dist > QUEUE_CREEP_REARM_DIST_M:

@@ -234,6 +234,91 @@ class TestTrafficLightCAN(unittest.TestCase):
     self.assertEqual(v2, 0.0)
     self.assertGreaterEqual(min_accel2, controller2.brake_profile["a_min"] - 1e-6)
 
+  def drive_to_stop(self, controller, sm, data, v, dist, frames, light_at=lambda tick, dist: 1, dist_at=None):
+    """Closed-loop approach: TLSSC alone brakes; returns (min accel, final speed, final distance, accels)."""
+    accels = []
+    for tick in range(1, frames):
+      now = 100.0 + tick * 0.05
+      reported = dist if dist_at is None else dist_at(tick, dist)
+      light = light_at(tick, dist)
+      sample = {**data, "ts": now, "sm": 2, "ctype": 3, "light": light, "vL": 1 if light else 0, "dist": float(round(reported))}
+      accel, stop = controller.update(sm, v, 0.0, False, now=now, tlssc_data=sample)
+      if accel < ACCEL_MAX:
+        v = max(0.0, v + accel * 0.05)
+      accels.append(accel)
+      dist -= v * 0.05
+      if stop and v == 0.0:
+        break
+    return min(accels), v, dist, accels
+
+  def test_crawl_inside_buffer_finishes_softly_before_the_line(self):
+    # Route 000000d1 t=63.5: 8 km/h with 3 m to the line used to demand -2.8 m/s^2 for the last second
+    controller, sm, data = self.make_planner()
+    controller.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[2]
+    min_accel, v, dist, accels = self.drive_to_stop(controller, sm, data, 8.0 / 3.6, 3.4, 80)
+    self.assertEqual(v, 0.0)
+    self.assertGreater(min(a for a in accels if a > -1.5 or a == tesla_tlssc.A_TLSSC_HOLD), -1.51)
+    self.assertGreater(dist, 0.0)  # still stops before the line
+
+  def test_red_dropout_keeps_braking_for_the_same_intersection(self):
+    # Route 000000d1 t=341: red armed, colour drops to NONE at 35/24 m, red back at 16 m
+    controller, sm, data = self.make_planner()
+    controller.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[2]
+    dark = lambda tick, dist: 0 if 15.0 < dist < 40.0 else 1
+    min_accel, v, dist, _ = self.drive_to_stop(controller, sm, data, 48.0 / 3.6, 90.0, 400, light_at=dark)
+    self.assertEqual(v, 0.0)
+    self.assertGreater(dist, 0.0)
+    self.assertGreaterEqual(min_accel, controller.brake_profile["a_min"] - 1e-6)  # no urgent escalation
+
+  def test_long_dark_releases(self):
+    controller, sm, data = self.make_planner()
+    v = 12.0
+    for tick in range(1, 8):
+      now = 100.0 + tick * 0.05
+      controller.update(sm, v, 0.0, False, now=now, tlssc_data={**data, "ts": now, "sm": 2, "dist": 60.0})
+    self.assertTrue(controller.red_active)
+    released_at = None
+    for tick in range(8, 120):
+      now = 100.0 + tick * 0.05
+      dark = {**data, "ts": now, "sm": 2, "light": 0, "vL": 0, "dist": 60.0}
+      if controller.update(sm, v, 0.0, False, now=now, tlssc_data=dark) == (ACCEL_MAX, False):
+        released_at = tick
+        break
+    self.assertIsNotNone(released_at)
+    self.assertGreater((released_at - 8) * 0.05, tesla_tlssc.DARK_HOLD_S - 0.1)
+
+  def test_red_at_the_line_while_crossing_is_ignored_until_next_intersection(self):
+    # Route 000000d1 t=168.3: 44 km/h, dist 0, a left-turn red arrow -> braked to -2.2 m/s^2 in the junction
+    controller, sm, data = self.make_planner()
+    v = 44.0 / 3.6
+    for tick, dist in enumerate([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], start=1):
+      now = 100.0 + tick * 0.05
+      red = {**data, "ts": now, "sm": 6, "dist": dist}
+      self.assertEqual(controller.update(sm, v, 0.0, False, now=now, tlssc_data=red), (ACCEL_MAX, False))
+    self.assertFalse(controller.red_active or controller.red_latched)
+    # A new intersection far ahead re-arms normally
+    for tick in range(10, 20):
+      now = 100.0 + tick * 0.05
+      controller.update(sm, v, 0.0, False, now=now, tlssc_data={**data, "ts": now, "sm": 2, "dist": 80.0})
+    self.assertTrue(controller.red_active)
+
+  def test_reachable_late_red_still_stops(self):
+    # Route 000000d1 t=60: red first at 23 m @ 40 km/h needs ~-3.3 m/s^2 -> still stop (do not run the red)
+    controller, sm, data = self.make_planner()
+    controller.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[2]
+    _, _, _, accels = self.drive_to_stop(controller, sm, data, 40.0 / 3.6, 23.0, 10)
+    self.assertTrue(controller.red_active and controller.red_latched)
+    self.assertLess(accels[-1], 0.0)  # jerk-limited ramp has started
+
+  def test_single_frame_distance_jump_does_not_ease_braking(self):
+    controller, sm, data = self.make_planner()
+    controller.brake_profile = tesla_tlssc.TLSSC_BRAKE_PROFILES[2]
+    jump = lambda tick, dist: 118.0 if tick in (40, 41) else dist
+    _, _, _, accels = self.drive_to_stop(controller, sm, data, 48.0 / 3.6, 80.0, 60, dist_at=jump)
+    braking = [a for a in accels[30:45] if a < ACCEL_MAX]
+    self.assertTrue(braking)
+    self.assertLessEqual(max(braking), min(braking) + 0.3)
+
 
 class TestForwardAvoidanceRadar(unittest.TestCase):
   def test_missing_invalid_timed_out_and_slow_radar_use_vision_fallback(self):
