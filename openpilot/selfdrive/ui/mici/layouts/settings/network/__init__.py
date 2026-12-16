@@ -65,7 +65,7 @@ class WifiNetworkButton(BigButton):
     self._wifi_medium_txt = gui_app.texture("icons_mici/settings/network/wifi_strength_medium.png", 64, 47)
     self._wifi_full_txt = gui_app.texture("icons_mici/settings/network/wifi_strength_full.png", 64, 47)
 
-    super().__init__("wi-fi", "not connected", self._wifi_slash_txt, scroll=True, description=description)
+    super().__init__("Wi-Fi", "未连接", self._wifi_slash_txt, scroll=True, description=description)
 
   def _update_state(self):
     super()._update_state()
@@ -75,20 +75,20 @@ class WifiNetworkButton(BigButton):
     wifi_state = self._wifi_manager.wifi_state
     display_network = next((n for n in self._wifi_manager.networks if n.ssid == wifi_state.ssid), None)
     if wifi_state.status == ConnectStatus.CONNECTING:
-      self.set_text(normalize_ssid(wifi_state.ssid or "wi-fi"))
-      self.set_value("starting" if self._wifi_manager.is_tethering_active() else "connecting...")
+      self.set_text(normalize_ssid(wifi_state.ssid or "Wi-Fi"))
+      self.set_value("启动中..." if self._wifi_manager.is_tethering_active() else "连接中...")
     elif wifi_state.status == ConnectStatus.CONNECTED:
-      self.set_text(normalize_ssid(wifi_state.ssid or "wi-fi"))
+      self.set_text(normalize_ssid(wifi_state.ssid or "Wi-Fi"))
       if self.frequency:
         band = "2.4 GHz" if self.frequency < 3000 else f"{self.frequency} MHz"
         self.set_text("互联网 Wi-Fi")
         self.set_value(f"{normalize_ssid(wifi_state.ssid or '')} · {band} · {self._wifi_manager.ipv4_address or '连接中'}")
       else:
-        self.set_value(self._wifi_manager.ipv4_address or "obtaining IP...")
+        self.set_value(self._wifi_manager.ipv4_address or "获取 IP 中...")
     else:
       display_network = None
-      self.set_text("wi-fi")
-      self.set_value("not connected")
+      self.set_text("Wi-Fi")
+      self.set_value("未连接")
 
     if display_network is not None:
       strength = WifiIcon.get_strength_icon_idx(display_network.strength)

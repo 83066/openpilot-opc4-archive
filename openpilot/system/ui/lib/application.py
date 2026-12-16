@@ -677,20 +677,20 @@ class GuiApplication(GuiApplicationExt):
     if language not in self._fallback_fonts:
       chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
       chars.update(TRANSLATIONS_DIR.joinpath(f"app_{language}.po").read_text(encoding="utf-8"))
-      # Include custom Chinese UI strings (Tesla Custom / P4 Preheat / Alerts) in fallback font atlas
+      # Include all custom & mici Chinese UI strings in fallback font atlas
       _op_root = Path(__file__).resolve().parents[3]
+      _ui_dir = _op_root / "selfdrive" / "ui"
+      _scan_paths = [p for p in _ui_dir.rglob("*.py") if "tests" not in p.parts]
       for _extra_rel in (
-        "selfdrive/ui/sunnypilot/mici/layouts/tesla_custom.py",
-        "selfdrive/ui/sunnypilot/mici/layouts/p4_preheat.py",
-        "selfdrive/ui/sunnypilot/mici/layouts/settings.py",
         "selfdrive/controls/lib/tesla_custom_config.py",
         "selfdrive/controls/lib/tesla_drive_assist.py",
-        "selfdrive/ui/mici/onroad/alert_renderer.py",
       ):
         _extra_path = _op_root / _extra_rel
+        if _extra_path.exists():
+          _scan_paths.append(_extra_path)
+      for _scan_path in _scan_paths:
         try:
-          if _extra_path.exists():
-            chars.update(ch for ch in _extra_path.read_text(encoding="utf-8") if ord(ch) >= 32)
+          chars.update(ch for ch in _scan_path.read_text(encoding="utf-8") if ord(ch) >= 128)
         except OSError:
           pass
       codepoints = sorted(map(ord, chars))

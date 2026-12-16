@@ -61,12 +61,12 @@ class SettingsLayoutSP(OP.SettingsLayout):
     panels = [
       ("特斯拉定制",    TeslaCustomLayoutMici, gui_app.texture(f"{SP_ICON}/icon_vehicle.png", 64, 64)),
       ("电池预热",      P4PreheatLayoutMici,   gui_app.texture(f"{SP_ICON}/icon_vehicle.png", 64, 64)),
-      (tr("models"),    ModelsLayoutMici,    gui_app.texture(f"{SP_ICON}/icon_models.png", 64, 64)),
-      (tr("cruise"),    CruiseLayoutMici,    gui_app.texture(f"{SP_ICON}/icon_vehicle.png", 64, 64)),
-      (tr("steering"),  SteeringLayoutMici,  gui_app.texture(f"{SP_ICON}/icon_lateral.png", 64, 64)),
-      (tr("display"),   DisplayLayoutMici,   gui_app.texture(f"{SP_ICON}/icon_display.png", 64, 64)),
-      (tr("visuals"),   VisualsLayoutMici,   gui_app.texture(f"{SP_ICON}/icon_visuals.png", 64, 64)),
-      (tr("trips"),     TripsLayoutMici,     gui_app.texture(f"{SP_ICON}/icon_trips.png", 64, 64)),
+      ("模型",          ModelsLayoutMici,      gui_app.texture(f"{SP_ICON}/icon_models.png", 64, 64)),
+      ("巡航",          CruiseLayoutMici,      gui_app.texture(f"{SP_ICON}/icon_vehicle.png", 64, 64)),
+      ("转向",          SteeringLayoutMici,    gui_app.texture(f"{SP_ICON}/icon_lateral.png", 64, 64)),
+      ("显示",          DisplayLayoutMici,     gui_app.texture(f"{SP_ICON}/icon_display.png", 64, 64)),
+      ("视觉",          VisualsLayoutMici,     gui_app.texture(f"{SP_ICON}/icon_visuals.png", 64, 64)),
+      ("行程",          TripsLayoutMici,       gui_app.texture(f"{SP_ICON}/icon_trips.png", 64, 64)),
     ]
 
     sp_buttons = []
@@ -80,23 +80,22 @@ class SettingsLayoutSP(OP.SettingsLayout):
     sunnylink_btn = SunnylinkBigButton(tr("sunnylink"), "", gui_app.texture("../../sunnypilot/selfdrive/assets/icons_mici/sunnylink.png", 76, 44))
     sunnylink_btn.set_click_callback(lambda: gui_app.push_widget(sunnylink_panel))
 
-    always_offroad_desc = tr("Keeps the device offroad while the car is on, so zoompilot won't engage.\n" +
-                             "Settings that need the car off can be changed.")
+    always_offroad_desc = tr("车辆启动时保持离线状态，不会介入驾驶。\n可修改需要停车才能改的设置。")
 
     # onroad: enable button sits at the front (left of toggles)
-    self._enable_offroad_btn_onroad = BigCircleButton(self.icon_offroad_enable, red=True, title=tr("enable always offroad"),
+    self._enable_offroad_btn_onroad = BigCircleButton(self.icon_offroad_enable, red=True, title=tr("强制离线"),
                                                       description=always_offroad_desc)
     self._enable_offroad_btn_onroad.set_click_callback(lambda: self._handle_always_offroad(True))
     self._enable_offroad_btn_onroad.set_visible(lambda: ui_state.started and not ui_state.always_offroad)
 
     # offroad: enable button sits at the end (right of developer)
-    self._enable_offroad_btn_offroad = BigCircleButton(self.icon_offroad_enable, red=True, title=tr("enable always offroad"),
+    self._enable_offroad_btn_offroad = BigCircleButton(self.icon_offroad_enable, red=True, title=tr("强制离线"),
                                                        description=always_offroad_desc)
     self._enable_offroad_btn_offroad.set_click_callback(lambda: self._handle_always_offroad(True))
     self._enable_offroad_btn_offroad.set_visible(lambda: not ui_state.started and not ui_state.always_offroad)
 
-    self._disable_offroad_btn = BigCircleButton(self.icon_offroad_disable, red=False, title=tr("exit always offroad"),
-                                                description=tr("Ends always offroad, so zoompilot can engage again."))
+    self._disable_offroad_btn = BigCircleButton(self.icon_offroad_disable, red=False, title=tr("退出强制离线"),
+                                                description=tr("结束强制离线状态，允许重新介入驾驶。"))
     self._disable_offroad_btn.set_click_callback(lambda: self._handle_always_offroad(False))
     self._disable_offroad_btn.set_visible(lambda: ui_state.always_offroad)
 
@@ -128,13 +127,13 @@ class SettingsLayoutSP(OP.SettingsLayout):
         ui_state.always_offroad = status
 
     if not enable:
-      dlg = BigConfirmationDialog(tr("slide to exit always offroad"), self.icon_offroad_slider, red=False,
+      dlg = BigConfirmationDialog(tr("滑动退出强制离线"), self.icon_offroad_slider, red=False,
                                   confirm_callback=lambda: _set_offroad_status(False))
     else:
       if ui_state.engaged:
-        gui_app.push_widget(BigDialog(tr("disengage to enable always offroad"), "", ))
+        gui_app.push_widget(BigDialog(tr("请先退出辅助驾驶再开启强制离线"), "", ))
         return
 
-      dlg = BigConfirmationDialog(tr("slide to force offroad"), self.icon_offroad_slider, red=True,
+      dlg = BigConfirmationDialog(tr("滑动开启强制离线"), self.icon_offroad_slider, red=True,
                                   confirm_callback=lambda: _set_offroad_status(True))
     gui_app.push_widget(dlg)

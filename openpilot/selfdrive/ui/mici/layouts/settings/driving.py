@@ -14,20 +14,18 @@ class DrivingLayoutMici(NavScroller):
   def __init__(self):
     super().__init__()
 
-    self._personality_toggle = BigMultiParamToggle("driving personality", "LongitudinalPersonality", ["aggressive", "standard", "relaxed"],
-                                                   description="Standard is recommended.\n" +
-                                                               "Aggressive follows closer, with firmer gas and braking.\n" +
-                                                               "Relaxed leaves more space.\n" +
-                                                               "Use the steering wheel distance button on supported cars.")
+    self._personality_toggle = BigMultiParamToggle("跟车距离", "LongitudinalPersonality", ["激进", "标准", "舒适"],
+                                                   description="推荐使用标准模式。\n" +
+                                                               "激进：跟车更近，加减速更果断。\n" +
+                                                               "舒适：留出更大安全车距。\n" +
+                                                               "支持方向盘车距按键实时切换。")
     self._initial_cruise_speed = InitialCruiseSpeedButton()
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
-    ldw_toggle = BigParamControl("lane departure warnings", "IsLdwEnabled",
-                                 description="Warn when you drift across a detected lane line.\n" +
-                                             "Only above 31 mph (50 km/h), with no turn signal.")
-    always_on_dm_toggle = BigParamControl("always-on driver monitor", "AlwaysOnDM", description="Monitor the driver even when sunnypilot is not engaged.")
-    enable_openpilot = BigParamControl("enable sunnypilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback,
-                                       description="Enable to use sunnypilot driver assistance.\n" +
-                                                   "Disable to use your car's stock driver assistance.")
+    ldw_toggle = BigParamControl("车道偏离预警", "IsLdwEnabled",
+                                 description="车速高于 50 km/h 且未打转向灯偏离车道线时发出提醒。")
+    always_on_dm_toggle = BigParamControl("全时驾驶员监控", "AlwaysOnDM", description="未开启辅助驾驶时也保持驾驶员监控。")
+    enable_openpilot = BigParamControl("启用 sunnypilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback,
+                                       description="开启以使用 sunnypilot 辅助驾驶。\n关闭后恢复车辆原厂辅助驾驶。")
 
     self._scroller.add_widgets([
       self._personality_toggle,

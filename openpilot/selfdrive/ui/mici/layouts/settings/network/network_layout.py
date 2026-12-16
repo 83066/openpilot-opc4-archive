@@ -36,8 +36,8 @@ class NetworkLayoutMici(NavScroller):
       self._network_metered_btn.set_enabled(False)
       self._wifi_manager.set_tethering_active(checked)
 
-    self._tethering_toggle_btn = BigToggle("enable tethering", "", toggle_callback=tethering_toggle_callback,
-                                           description="Share the device's internet connection through a Wi-Fi hotspot.")
+    self._tethering_toggle_btn = BigToggle("开启热点", "", toggle_callback=tethering_toggle_callback,
+                                           description="通过 Wi-Fi 热点共享设备网络。")
 
     def tethering_password_callback(password: str):
       if password:
@@ -48,7 +48,7 @@ class NetworkLayoutMici(NavScroller):
     def tethering_password_clicked():
       tethering_password = self._wifi_manager.tethering_password
       # WPA2 passphrases are 8 to 63 characters, NetworkManager rejects anything else
-      dlg = BigInputDialog("enter password...", tethering_password, minimum_length=8,
+      dlg = BigInputDialog("输入热点密码...", tethering_password, minimum_length=8,
                            confirm_callback=tethering_password_callback, text_validator=lambda text: len(text) <= 63)
       gui_app.push_widget(dlg)
 
@@ -56,24 +56,23 @@ class NetworkLayoutMici(NavScroller):
     self._ap_status = BigButton("P4 专用热点", "检查中", txt_tethering, scroll=True)
     self._radar_status = BigButton("P4 雷达", "等待数据", txt_tethering, scroll=True)
     self._next_status = self._next_probe = 0.
-    self._tethering_password_btn = BigButton("tethering password", "", txt_tethering)
+    self._tethering_password_btn = BigButton("热点密码", "", txt_tethering)
     self._tethering_password_btn.set_click_callback(tethering_password_clicked)
 
     # ******** Network Metered ********
     def network_metered_callback(value: str):
       self._network_metered_btn.set_enabled(False)
       metered = {
-        'default': MeteredType.UNKNOWN,
-        'metered': MeteredType.YES,
-        'unmetered': MeteredType.NO
+        '默认': MeteredType.UNKNOWN,
+        '按量': MeteredType.YES,
+        '不限': MeteredType.NO
       }.get(value, MeteredType.UNKNOWN)
       self._wifi_manager.set_current_network_metered(metered)
 
     # TODO: signal for current network metered type when changing networks, this is wrong until you press it once
     # TODO: disable when not connected
-    self._network_metered_btn = BigMultiToggle("network usage", ["default", "metered", "unmetered"], select_callback=network_metered_callback,
-                                               description="Metered prevents large uploads on this Wi-Fi connection. Default uses the network's detected " +
-                                                           "setting.")
+    self._network_metered_btn = BigMultiToggle("网络用量", ["默认", "按量", "不限"], select_callback=network_metered_callback,
+                                               description="按量模式将禁止大文件上传，默认跟随网络自动检测。")
     self._network_metered_btn.set_enabled(False)
 
     self._wifi_button = WifiNetworkButton(self._wifi_manager)
@@ -90,15 +89,15 @@ class NetworkLayoutMici(NavScroller):
 
     # ******** Advanced settings ********
     # ******** Roaming toggle ********
-    self._roaming_btn = BigParamControl("enable roaming", "GsmRoaming", description="Allow cellular data roaming.")
+    self._roaming_btn = BigParamControl("数据漫游", "GsmRoaming", description="允许蜂窝数据漫游。")
 
     # ******** APN settings ********
-    self._apn_btn = BigButton("apn settings", "edit",
-                              description="Set the access point name required by your cellular carrier. Leave blank for automatic configuration.")
+    self._apn_btn = BigButton("APN 设置", "编辑",
+                              description="设置运营商 APN 接入点，留空为自动配置。")
     self._apn_btn.set_click_callback(self._edit_apn)
 
     # ******** Cellular metered toggle ********
-    self._cellular_metered_btn = BigParamControl("cellular metered", "GsmMetered", description="Prevent large uploads over the cellular connection.")
+    self._cellular_metered_btn = BigParamControl("蜂窝按量计费", "GsmMetered", description="防止通过 4G 流量上传大文件。")
 
     # Main scroller ----------------------------------
     self._scroller.add_widgets([
@@ -198,7 +197,7 @@ class NetworkLayoutMici(NavScroller):
     # Update network metered
     self._network_metered_btn.set_value(
       {
-        MeteredType.UNKNOWN: 'default',
-        MeteredType.YES: 'metered',
-        MeteredType.NO: 'unmetered'
-      }.get(self._wifi_manager.current_network_metered, 'default'))
+        MeteredType.UNKNOWN: '默认',
+        MeteredType.YES: '按量',
+        MeteredType.NO: '不限'
+      }.get(self._wifi_manager.current_network_metered, '默认'))

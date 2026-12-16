@@ -13,16 +13,16 @@ class AlphaLongConfirmPage(NavScroller):
   def __init__(self, on_confirm: Callable[[], None]):
     super().__init__()
 
-    accept = BigConfirmationCircleButton("enable alpha\nlongitudinal",
+    accept = BigConfirmationCircleButton("启用实验性\n纵向控制",
                                          gui_app.texture("icons_mici/setup/driver_monitoring/dm_check.png", 64, 64),
                                          lambda: self.dismiss(on_confirm))
 
     self._scroller.add_widgets([
-      GreyBigButton("enabling alpha longitudinal", "scroll to continue",
+      GreyBigButton("启用实验性纵向控制", "滑动继续",
                     gui_app.texture("icons_mici/setup/warning.png", 64, 64)),
-      GreyBigButton("", "WARNING: alpha longitudinal control may disable Automatic Emergency Braking (AEB)"),
-      GreyBigButton("", "On this car, openpilot defaults to the stock system's built-in ACC."),
-      GreyBigButton("", "Enabling this will switch to openpilot longitudinal control."),
+      GreyBigButton("", "警告：实验性纵向控制可能会禁用自动紧急制动 (AEB)"),
+      GreyBigButton("", "在此车型上，openpilot 默认使用原车 ACC 巡航。"),
+      GreyBigButton("", "开启后将切换为 openpilot 纵向控制。"),
       accept,
     ])
 
@@ -34,7 +34,7 @@ class DeveloperLayoutMici(NavScroller):
 
     def github_username_callback(username: str):
       if username:
-        self._ssh_keys_btn.set_value("loading...")
+        self._ssh_keys_btn.set_value("加载中...")
         self._ssh_keys_btn.set_enabled(False)
 
         def on_response(error):
@@ -42,52 +42,51 @@ class DeveloperLayoutMici(NavScroller):
           if error is None:
             self._ssh_keys_btn.set_value(username)
           else:
-            self._ssh_keys_btn.set_value("not set")
+            self._ssh_keys_btn.set_value("未设置")
             gui_app.push_widget(BigDialog("", error))
 
         self._ssh_fetcher.fetch(username, on_response)
       else:
         self._ssh_fetcher.clear()
-        self._ssh_keys_btn.set_value("not set")
+        self._ssh_keys_btn.set_value("未设置")
 
     def ssh_keys_callback():
       github_username = ui_state.params.get("GithubUsername") or ""
-      dlg = BigInputDialog("enter GitHub username...", github_username, minimum_length=0, confirm_callback=github_username_callback)
+      dlg = BigInputDialog("输入 GitHub 用户名...", github_username, minimum_length=0, confirm_callback=github_username_callback)
       if not system_time_valid():
-        dlg = BigDialog("", "Please connect to Wi-Fi to fetch your key.")
+        dlg = BigDialog("", "请先连接 Wi-Fi 再拉取 SSH 密钥。")
         gui_app.push_widget(dlg)
         return
       gui_app.push_widget(dlg)
 
     txt_ssh = gui_app.texture("icons_mici/settings/developer/ssh.png", 56, 64)
     github_username = ui_state.params.get("GithubUsername") or ""
-    self._ssh_keys_btn = BigButton("ssh keys", "not set" if not github_username else github_username, icon=txt_ssh,
-                                   description="Grant SSH access to all public keys in your GitHub settings. Only enter your own username.")
+    self._ssh_keys_btn = BigButton("SSH 密钥", "未设置" if not github_username else github_username, icon=txt_ssh,
+                                   description="授予 GitHub 账号下所有公钥的 SSH 访问权限，仅输入你自己的用户名。")
     self._ssh_keys_btn.set_click_callback(ssh_keys_callback)
 
     # adb, ssh, ssh keys, debug mode, joystick debug mode, longitudinal maneuver mode, ip address
     # ******** Main Scroller ********
     self._adb_toggle = BigCircleParamControl(gui_app.texture("icons_mici/adb_short.png", 82, 82), "AdbEnabled", icon_offset=(0, 12),
-                                             description="Use Android Debug Bridge (ADB) over USB or the network.", title="enable ADB")
+                                             description="通过 USB 或网络使用 Android 调试桥 (ADB)。", title="启用 ADB")
     self._ssh_toggle = BigCircleParamControl(gui_app.texture("icons_mici/ssh_short.png", 82, 82), "SshEnabled", icon_offset=(0, 12),
-                                             description="Access the device remotely using your SSH keys.", title="enable SSH")
-    self._joystick_toggle = BigToggle("joystick debug\nmode", initial_state=ui_state.params.get_bool("JoystickDebugMode"),
-                                      toggle_callback=self._on_joystick_debug_mode, description="Control the car with a joystick for debugging.")
-    self._long_maneuver_toggle = BigToggle("longitudinal maneuver mode", initial_state=ui_state.params.get_bool("LongitudinalManeuverMode"),
+                                             description="使用 SSH 密钥远程访问设备。", title="启用 SSH")
+    self._joystick_toggle = BigToggle("手柄调试\n模式", initial_state=ui_state.params.get_bool("JoystickDebugMode"),
+                                      toggle_callback=self._on_joystick_debug_mode, description="使用手柄控制车辆以进行调试。")
+    self._long_maneuver_toggle = BigToggle("纵向测试模式", initial_state=ui_state.params.get_bool("LongitudinalManeuverMode"),
                                            toggle_callback=self._on_long_maneuver_mode,
-                                           description="Run longitudinal maneuvers for testing gas and brake control.")
-    self._lat_maneuver_toggle = BigToggle("lateral maneuver mode", initial_state=ui_state.params.get_bool("LateralManeuverMode"),
+                                           description="运行纵向测试动作以验证加减速控制。")
+    self._lat_maneuver_toggle = BigToggle("横向测试模式", initial_state=ui_state.params.get_bool("LateralManeuverMode"),
                                           toggle_callback=self._on_lat_maneuver_mode,
-                                          description="Run lateral maneuvers for testing steering control.")
-    self._alpha_long_toggle = BigToggle("alpha longitudinal", initial_state=ui_state.params.get_bool("AlphaLongitudinalEnabled"),
+                                          description="运行横向测试动作以验证转向控制。")
+    self._alpha_long_toggle = BigToggle("实验性纵向", initial_state=ui_state.params.get_bool("AlphaLongitudinalEnabled"),
                                         toggle_callback=self._on_alpha_long_enabled,
-                                        description="Use alpha openpilot longitudinal control instead of stock ACC. This may disable Automatic Emergency " +
-                                                    "Braking (AEB).")
-    self._navigation_toggle = BigParamControl("navigation (alpha)", "NavigationEnabled",
-                                              description="Turn-by-turn navigation with a route map. Set a destination from comma connect.")
-    self._debug_mode_toggle = BigParamControl("ui debug mode", "ShowDebugInfo",
+                                        description="使用实验性 openpilot 纵向控制替代原车 ACC，可能禁用自动紧急制动 (AEB)。")
+    self._navigation_toggle = BigParamControl("导航 (实验性)", "NavigationEnabled",
+                                              description="路线地图与逐向导航。")
+    self._debug_mode_toggle = BigParamControl("UI 调试模式", "ShowDebugInfo",
                                               toggle_callback=lambda checked: (gui_app.set_show_touches(checked), gui_app.set_show_fps(checked)),
-                                              description="Show touch locations and the UI frame rate.")
+                                              description="显示触控位置和界面帧率。")
 
     self._scroller.add_widgets([
       self._adb_toggle,
