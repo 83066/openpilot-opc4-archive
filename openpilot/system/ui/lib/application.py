@@ -106,10 +106,16 @@ class TextAlignmentVertical(IntEnum):
   BOTTOM = 2
 
 
-def font_fallback(font: rl.Font) -> rl.Font:
-  """Use a Noto fallback for languages not covered by Inter."""
+def _has_cjk(text: str | None) -> bool:
+  return bool(text) and any(ord(ch) >= 0x2E80 for ch in text)
+
+
+def font_fallback(font: rl.Font, text: str | None = None) -> rl.Font:
+  """Use a Noto fallback for languages not covered by Inter, or whenever text contains CJK glyphs."""
   if multilang.requires_font_fallback():
     return gui_app.fallback_font()
+  if _has_cjk(text):
+    return gui_app.fallback_font("zh-CHS")
   return font
 
 
@@ -666,17 +672,19 @@ class GuiApplication(GuiApplicationExt):
   def font_chars(self) -> set[str]:
     return self._font_chars
 
-  def fallback_font(self) -> rl.Font:
-    language = multilang.language
+  def fallback_font(self, language: str | None = None) -> rl.Font:
+    language = language or multilang.language
     if language not in self._fallback_fonts:
       chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
       chars.update(TRANSLATIONS_DIR.joinpath(f"app_{language}.po").read_text(encoding="utf-8"))
-      # Include custom Chinese UI strings (Tesla Custom Settings) in fallback font atlas
+      # Include custom Chinese UI strings (Tesla Custom / P4 Preheat / Alerts) in fallback font atlas
       _op_root = Path(__file__).resolve().parents[3]
       for _extra_rel in (
         "selfdrive/ui/sunnypilot/mici/layouts/tesla_custom.py",
+        "selfdrive/ui/sunnypilot/mici/layouts/p4_preheat.py",
         "selfdrive/ui/sunnypilot/mici/layouts/settings.py",
         "selfdrive/controls/lib/tesla_custom_config.py",
+        "selfdrive/controls/lib/tesla_drive_assist.py",
         "selfdrive/ui/mici/onroad/alert_renderer.py",
       ):
         _extra_path = _op_root / _extra_rel
@@ -728,7 +736,7 @@ class GuiApplication(GuiApplicationExt):
       rl._orig_draw_text_ex = rl.draw_text_ex
 
     def _draw_text_ex_scaled(font, text, position, font_size, spacing, tint):
-      font = font_fallback(font)
+      font = font_fallback(font, text)
       return rl._orig_draw_text_ex(font, text, position, font_size * FONT_SCALE, spacing, tint)
 
     rl.draw_text_ex = _draw_text_ex_scaled
