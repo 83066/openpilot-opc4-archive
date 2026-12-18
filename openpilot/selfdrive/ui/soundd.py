@@ -14,6 +14,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 
+from openpilot.selfdrive.controls.lib.tesla_custom_config import load_config as load_tesla_custom_config
 from openpilot.sunnypilot.selfdrive.ui.quiet_mode import QuietMode
 
 SAMPLE_RATE = 48000
@@ -100,6 +101,11 @@ class Soundd(QuietMode):
 
     self.selfdrive_timeout_alert = False
     self.pending_stop = False
+    self._hybrid_mads_enabled: bool | None = None
+    self._hybrid_mode = False
+    self._hybrid_cfg_ts = 0.0
+    self._last_sd_engage_ts = -10.0
+    self._last_sd_disengage_ts = -10.0
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
 
@@ -169,16 +175,41 @@ class Soundd(QuietMode):
       self.current_sound = new_alert
       self.current_sound_frame = 0
 
+  def _is_hybrid_mode(self, now: float) -> bool:
+    if self._hybrid_cfg_ts == 0.0 or (now - self._hybrid_cfg_ts) >= 1.0:
+      self._hybrid_cfg_ts = now
+      self._hybrid_mode = (load_tesla_custom_config().get("control_mode", 0) == 1)
+    return self._hybrid_mode
+
   def get_audible_alert(self, sm):
+    now = time.monotonic()
+    sd_alert = AudibleAlert.none
     if sm.updated['selfdriveState']:
-      new_alert = sm['selfdriveState'].alertSound.raw
-      self.update_alert(new_alert)
+      sd_alert = sm['selfdriveState'].alertSound.raw
+      if sd_alert == AudibleAlert.engage:
+        self._last_sd_engage_ts = now
+      elif sd_alert == AudibleAlert.disengage:
+        self._last_sd_disengage_ts = now
+      self.update_alert(sd_alert)
     elif check_selfdrive_timeout_alert(sm):
       self.update_alert(AudibleAlert.warningImmediateSystem)
       self.selfdrive_timeout_alert = True
     elif self.selfdrive_timeout_alert:
       self.update_alert(AudibleAlert.none)
       self.selfdrive_timeout_alert = False
+
+    if sm.updated['selfdriveStateSP']:
+      mads_en = bool(sm['selfdriveStateSP'].mads.enabled)
+      prev_en = self._hybrid_mads_enabled
+      self._hybrid_mads_enabled = mads_en
+      if prev_en is not None and mads_en != prev_en and self._is_hybrid_mode(now):
+        # Never override active warning/critical alerts or double-play when selfdriveState already chimed
+        no_active_warning = self.current_alert in (AudibleAlert.none, AudibleAlert.engage, AudibleAlert.disengage)
+        if no_active_warning and sd_alert == AudibleAlert.none:
+          if mads_en and (now - self._last_sd_engage_ts) >= 0.6:
+            self.update_alert(AudibleAlert.engage)
+          elif not mads_en and (now - self._last_sd_disengage_ts) >= 0.6:
+            self.update_alert(AudibleAlert.disengage)
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
