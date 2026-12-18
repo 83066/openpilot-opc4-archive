@@ -123,6 +123,7 @@ class TestLeadPullawayLaunch(unittest.TestCase):
       setattr(errors, key, False)
     sm.__getitem__.return_value.leadTwo.present = True
     self.assertFalse(launch_inputs_valid(sm, 1_050_000_000))
+    self.assertTrue(launch_inputs_valid(sm, 1_050_000_000, require_single_lead=False))
     sm.__getitem__.return_value.leadTwo.present = False
     sm.logMonoTime["radarState"] -= 110_000_000
     self.assertFalse(launch_inputs_valid(sm, 1_050_000_000))

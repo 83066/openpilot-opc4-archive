@@ -617,7 +617,7 @@ def get_p4_preheat_info() -> dict:
       "ambient_temp_c": None,
       "heat_kw": 0.0,
       "preheat_reason": "P4_OFFLINE",
-      "temp_summary": "未检测到 P4（已停用）",
+      "temp_summary": "P4 未上线",
       "link_summary": "未识别到 P4，相关功能默认停止",
     }
 

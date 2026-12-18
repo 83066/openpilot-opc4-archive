@@ -1025,8 +1025,6 @@ class P4RadarUdpClient:
         pass
 
   def _is_active(self, ts: float) -> bool:
-    if not self._enabled:
-      return False
     if self._last_cfg_ts == 0.0 or (ts - self._last_cfg_ts) >= 1.0:
       self._last_cfg_ts = ts
       self._runtime_enabled = get_p4_enabled()
@@ -1142,10 +1140,11 @@ class P4RadarUdpClient:
     return want
 
 
-def launch_inputs_valid(sm, now_ns: int) -> bool:
+def launch_inputs_valid(sm, now_ns: int, *, require_single_lead: bool = True) -> bool:
   services = ['radarState', 'modelV2', 'carState', 'controlsState', 'selfdriveState', 'carControl']
   errors = sm['radarState'].radarErrors
-  return (sm.all_checks(services) and sm['carState'].canValid and not sm['radarState'].leadTwo.present
+  return (sm.all_checks(services) and sm['carState'].canValid
+          and (not require_single_lead or not sm['radarState'].leadTwo.present)
           and not (errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary)
           and all(0 < sm.logMonoTime[k] <= now_ns <= sm.logMonoTime[k] + 150_000_000 for k in services))
 

@@ -304,6 +304,61 @@ class TestD8RedAndGreen(unittest.TestCase):
     self.assertFalse(ctl.red_active)
 
 
+class TestAntiStallReleases(unittest.TestCase):
+  def test_standstill_latch_releases_when_target_completely_vanishes(self):
+    ctl, sm = make_controller()
+    sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=False, desiredAcceleration=0.05))
+    t = hold_at_red(ctl, sm)
+    vanished = lambda ts: {"ts": round(int(ts / 0.25) * 0.25, 3), "sm": 0, "ctype": 0, "dist": 254.0, "light": sim.NONE, "vL": 0}
+    released = None
+    for _ in range(60):  # 3.0 s
+      t += 0.05
+      accel, stop = ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=vanished(t))
+      if not stop and accel == 2.0 and released is None:
+        released = t
+    self.assertIsNotNone(released)
+    self.assertFalse(ctl.red_latched)
+
+  def test_standstill_latch_stays_held_when_target_vanishes_but_model_stops(self):
+    ctl, sm = make_controller()
+    sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=True, desiredAcceleration=-0.2))
+    t = hold_at_red(ctl, sm)
+    vanished = lambda ts: {"ts": round(int(ts / 0.25) * 0.25, 3), "sm": 0, "ctype": 0, "dist": 254.0, "light": sim.NONE, "vL": 0}
+    for _ in range(60):
+      t += 0.05
+      _, stop = ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=vanished(t))
+      self.assertTrue(stop)
+    self.assertTrue(ctl.red_latched)
+
+  def test_queue_creep_behind_moving_lead_in_mid_range(self):
+    ctl, sm = make_controller()
+    t = 100.0
+    # Arm red and stop 9 m from stop line behind a stopped lead
+    sm["radarState"].leadOne = SimpleNamespace(present=True, dRel=4.0, vLead=0.0)
+    for _ in range(15):
+      t += 0.05
+      ctl.update(sm, 0.0, -0.5, False, now=t, tlssc_data=frame(t, sim.RED, 9.0))
+    self.assertTrue(ctl.red_latched)
+    # Lead pulls away while red is still shown at 9 m -> TLSSC must not drag at -0.35 m/s^2
+    sm["radarState"].leadOne = SimpleNamespace(present=True, dRel=5.0, vLead=1.2)
+    t += 0.05
+    accel, stop = ctl.update(sm, 0.0, -0.35, False, now=t, tlssc_data=frame(t, sim.RED, 9.0))
+    self.assertEqual((accel, stop), (2.0, False))
+    self.assertTrue(ctl.red_active)  # stays armed for the stop line ahead
+
+  def test_green_launch_overcomes_mild_e2e_hesitation_but_aborts_on_emergency_brake(self):
+    ctl, sm = make_controller()
+    t = hold_at_red(ctl, sm)
+    for _ in range(10):
+      t += 0.05
+      ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=frame(t, sim.GREEN, 3.0))
+    ok, a_cmd = ctl.launch_assist(0.0, -0.2, allowed=True)
+    self.assertTrue(ok)
+    self.assertGreaterEqual(a_cmd, 0.5)
+    ok_abort, _ = ctl.launch_assist(0.0, -0.7, allowed=True)
+    self.assertFalse(ok_abort)
+
+
 class TestP4LeadRelay(unittest.TestCase):
   def test_round_trip_staleness_and_no_target(self):
     with tempfile.TemporaryDirectory() as d:

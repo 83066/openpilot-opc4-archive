@@ -101,6 +101,8 @@ GREEN_CONTINUING_AMBIGUOUS_S = 0.3  # green confirm while moving with Tesla CONT
 MODEL_GO_ACCEL = 0.15           # held at a line whose light is out of view: the driving model's go (m/s^2) ...
 MODEL_GO_S = 0.5                # ... held this long releases the stop (000000d6: no green on 0x25D, model went 3.9 s early)
 MODEL_GO_RED_QUIET_S = 2.0      # ... and only with no RED on 0x25D this long
+STANDSTILL_LOST_RELEASE_S = 2.0 # release stale latch if 0x25D completely drops the intersection while stopped
+QUEUE_FOLLOW_CREEP_MIN_DIST_M = 6.5  # allow creeping behind a moving lead when stopped 6.5..14 m from the line
 GREEN_REVERSAL_IGNORE_S = 6.0   # one signal head cannot go GREEN -> RED this fast without a yellow (China: flash + 3 s yellow)
 A_FLASH_MAX_COMFORT = 2.0       # a flashing green is still green: stop for it only if this decel (with ramp) is enough
 
@@ -326,6 +328,14 @@ class TeslaTlsscController:
       return False
     return not action.shouldStop and action.desiredAcceleration >= MODEL_GO_ACCEL
 
+  @staticmethod
+  def _model_stopping(sm) -> bool:
+    try:
+      action = sm['modelV2'].action
+    except (KeyError, AttributeError):
+      return False
+    return bool(action.shouldStop) or action.desiredAcceleration <= LAUNCH_E2E_ABORT
+
   def _launch_blocked_by_lead(self, sm, v_ego: float) -> bool:
     """P1-2: a car right ahead that has not moved yet holds back the green launch assist. The camera/radar lead
     decides when it sees one; Tesla's 0x5D9 target (relayed by the P4, ~1 Hz) only covers when it sees none."""
@@ -381,7 +391,7 @@ class TeslaTlsscController:
     vl_now = int(data.get("vL", 0)) if data_ok else 0
     ctype_now = int(data.get("ctype", 0)) if data_ok else 0
     self.tl_red_visible = (ctype_now == CTYPE_TRAFFIC_LIGHT and vl_now == 1 and light_now == LIGHT_RED)
-    if self.tl_red_visible or (data_ok and light_now in (LIGHT_RED, LIGHT_YELLOW)):
+    if self.tl_red_visible or (data_ok and vl_now == 1 and ctype_now == CTYPE_TRAFFIC_LIGHT and light_now in (LIGHT_RED, LIGHT_YELLOW)):
       self.last_red_ts = can_now
     if data_ok and source_ts != self.last_frame_ts:
       # P0-4: feed each new 0x25D frame once. Regular GREEN/dark alternation (dark = NONE or OFF; the dark half may drop
@@ -598,6 +608,7 @@ class TeslaTlsscController:
     elif self.red_latched:
       # Head-car overhead blindspot: 0x25D often switches from TL/RED to STOP/NONE below ~12m while dist keeps counting down
       if ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid:
+        self.lost_s = 0.0
         if dist <= LATCH_DIST_M + 5.0:
           self._set_dist(dist, source_ts)
         elif dist > LATCH_DIST_M + 25.0 and v_ego > 2.0:
@@ -608,6 +619,16 @@ class TeslaTlsscController:
         # Moving briskly with no intersection ahead -> release stale latch
         self.lost_s += self.dt
         if self.lost_s >= FAR_DROP_RELEASE_S:
+          self._clear_stop()
+          return ACCEL_MAX, False
+      else:
+        # Target completely disappeared (ctype=0 or dist>=max) while stopped:
+        # release stale latch once no RED/YELLOW has been seen, model is not stopping, and no stopped lead is ahead.
+        self.lost_s += self.dt
+        if (self.lost_s >= STANDSTILL_LOST_RELEASE_S
+            and can_now - self.last_red_ts >= MODEL_GO_RED_QUIET_S
+            and not self._model_stopping(sm)
+            and not self._launch_blocked_by_lead(sm, v_ego)):
           self._clear_stop()
           return ACCEL_MAX, False
     elif self.red_active:
@@ -658,10 +679,15 @@ class TeslaTlsscController:
       self.coasting = False
       return ACCEL_MAX, False
 
-    # Stopped far before the stop line behind a traffic queue (>14m): release TLSSC braking hold so
-    # ordinary MPC following can resume; TLSSC stays armed and re-engages
-    # automatically once speed/distance reaches the braking curve or <= 12m before the stop line.
-    if self.braking and v_ego < 0.5 and self.last_dist > QUEUE_CREEP_RELEASE_DIST_M:
+    # Stopped far before the stop line behind a traffic queue (>14m), or 6.5..14m behind a lead that is pulling away:
+    # release TLSSC braking hold so ordinary MPC following can creep up; TLSSC stays armed and re-engages smoothly
+    # once speed/distance reaches the braking curve or nears the stop line.
+    _lead_pulling_away = (
+      self.last_dist > QUEUE_FOLLOW_CREEP_MIN_DIST_M and
+      (lead := self._lead(sm)) is not None and
+      lead.vLead > LAUNCH_VETO_MOVING_V and lead.dRel > 3.5
+    )
+    if self.braking and v_ego < 0.5 and (self.last_dist > QUEUE_CREEP_RELEASE_DIST_M or _lead_pulling_away):
       self.braking = False
       return ACCEL_MAX, False
 
@@ -677,7 +703,7 @@ class TeslaTlsscController:
       d_onset = required_stop_distance(v_ego, a_ego, ACTUATOR_DELAY_S, -self.brake_profile["a_onset"],
                                        self.brake_profile["j_comfort"])
       onset_due = (a_req <= self.brake_profile["a_onset"] or d_onset >= d_eff
-                   or self.last_dist <= QUEUE_CREEP_REARM_DIST_M)
+                   or (self.last_dist <= QUEUE_CREEP_REARM_DIST_M and not _lead_pulling_away))
       if not onset_due:
         if v_ego > 1.0 and (self.queue_handover or d_eff - d_onset < v_ego * PRE_ARM_COAST_S):
           # P0-2: confirmed stop within 2 s of braking onset (or handed back by a queue): lift the throttle first
