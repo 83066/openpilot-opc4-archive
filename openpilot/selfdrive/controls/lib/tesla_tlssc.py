@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 import numpy as np
@@ -182,6 +183,7 @@ class TeslaTlsscController:
     self.green_seen_dist = 0.0
     self.green_seen_frame_ts = 0.0
     self.model_go_s = 0.0
+    self.lost_target = None
     self.last_red_ts = -10.0
     self.launch_by_model = False
     self.red_reversal_ignored = False
@@ -263,6 +265,7 @@ class TeslaTlsscController:
     return True, self.launch_accel
 
   def _clear_stop(self, *, keep_green=False) -> None:
+    self.lost_target = None
     self.red_confirm_s = 0.0
     if not keep_green:
       self.green_since = self.green_last = None
@@ -320,21 +323,36 @@ class TeslaTlsscController:
       return False  # unknown: never discount a red
     return not action.shouldStop and action.desiredAcceleration >= 0.0
 
-  @staticmethod
-  def _model_go(sm) -> bool:
+  def _blind_clear(self, sm, now, v_ego):
+    """Unknown sensor health or a second target cannot authorize a blind release."""
+    keys = ["modelV2", "radarState", "carState"]
     try:
-      action = sm['modelV2'].action
-    except (KeyError, AttributeError):
+      if not sm.all_checks(keys) or not sm["carState"].canValid:
+        return False
+      if not all(0 < sm.logMonoTime[k]*1e-9 <= now <= sm.logMonoTime[k]*1e-9 + .15 for k in keys):
+        return False
+      r = sm["radarState"]
+      e = r.radarErrors
+      if r.leadTwo.present or e.canError or e.radarFault or e.wrongConfig or e.radarUnavailableTemporary:
+        return False
+      if r.leadOne.present and not (math.isfinite(r.leadOne.dRel) and r.leadOne.dRel > 0 and math.isfinite(r.leadOne.vLead)):
+        return False
+      act = sm["modelV2"].action
+      return (not act.shouldStop and math.isfinite(act.desiredAcceleration) and act.desiredAcceleration >= MODEL_GO_ACCEL
+              and not self._launch_blocked_by_lead(sm, v_ego))
+    except (KeyError, AttributeError, TypeError, ValueError):
       return False
-    return not action.shouldStop and action.desiredAcceleration >= MODEL_GO_ACCEL
 
-  @staticmethod
-  def _model_stopping(sm) -> bool:
-    try:
-      action = sm['modelV2'].action
-    except (KeyError, AttributeError):
+  def _lost_confirmed(self, ts, kind, dist):
+    # Count elapsed source time, never planner ticks. Do not mix absent and distant targets.
+    prev = self.lost_target
+    if prev is None or kind != prev[0] or ts < prev[2] or ts-prev[2] > SHM_STALE_S or abs(dist-prev[3]) > 6.:
+      self.lost_target = (kind, ts, ts, dist)
       return False
-    return bool(action.shouldStop) or action.desiredAcceleration <= LAUNCH_E2E_ABORT
+    if ts <= prev[2]:
+      return False
+    self.lost_target = (kind, prev[1], ts, prev[3])
+    return ts-prev[1] >= STANDSTILL_LOST_RELEASE_S
 
   def _launch_blocked_by_lead(self, sm, v_ego: float) -> bool:
     """P1-2: a car right ahead that has not moved yet holds back the green launch assist. The camera/radar lead
@@ -391,7 +409,7 @@ class TeslaTlsscController:
     vl_now = int(data.get("vL", 0)) if data_ok else 0
     ctype_now = int(data.get("ctype", 0)) if data_ok else 0
     self.tl_red_visible = (ctype_now == CTYPE_TRAFFIC_LIGHT and vl_now == 1 and light_now == LIGHT_RED)
-    if self.tl_red_visible or (data_ok and vl_now == 1 and ctype_now == CTYPE_TRAFFIC_LIGHT and light_now in (LIGHT_RED, LIGHT_YELLOW)):
+    if light_now in (LIGHT_RED, LIGHT_YELLOW):
       self.last_red_ts = can_now
     if data_ok and source_ts != self.last_frame_ts:
       # P0-4: feed each new 0x25D frame once. Regular GREEN/dark alternation (dark = NONE or OFF; the dark half may drop
@@ -567,10 +585,17 @@ class TeslaTlsscController:
     # colour, so the GREEN never arrives. 000000d6 (2026-12-15): held at 4 m for 19 s; the driving model saw the green
     # 3.9 s before the driver gave up and pressed the pedal. Release on the model's own sustained go, never with a RED
     # in view or recently, never with the model asking to stop, never into a stopped car close ahead.
-    if (held and v_ego < 1.0 and not (red_now or yellow_now or green_now) and can_now - self.last_red_ts >= MODEL_GO_RED_QUIET_S
-        and self._model_go(sm)):
+    blind = (self.red_latched and abs(v_ego) < .1 and light == LIGHT_NONE and not flashing
+             and not self.signal_ambiguous
+             and self._blind_clear(sm, now, v_ego))
+    far = ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid and dist > LATCH_DIST_M + 25.
+    vanished = ctype == 0 and dist in (254., 255.)
+    if not (blind and (far or vanished)):
+      self.lost_target = None
+    if (blind and ctype == CTYPE_STOP and dist_valid and dist <= LATCH_DIST_M + 5.
+        and can_now-self.last_red_ts >= MODEL_GO_RED_QUIET_S):
       self.model_go_s += self.dt
-      if self.model_go_s >= MODEL_GO_S - 1e-6 and not self._launch_blocked_by_lead(sm, v_ego):
+      if self.model_go_s >= MODEL_GO_S - 1e-6:
         self.model_go_s = 0.0
         self._start_launch(now, by_model=True)
         self.launch_session, self.launch_pending = self.session_id, 0
@@ -619,6 +644,9 @@ class TeslaTlsscController:
         # Clearly moved on to a distant next intersection while moving
         self._clear_stop()
         return ACCEL_MAX, False
+      elif ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid and not far:
+        # A 25..45 m target is neither lost nor a confirmed change of intersection.
+        self.lost_s = 0.0
       elif v_ego > 3.0:
         # Moving briskly with no intersection ahead -> release stale latch
         self.lost_s += self.dt
@@ -626,13 +654,11 @@ class TeslaTlsscController:
           self._clear_stop()
           return ACCEL_MAX, False
       else:
-        # Target completely disappeared (ctype=0 / dist>=max) OR jumped to a distant next intersection (>45m)
-        # while stopped with no RED/YELLOW: release stale latch once quiet, model not stopping, and no stopped lead.
-        self.lost_s += self.dt
-        if (self.lost_s >= STANDSTILL_LOST_RELEASE_S
-            and can_now - self.last_red_ts >= MODEL_GO_RED_QUIET_S
-            and not self._model_stopping(sm)
-            and not self._launch_blocked_by_lead(sm, v_ego)):
+        # A distant colourless target or explicit loss must persist on independent CAN frames.
+        # Clearing this constraint never starts a launch assist.
+        self.lost_s = 0.0
+        if (blind and (far or vanished) and self._lost_confirmed(source_ts, ctype, dist)
+            and can_now-self.last_red_ts >= MODEL_GO_RED_QUIET_S):
           self._clear_stop()
           return ACCEL_MAX, False
     elif self.red_active:
