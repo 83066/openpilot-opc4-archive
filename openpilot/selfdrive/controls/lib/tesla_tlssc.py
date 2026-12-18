@@ -612,14 +612,13 @@ class TeslaTlsscController:
       pass  # Keep the projected line while green is unconfirmed.
     elif self.red_latched:
       # Head-car overhead blindspot: 0x25D often switches from TL/RED to STOP/NONE below ~12m while dist keeps counting down
-      if ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid:
+      if ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid and dist <= LATCH_DIST_M + 5.0:
         self.lost_s = 0.0
-        if dist <= LATCH_DIST_M + 5.0:
-          self._set_dist(dist, source_ts)
-        elif dist > LATCH_DIST_M + 25.0 and v_ego > 2.0:
-          # Clearly moved on to a distant next intersection
-          self._clear_stop()
-          return ACCEL_MAX, False
+        self._set_dist(dist, source_ts)
+      elif ctype in (CTYPE_STOP, CTYPE_TRAFFIC_LIGHT) and dist_valid and dist > LATCH_DIST_M + 25.0 and v_ego > 2.0:
+        # Clearly moved on to a distant next intersection while moving
+        self._clear_stop()
+        return ACCEL_MAX, False
       elif v_ego > 3.0:
         # Moving briskly with no intersection ahead -> release stale latch
         self.lost_s += self.dt
@@ -627,8 +626,8 @@ class TeslaTlsscController:
           self._clear_stop()
           return ACCEL_MAX, False
       else:
-        # Target completely disappeared (ctype=0 or dist>=max) while stopped:
-        # release stale latch once no RED/YELLOW has been seen, model is not stopping, and no stopped lead is ahead.
+        # Target completely disappeared (ctype=0 / dist>=max) OR jumped to a distant next intersection (>45m)
+        # while stopped with no RED/YELLOW: release stale latch once quiet, model not stopping, and no stopped lead.
         self.lost_s += self.dt
         if (self.lost_s >= STANDSTILL_LOST_RELEASE_S
             and can_now - self.last_red_ts >= MODEL_GO_RED_QUIET_S

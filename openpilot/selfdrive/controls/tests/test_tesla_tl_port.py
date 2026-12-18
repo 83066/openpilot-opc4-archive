@@ -319,6 +319,20 @@ class TestAntiStallReleases(unittest.TestCase):
     self.assertIsNotNone(released)
     self.assertFalse(ctl.red_latched)
 
+  def test_standstill_latch_releases_when_0x25d_jumps_to_distant_next_intersection(self):
+    ctl, sm = make_controller()
+    sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=False, desiredAcceleration=0.05))
+    t = hold_at_red(ctl, sm)
+    next_inter = lambda ts: {"ts": round(int(ts / 0.25) * 0.25, 3), "sm": 2, "ctype": 2, "dist": 85.0, "light": sim.NONE, "vL": 0}
+    released = None
+    for _ in range(60):  # 3.0 s
+      t += 0.05
+      accel, stop = ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=next_inter(t))
+      if not stop and accel == 2.0 and released is None:
+        released = t
+    self.assertIsNotNone(released)
+    self.assertFalse(ctl.red_latched)
+
   def test_standstill_latch_stays_held_when_target_vanishes_but_model_stops(self):
     ctl, sm = make_controller()
     sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=True, desiredAcceleration=-0.2))
