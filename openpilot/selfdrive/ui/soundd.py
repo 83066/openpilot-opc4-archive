@@ -14,7 +14,6 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 
-from openpilot.selfdrive.controls.lib.tesla_custom_config import load_config as load_tesla_custom_config
 from openpilot.sunnypilot.selfdrive.ui.quiet_mode import QuietMode
 
 SAMPLE_RATE = 48000
@@ -101,9 +100,8 @@ class Soundd(QuietMode):
 
     self.selfdrive_timeout_alert = False
     self.pending_stop = False
-    self._hybrid_mads_enabled: bool | None = None
-    self._hybrid_mode = False
-    self._hybrid_cfg_ts = 0.0
+    self._mads_enabled: bool | None = None
+    self._mads_chime_active = False
     self._last_sd_engage_ts = -10.0
     self._last_sd_disengage_ts = -10.0
 
@@ -128,7 +126,9 @@ class Soundd(QuietMode):
 
     ret = np.zeros(frames, dtype=np.float32)
 
-    if self.should_play_sound(self.current_alert):
+    if self.should_play_sound(self.current_alert) or (
+      self._mads_chime_active and self.current_alert in (AudibleAlert.engage, AudibleAlert.disengage)
+    ):
       num_loops = sound_list[self.current_alert][1]
       sound_data = self.loaded_sounds[self.current_sound]
       written_frames = 0
@@ -174,12 +174,8 @@ class Soundd(QuietMode):
       self.current_alert = new_alert
       self.current_sound = new_alert
       self.current_sound_frame = 0
-
-  def _is_hybrid_mode(self, now: float) -> bool:
-    if self._hybrid_cfg_ts == 0.0 or (now - self._hybrid_cfg_ts) >= 1.0:
-      self._hybrid_cfg_ts = now
-      self._hybrid_mode = (load_tesla_custom_config().get("control_mode", 0) == 1)
-    return self._hybrid_mode
+      if new_alert not in (AudibleAlert.engage, AudibleAlert.disengage):
+        self._mads_chime_active = False
 
   def get_audible_alert(self, sm):
     now = time.monotonic()
@@ -188,8 +184,10 @@ class Soundd(QuietMode):
       sd_alert = sm['selfdriveState'].alertSound.raw
       if sd_alert == AudibleAlert.engage:
         self._last_sd_engage_ts = now
+        self._mads_chime_active = False
       elif sd_alert == AudibleAlert.disengage:
         self._last_sd_disengage_ts = now
+        self._mads_chime_active = False
       self.update_alert(sd_alert)
     elif check_selfdrive_timeout_alert(sm):
       self.update_alert(AudibleAlert.warningImmediateSystem)
@@ -200,15 +198,18 @@ class Soundd(QuietMode):
 
     if sm.updated['selfdriveStateSP']:
       mads_en = bool(sm['selfdriveStateSP'].mads.enabled)
-      prev_en = self._hybrid_mads_enabled
-      self._hybrid_mads_enabled = mads_en
-      if prev_en is not None and mads_en != prev_en and self._is_hybrid_mode(now):
-        # Never override active warning/critical alerts or double-play when selfdriveState already chimed
+      prev_en = self._mads_enabled
+      self._mads_enabled = mads_en
+      if prev_en is not None and mads_en != prev_en:
+        # 4-finger MADS / 混控 toggle has no native Tesla chime; play on c4 even if QuietMode is enabled,
+        # without overriding active warnings or double-playing when selfdriveState already chimed.
         no_active_warning = self.current_alert in (AudibleAlert.none, AudibleAlert.engage, AudibleAlert.disengage)
         if no_active_warning and sd_alert == AudibleAlert.none:
           if mads_en and (now - self._last_sd_engage_ts) >= 0.6:
+            self._mads_chime_active = True
             self.update_alert(AudibleAlert.engage)
           elif not mads_en and (now - self._last_sd_disengage_ts) >= 0.6:
+            self._mads_chime_active = True
             self.update_alert(AudibleAlert.disengage)
 
   def calculate_volume(self, weighted_db):
