@@ -269,7 +269,7 @@ class TestLeadPullawayLaunch(unittest.TestCase):
             patch.object(cfg_mod, "set_side_avoid_enabled"),
             patch.object(cfg_mod, "set_blinker_pause_lat_enabled"),
             patch.object(cfg_mod, "set_cem_enabled")):
-        self.assertEqual(cfg_mod.apply_preset(0, p)["lead_launch_level"], 1)  # 城区丝滑 -> 标准
+        self.assertEqual(cfg_mod.apply_preset(0, p)["lead_launch_level"], 2)  # 城区丝滑 -> 迅捷
         self.assertEqual(cfg_mod.apply_preset(1, p)["lead_launch_level"], 0)  # 高速巡航 -> 保守
         self.assertEqual(cfg_mod.apply_preset(2, p)["lead_launch_level"], 2)  # 拥堵防塞 -> 迅捷
         self.assertEqual(cfg_mod.set_level("lead_launch_level", 2, p)["lead_launch_level"], 2)

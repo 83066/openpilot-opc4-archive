@@ -35,11 +35,11 @@ from openpilot.selfdrive.controls.lib.tesla_custom_config import (
 LongitudinalPersonality = log.LongitudinalPersonality
 
 # 1. Auto Personality speed thresholds (kph, with hysteresis to prevent chatter)
-# Matched to 00000094 manual headway (1.5-2.3s city -> standard; >=80 kph -> relaxed; aggressive only when follow_level==2)
+# Matched to manual headway (expressway 60..100 kph P50 1.35s -> standard; true highway >=105 kph -> relaxed)
 PERS_CITY_EXIT_KPH = 58.0
 PERS_CITY_ENTER_KPH = 52.0
-PERS_HWY_ENTER_KPH = 80.0
-PERS_HWY_EXIT_KPH = 72.0
+PERS_HWY_ENTER_KPH = 105.0
+PERS_HWY_EXIT_KPH = 97.0
 
 # 2. Tesla Visual Speed Limit Assist (SLA)
 SLA_MIN_VALID_KPH = 30.0

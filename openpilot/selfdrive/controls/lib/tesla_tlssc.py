@@ -466,7 +466,12 @@ class TeslaTlsscController:
     light = int(data.get("light", 0))
     v_light = int(data.get("vL", 0))
 
-    dist_valid = 0.0 <= dist < min(self.brake_profile["max_dist"], STOP_LINE_DISTANCE_SATURATION_M)
+    # On 60..88 kph expressways, dynamically extend stop-line lookahead up to 210 m so TLSSC
+    # starts gentle pre-arm coasting / smooth braking early instead of late -2.7 m/s^2 stops.
+    dyn_max_dist = self.brake_profile["max_dist"]
+    if v_kph >= 60.0:
+      dyn_max_dist = max(dyn_max_dist, min(210.0, 155.0 + (v_kph - 60.0) * 2.0))
+    dist_valid = 0.0 <= dist < min(dyn_max_dist, STOP_LINE_DISTANCE_SATURATION_M)
     valid_tl_red_ctx = (
       ctype == CTYPE_TRAFFIC_LIGHT and v_light == 1 and dist_valid and
       sm_state in (*SM_ACTIVE_STATES, SM_CONTINUING)
