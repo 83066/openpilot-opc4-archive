@@ -821,6 +821,8 @@ class P4RadarUdpClient:
     self._center_close_frames = self._center_mask = 0
     self._shadow_center_mask = 0
     self.shadow_center_confirmed = False
+    self._near_pair_mask = 0
+    self.shadow_near_pair = False
     self._clear_probes = False
     self.front_blocked = self.corner_close = False
 
@@ -986,6 +988,16 @@ class P4RadarUdpClient:
           shadow_mask &= ~(1 << i)
       self.shadow_center_confirmed = continuous and bool(shadow_mask & self._shadow_center_mask)
       self._shadow_center_mask = shadow_mask
+      # Separate shadow for e4's 19/136 cm split. A narrow real obstacle can
+      # also produce this pattern, so never use this vote to suppress braking.
+      near_pair = 0
+      for i in range(1, 5):
+        if mask & (1 << i):
+          for j in (i-1, i+1):
+            if 1 <= probes[j] <= P4_RADAR_BLOCK_CM:
+              near_pair |= 1 << min(i, j)
+      self.shadow_near_pair = continuous and bool(near_pair & self._near_pair_mask)
+      self._near_pair_mask = near_pair if frame is not None and fresh_on_p4 else 0
       if not continuous or not (mask & self._center_mask):
         self._center_close_frames = 0
       self._center_mask = mask if frame is not None and fresh_on_p4 else 0
@@ -1236,9 +1248,10 @@ class LeadPullawayLaunchController:
         self._confirm_s = 0.0
       return False, 0.0
 
-    # Active ramp: exit smoothly if lead stops opening gap or max window expires
+    # When both cars halt, relative speed is near zero, so the closing-speed
+    # check alone can carry an old acceleration ramp into the next departure.
     self._elapsed_s += dt
-    if self._elapsed_s >= LEAD_LAUNCH_MAX_DURATION_S or v_rel < -0.15 or d_rel < p["d_rel_min"] - 0.5:
+    if v_lead < 0.3 or self._elapsed_s >= LEAD_LAUNCH_MAX_DURATION_S or v_rel < -0.15 or d_rel < p["d_rel_min"] - 0.5:
       self.reset()
       return False, 0.0
 

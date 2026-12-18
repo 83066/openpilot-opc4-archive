@@ -4,7 +4,7 @@ import time
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
-from openpilot.system.hardware.p4_diag import brake_trace
+from openpilot.system.hardware.p4_diag import brake_trace, launch_trace
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.cereal import log
 from openpilot.common.constants import CV
@@ -96,6 +96,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.gas_coast_v_cruise = 0.0
     self.coast_profile = GAS_COAST_PROFILES[1]
     self._custom_cfg_frame = 0
+    self._next_launch_trace_ns = 0
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -287,6 +288,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       a_lead=_lead_one.aLeadK,
       single_lead_valid=lead_launch_active and lead_ok and single_lead_valid,
     )
+    if engaged and _lead_one.present and v_ego < 3.5 and _lead_one.vRel > 0 and now_ns >= self._next_launch_trace_ns:
+      self._next_launch_trace_ns = now_ns + 100_000_000
+      launch_trace(sm.logMonoTime["modelV2"], p4, p4_ok, p4_blocked, launch_valid, red_light_blocking,
+                   not sm['radarState'].leadTwo.present, self.mpc.source, output_a_target_mpc,
+                   output_should_stop_mpc, model_action.desiredAcceleration, lead_launch_active, relax_active)
     if relax_active:
       output_a_target_mpc = a_relax
 
