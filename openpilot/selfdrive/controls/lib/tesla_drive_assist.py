@@ -747,8 +747,8 @@ P4_CENTER_AEB_CM = 80             # front middle 4 probes (1..4) <= 80 cm -> sud
 P4_CENTER_AEB_MAX_V = 25.0 / 3.6  # < 25 km/h urban low-speed ultrasonic guard
 P4_CENTER_AEB_ACCEL = -2.8        # firm emergency stop (m/s^2)
 P4_CENTER_AEB_CONFIRM = 2         # 2 consecutive fresh frames (~0.20 s) to reject wind/curb spikes
-# A close reading only counts when an adjacent probe also sees something: ultrasonic fields overlap, so a real
-# obstacle within 80 cm echoes on a neighbour too. One probe alone (2026-12-14, rain: probe 3 = 61 cm with both
+# Neighbour agreement is a heuristic, not proof of a common obstacle.
+# One probe alone (2026-12-14, rain: probe 3 = 61 cm with both
 # neighbours at 500 cm, 23 km/h) braked -2.8 with nothing ahead.
 P4_NEIGHBOR_CONFIRM_CM = 150
 
@@ -819,6 +819,8 @@ class P4RadarUdpClient:
     self.front_frame = self._front_ms = self._front_seq = None
     self.front_ts = self.front_rx_ts = 0.
     self._center_close_frames = self._center_mask = 0
+    self._shadow_center_mask = 0
+    self.shadow_center_confirmed = False
     self._clear_probes = False
     self.front_blocked = self.corner_close = False
 
@@ -975,6 +977,15 @@ class P4RadarUdpClient:
       self.corner_close = fresh_on_p4 and (_p4_probe_confirmed(probes, 0, P4_CORNER_GUARD_CM) or
                                            _p4_probe_confirmed(probes, 5, P4_CORNER_GUARD_CM))
       mask = sum(1 << i for i in range(1, 5) if _p4_probe_confirmed(probes, i, P4_CENTER_AEB_CM))
+      # Shadow only. A distant corner may be seeing a different object from
+      # the inner probe. Test the existing launch exclusion radius for corners
+      # without changing inner neighbours, launch blocking or live braking.
+      shadow_mask = mask if frame is not None and fresh_on_p4 else 0
+      for i, corner, inner in ((1, 0, 2), (4, 5, 3)):
+        if probes[corner] > P4_RADAR_BLOCK_CM and not 1 <= probes[inner] <= P4_NEIGHBOR_CONFIRM_CM:
+          shadow_mask &= ~(1 << i)
+      self.shadow_center_confirmed = continuous and bool(shadow_mask & self._shadow_center_mask)
+      self._shadow_center_mask = shadow_mask
       if not continuous or not (mask & self._center_mask):
         self._center_close_frames = 0
       self._center_mask = mask if frame is not None and fresh_on_p4 else 0

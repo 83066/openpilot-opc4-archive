@@ -555,6 +555,29 @@ class TestRadarFrames(unittest.TestCase):
              front=probes, front_min_cm=min(probes))
     return self.r.ingest_payload(json.dumps(d).encode(), now=t, sender_ip="192.168.43.131")
 
+  def test_queue_stop_distant_corner_shadow(self):
+    # e3, 628.495 through 628.995. The outer return predates the 51 cm jump.
+    samples = [(65061, [136,147,169,83,500,500]), (65064, [136,51,169,83,500,500]),
+               (65066, [136,51,500,83,500,500]), (65069, [136,51,500,125,500,500]),
+               (65071, [109,51,500,125,99,500]), (65074, [109,144,500,125,99,500])]
+    for reverse in (False, True):
+      self.r = P4RadarUdpClient(enabled=False)
+      for i, (frame, probes) in enumerate(samples):
+        t = 10. + i * .1
+        self.assertTrue(self.packet(22, i, frame, t, 1000 + i * 100, probes[::-1] if reverse else probes))
+        self.assertEqual(self.r.center_aeb_accel(1.1, True, False, now=t)[0], 2 <= i <= 4)
+        self.assertFalse(self.r.shadow_center_confirmed)
+        self.assertFalse(self.r.launch_clear(t))
+
+  def test_shadow_needs_two_fresh_confirmations(self):
+    for probes in ([100,51,500,500,500,500], [136,51,130,500,500,500], [55]*6):
+      self.r = P4RadarUdpClient(enabled=False)
+      for i, seq in enumerate((1, 3, 4)):
+        self.assertTrue(self.packet(22, seq, 10+i, 10. + i*.1, 1000 + i*100, probes))
+        self.assertEqual(self.r.shadow_center_confirmed, i == 2)
+      self.assertTrue(self.packet(23, 1, 1, 11., 100, probes))
+      self.assertFalse(self.r.shadow_center_confirmed)
+
   def test_reboot_recovers_immediately_and_rejects_previous_boot(self):
     clear, near = [500]*6, [45]*6
     self.packet(22, 4000, 10000, 10., 700000, clear)

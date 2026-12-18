@@ -35,6 +35,12 @@ def brake_trace(radar, candidates, corner, center, hybrid, target, model_ns):
              "corner_min_cm": radar.front_corner_min_cm, "center_min_cm": radar.front_center_min_cm,
              "confirm": radar._center_close_frames, "selected": reason, "plan_a": float(target),
              "requests": {name: float(candidates[first+i][0]) for i, name in enumerate(names)}}
+    if center:
+      # The center candidate is appended last. Compare at arbitration only,
+      # not as a prediction of actuator response or closed-loop vehicle motion.
+      trace["shadow_center_confirmed"] = radar.shadow_center_confirmed
+      if reason == "center" and not radar.shadow_center_confirmed and len(candidates) > 1:
+        trace["shadow_min_a"] = float(min(c[0] for c in candidates[:-1]))
     mirror(json.dumps(trace, allow_nan=False, separators=(",", ":")).encode(), "0.0.0.0")
   except (TypeError, AttributeError, ValueError, IndexError, OverflowError):
     pass

@@ -89,9 +89,13 @@ class TestP4Shadow(unittest.TestCase):
     self.assertEqual(self.s.evaluate(packet(12))["road_type"], "unknown")
 
   def test_trace(self):
-    r = SimpleNamespace(front_frame=23, front_center_min_cm=38, front_corner_min_cm=150, _center_close_frames=2)
+    r = SimpleNamespace(front_frame=23, front_center_min_cm=38, front_corner_min_cm=150, _center_close_frames=2,
+                        shadow_center_confirmed=False)
     for first, hybrid, expected in [(0,False,"center"),(-2.8,False,"other"),(-3,False,"other"),(0,True,"hybrid_override")]:
       with patch.object(p4_diag, "mirror") as send:
         p4_diag.brake_trace(r, [(first,), (-1,), (-2.8,)], True, True, hybrid, min(first,-2.8), 88)
         buf = p4_diag.HEADER.pack(100, 0, bytes(4)) + send.call_args.args[0]
-        self.assertEqual(p4_diag.Tracker().packet(buf)[0]["brake"]["selected"], expected)
+        trace = p4_diag.Tracker().packet(buf)[0]["brake"]
+        self.assertEqual(trace["selected"], expected)
+        self.assertFalse(trace["shadow_center_confirmed"])
+        self.assertEqual(trace.get("shadow_min_a"), -1 if expected == "center" else None)
