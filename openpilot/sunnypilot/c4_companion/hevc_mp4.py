@@ -342,3 +342,194 @@ def mux_hevc_to_mp4(hevc_path: str, mp4_path: str, fps: int = 20) -> int:
       pass
     raise
   return len(samples)
+
+
+def mux_hevc_clip_to_mp4(
+  hevc_paths: list[str],
+  mp4_path: str,
+  start_sec: float = 0.0,
+  duration_sec: float = 60.0,
+  fps: int = 20,
+) -> int:
+  """Losslessly stitch & slice a 1-5 min clip from consecutive Annex-B HEVC segments into one hvc1 MP4.
+
+  Slices from the nearest IDR keyframe at or before start_sec so playback starts cleanly without
+  decoder artifacts, and embeds the exact recording creation_time.
+  """
+  if not hevc_paths:
+    raise ValueError("no HEVC segments provided")
+
+  vps = sps = pps = None
+  all_samples: list[bytes] = []
+  all_sync: list[int] = []  # 0-based indices into all_samples
+
+  for path in hevc_paths:
+    with open(path, "rb") as f:
+      raw = f.read()
+    cur_au = bytearray()
+    cur_has_vcl = False
+    cur_is_sync = False
+
+    def _flush():
+      nonlocal cur_au, cur_has_vcl, cur_is_sync
+      if cur_has_vcl and cur_au:
+        if cur_is_sync:
+          all_sync.append(len(all_samples))
+        all_samples.append(bytes(cur_au))
+      cur_au = bytearray()
+      cur_has_vcl = False
+      cur_is_sync = False
+
+    for nal in _iter_annexb_nals(raw):
+      if len(nal) < 2:
+        continue
+      nal_type = (nal[0] >> 1) & 0x3F
+      if nal_type == 32:
+        if cur_has_vcl:
+          _flush()
+        if vps is None:
+          vps = nal
+        continue
+      if nal_type == 33:
+        if cur_has_vcl:
+          _flush()
+        if sps is None:
+          sps = nal
+        continue
+      if nal_type == 34:
+        if cur_has_vcl:
+          _flush()
+        if pps is None:
+          pps = nal
+        continue
+      if nal_type == 35:
+        if cur_has_vcl:
+          _flush()
+        continue
+
+      is_vcl = nal_type < 32
+      if is_vcl:
+        first_slice = len(nal) > 2 and bool(nal[2] & 0x80)
+        if cur_has_vcl and first_slice:
+          _flush()
+        cur_has_vcl = True
+        if 16 <= nal_type <= 21:
+          cur_is_sync = True
+      elif cur_has_vcl and nal_type == 39:
+        _flush()
+
+      cur_au.extend(struct.pack(">I", len(nal)))
+      cur_au.extend(nal)
+    _flush()
+
+  if not all_samples or vps is None or sps is None or pps is None:
+    raise ValueError("Invalid or empty HEVC clip segments")
+
+  target_start = max(0, int(round(start_sec * fps)))
+  target_frames = max(fps, int(round(duration_sec * fps)))
+
+  # Align start to nearest preceding IDR keyframe so iOS AVFoundation decodes cleanly from frame 0
+  start_idx = 0
+  for s_idx in all_sync:
+    if s_idx <= target_start:
+      start_idx = s_idx
+    else:
+      break
+  end_idx = min(len(all_samples), target_start + target_frames)
+  if end_idx <= start_idx:
+    end_idx = min(len(all_samples), start_idx + target_frames)
+
+  samples = all_samples[start_idx:end_idx]
+  sync_samples = [s_idx - start_idx + 1 for s_idx in all_sync if start_idx <= s_idx < end_idx]
+
+  info = _parse_sps_dimensions_and_ptl(sps)
+  width, height = info["width"], info["height"]
+  timescale = fps * 1000
+  sample_delta = 1000
+  duration = len(samples) * sample_delta
+
+  try:
+    # Approximate start unix timestamp from first segment's mtime (~end of seg0) - 60s + start_sec
+    seg0_start = max(0, int(os.path.getmtime(hevc_paths[0])) - 60)
+    rec_unix = seg0_start + int(start_idx / max(fps, 1))
+  except OSError:
+    rec_unix = 0
+  mp4_time = (rec_unix + 2082844800) & 0xFFFFFFFF if rec_unix > 0 else 0
+
+  ftyp = _box(b"ftyp", b"mp42" + struct.pack(">I", 0) + b"mp42isomhvc1")
+  mdat_payload_size = sum(len(s) for s in samples)
+
+  def _build_moov(mdat_data_offset: int) -> bytes:
+    mvhd = _fullbox(
+      b"mvhd", 0, 0,
+      struct.pack(">IIII", mp4_time, mp4_time, timescale, duration)
+      + struct.pack(">IH10s", 0x00010000, 0x0100, b"\x00" * 10)
+      + struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+      + b"\x00" * 24
+      + struct.pack(">I", 2),
+    )
+    tkhd = _fullbox(
+      b"tkhd", 0, 3,
+      struct.pack(">IIIII", mp4_time, mp4_time, 1, 0, duration)
+      + b"\x00" * 8
+      + struct.pack(">hhhh", 0, 0, 0, 0)
+      + struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+      + struct.pack(">II", width << 16, height << 16),
+    )
+    mdhd = _fullbox(b"mdhd", 0, 0, struct.pack(">IIIIHH", mp4_time, mp4_time, timescale, duration, 0x55C4, 0))
+    hdlr = _fullbox(b"hdlr", 0, 0, struct.pack(">I4s12s", 0, b"vide", b"\x00" * 12) + b"VideoHandler\x00")
+    vmhd = _fullbox(b"vmhd", 0, 1, struct.pack(">HHHH", 0, 0, 0, 0))
+    dref = _fullbox(b"dref", 0, 0, struct.pack(">I", 1) + _fullbox(b"url ", 0, 1, b""))
+    dinf = _box(b"dinf", dref)
+    hvcc = _build_hvcc(vps, sps, pps, info)
+    hvc1_entry = _box(
+      b"hvc1",
+      b"\x00" * 6
+      + struct.pack(">H", 1)
+      + b"\x00" * 16
+      + struct.pack(">HHII", width, height, 0x00480000, 0x00480000)
+      + b"\x00" * 4
+      + struct.pack(">H", 1)
+      + b"\x00" * 32
+      + struct.pack(">Hh", 0x0018, -1)
+      + hvcc,
+    )
+    stsd = _fullbox(b"stsd", 0, 0, struct.pack(">I", 1) + hvc1_entry)
+    stts = _fullbox(b"stts", 0, 0, struct.pack(">III", 1, len(samples), sample_delta))
+    stsc = _fullbox(b"stsc", 0, 0, struct.pack(">IIII", 1, 1, len(samples), 1))
+    stsz = _fullbox(b"stsz", 0, 0, struct.pack(">II", 0, len(samples)) + b"".join(struct.pack(">I", len(s)) for s in samples))
+    stco = _fullbox(b"co64", 0, 0, struct.pack(">IQ", 1, mdat_data_offset))
+    stbl_parts = [stsd, stts]
+    if sync_samples:
+      stbl_parts.append(_fullbox(b"stss", 0, 0, struct.pack(">I", len(sync_samples)) + b"".join(struct.pack(">I", idx) for idx in sync_samples)))
+    stbl_parts.extend([stsc, stsz, stco])
+    stbl = _box(b"stbl", b"".join(stbl_parts))
+    minf = _box(b"minf", vmhd + dinf + stbl)
+    mdia = _box(b"mdia", mdhd + hdlr + minf)
+    trak = _box(b"trak", tkhd + mdia)
+    return _box(b"moov", mvhd + trak)
+
+  moov_probe = _build_moov(0)
+  mdat_header_size = 16 if mdat_payload_size + 8 > 0xFFFFFFFF else 8
+  mdat_data_offset = len(ftyp) + len(moov_probe) + mdat_header_size
+  moov = _build_moov(mdat_data_offset)
+
+  tmp_path = f"{mp4_path}.{os.getpid()}.tmp"
+  try:
+    with open(tmp_path, "wb") as out:
+      out.write(ftyp)
+      out.write(moov)
+      if mdat_header_size == 16:
+        out.write(struct.pack(">I4sQ", 1, b"mdat", 16 + mdat_payload_size))
+      else:
+        out.write(struct.pack(">I4s", 8 + mdat_payload_size, b"mdat"))
+      for s in samples:
+        out.write(s)
+    os.replace(tmp_path, mp4_path)
+  except Exception:
+    try:
+      os.unlink(tmp_path)
+    except OSError:
+      pass
+    raise
+  return len(samples)

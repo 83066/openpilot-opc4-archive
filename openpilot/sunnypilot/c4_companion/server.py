@@ -35,7 +35,7 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
 from openpilot.selfdrive.modeld.helpers import chestnut_present
-from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_to_mp4
+from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux_hevc_to_mp4
 from openpilot.sunnypilot.models.fetcher import ModelParser
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_bundle
 
@@ -312,13 +312,16 @@ def _list_models(params: Params) -> dict:
     for b in reversed(raw.get("bundles", [])):
       models = b.get("models") or []
       fn = models[0].get("artifact", {}).get("file_name") if models else None
-      dl = bool(fn and os.path.isfile(os.path.join(model_root, fn)))
+      full = os.path.join(model_root, fn) if fn else ""
+      dl = bool(fn and os.path.isfile(full))
+      size_mb = round(os.path.getsize(full) / (1024 * 1024), 1) if dl else 0.0
       out.append({
         "ref": b.get("ref", ""),
         "display_name": b.get("display_name", ""),
         "generation": b.get("generation"),
         "file_name": fn,
         "downloaded": dl,
+        "size_mb": size_mb,
       })
     return out
 
@@ -349,6 +352,74 @@ def _select_model(params: Params, source: str, ref: str) -> dict:
     return {"ok": True, "switched": True, "display_name": target.displayName}
   params.put("ModelManager_DownloadRef", ref, block=True)
   return {"ok": True, "switched": False, "downloading": True, "display_name": target.displayName}
+
+
+def _delete_model(params: Params, source: str, file_name: str) -> dict:
+  if source not in ("chestnut", "qcom") or not file_name or "/" in file_name or ".." in file_name:
+    raise ValueError("invalid model file")
+  active_b = get_active_bundle(params, chestnut=(source == "chestnut"))
+  active_fn = active_b.models[0].artifact.fileName if active_b and active_b.models else ""
+  if file_name == active_fn:
+    raise ValueError("不能删除当前正在使用的模型")
+  model_root = Paths.model_root()
+  target = os.path.join(model_root, file_name)
+  if not os.path.isfile(target):
+    raise FileNotFoundError("model file not found")
+  freed = os.path.getsize(target)
+  os.unlink(target)
+  cache_file = target + ".cache"
+  if os.path.isfile(cache_file):
+    freed += os.path.getsize(cache_file)
+    os.unlink(cache_file)
+  return {"ok": True, "freed_mb": round(freed / (1024 * 1024), 1)}
+
+
+def _delete_route(route: str) -> dict:
+  if not _ROUTE_RE.match(route):
+    raise ValueError("invalid route name")
+  removed = 0
+  freed = 0
+  for entry in list(REALDATA_DIR.glob(f"{route}--*")):
+    if entry.is_dir() and _SEG_RE.match(entry.name):
+      for p in entry.rglob("*"):
+        if p.is_file():
+          freed += p.stat().st_size
+      shutil.rmtree(entry, ignore_errors=True)
+      removed += 1
+  if removed == 0:
+    raise FileNotFoundError("route not found")
+  return {"ok": True, "removed_segments": removed, "freed_mb": round(freed / (1024 * 1024), 1)}
+
+
+def _get_or_mux_clip(route: str, cam: str, start_seg: int, offset_sec: float, duration_sec: float) -> Path:
+  if not _ROUTE_RE.match(route) or cam not in _VALID_CAMS:
+    raise FileNotFoundError("invalid route or camera")
+  offset_sec = max(0.0, min(59.0, float(offset_sec)))
+  duration_sec = max(10.0, min(300.0, float(duration_sec)))
+  num_segs = int((offset_sec + duration_sec + 59.99) // 60) + 1
+  hevc_paths: list[str] = []
+  for seg_idx in range(start_seg, start_seg + num_segs):
+    fp = REALDATA_DIR / f"{route}--{seg_idx}" / f"{cam}.hevc"
+    if fp.is_file():
+      hevc_paths.append(str(fp))
+    elif hevc_paths:
+      break
+  if not hevc_paths:
+    raise FileNotFoundError("no camera segments found")
+
+  MP4_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+  tag = f"clip_{route}_s{start_seg}_o{int(offset_sec)}_d{int(duration_sec)}_{cam}.mp4"
+  dst = MP4_CACHE_DIR / tag
+  with _MUX_LOCK:
+    if not dst.is_file():
+      mux_hevc_clip_to_mp4(hevc_paths, str(dst), start_sec=offset_sec, duration_sec=duration_sec, fps=20)
+    cached = sorted(MP4_CACHE_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in cached[MP4_CACHE_MAX_FILES:]:
+      try:
+        old.unlink()
+      except OSError:
+        pass
+  return dst
 
 
 def _list_routes(limit: int = 30) -> list[dict]:
@@ -570,6 +641,19 @@ class CompanionHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "invalid mp4 path"}, HTTPStatus.BAD_REQUEST)
         return
 
+      if path.startswith("/api/dashcam/clip/") and path.endswith(".mp4"):
+        parts = path[len("/api/dashcam/clip/"):-len(".mp4")].split("/")
+        if len(parts) == 2:
+          start_seg = int(query.get("start_seg", ["0"])[0])
+          offset_sec = float(query.get("offset", ["0"])[0])
+          duration_sec = float(query.get("duration", ["60"])[0])
+          mp4 = _get_or_mux_clip(parts[0], parts[1], start_seg, offset_sec, duration_sec)
+          dl_name = f"{parts[0]}_s{start_seg}_{int(duration_sec)}s_{parts[1]}.mp4"
+          self._send_file_range(mp4, "video/mp4", download_name=dl_name)
+          return
+        self._send_json({"error": "invalid clip path"}, HTTPStatus.BAD_REQUEST)
+        return
+
       self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
     except FileNotFoundError as e:
       self._send_json({"error": str(e)}, HTTPStatus.NOT_FOUND)
@@ -592,6 +676,12 @@ class CompanionHandler(BaseHTTPRequestHandler):
         return
       if path == "/api/models/select":
         self._send_json(_select_model(self.params, str(body.get("source", "")), str(body.get("ref", ""))))
+        return
+      if path == "/api/models/delete":
+        self._send_json(_delete_model(self.params, str(body.get("source", "")), str(body.get("file_name", ""))))
+        return
+      if path == "/api/dashcam/delete_route":
+        self._send_json(_delete_route(str(body.get("route", ""))))
         return
       if path == "/api/system/onroad_cycle":
         if not body.get("confirm"):
