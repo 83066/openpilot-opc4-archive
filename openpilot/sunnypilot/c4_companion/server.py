@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Lightweight LAN companion HTTP API + iOS PWA server for comma four (c4).
+
+Zero external dependencies (Python stdlib only), < 25 MB RSS, nice(+10).
+Provides:
+  - GET  /                               -> Mobile Web App (iOS PWA)
+  - GET  /api/status                     -> Temps, RAM, disk, Chestnut GPU, active models, P4 radar & battery
+  - GET  /api/config  / POST /api/config -> Read/write Tesla custom config, toggles, P4 & battery preheat
+  - GET  /api/models  / POST /api/models/select -> List & switch Chestnut/QCOM models
+  - POST /api/system/reboot | onroad_cycle      -> Safe system actions
+  - GET  /api/dashcam/routes                    -> Grouped dashcam routes from /data/media/0/realdata
+  - GET  /api/dashcam/hls/<route_or_seg>.m3u8   -> Native Apple HLS playlist for instant qcamera.ts playback
+  - GET  /api/dashcam/raw/<seg>/qcamera.ts      -> HTTP Range streaming of qcamera.ts
+  - GET  /api/dashcam/mp4/<seg>/<cam>.mp4       -> Lossless hvc1 MP4 mux for iPhone Photos download
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+from openpilot.common.hardware.hw import Paths
+from openpilot.common.params import Params
+from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
+from openpilot.selfdrive.modeld.helpers import chestnut_present
+from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_to_mp4
+from openpilot.sunnypilot.models.fetcher import ModelParser
+from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_bundle
+
+PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
+REALDATA_DIR = Path(os.environ.get("C4_REALDATA_DIR", "/data/media/0/realdata"))
+MP4_CACHE_DIR = Path("/tmp/c4_companion_mp4")
+MP4_CACHE_MAX_FILES = 6
+UI_HTML_PATH = Path(__file__).with_name("ui.html")
+
+_SEG_RE = re.compile(r"^[0-9a-f]{8}--[0-9a-f]{10}--\d+$")
+_ROUTE_RE = re.compile(r"^[0-9a-f]{8}--[0-9a-f]{10}$")
+_VALID_CAMS = frozenset({"fcamera", "ecamera", "dcamera"})
+_MUX_LOCK = threading.Lock()
+
+
+def _read_thermal_temps() -> tuple[float | None, float | None]:
+  cpu_temps: list[float] = []
+  gpu_temps: list[float] = []
+  thermal_root = Path("/sys/class/thermal")
+  if not thermal_root.is_dir():
+    return None, None
+  for zone in thermal_root.glob("thermal_zone*"):
+    try:
+      ztype = (zone / "type").read_text().strip().lower()
+      val = int((zone / "temp").read_text().strip())
+      c = val / 1000.0 if val > 200 else float(val)
+      if not (0.0 < c < 130.0):
+        continue
+      if "cpu" in ztype:
+        cpu_temps.append(c)
+      elif "gpu" in ztype:
+        gpu_temps.append(c)
+    except (OSError, ValueError):
+      continue
+  cpu = round(max(cpu_temps), 1) if cpu_temps else None
+  gpu = round(max(gpu_temps), 1) if gpu_temps else None
+  return cpu, gpu
+
+
+def _read_mem_used_pct() -> int:
+  try:
+    info = {}
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+      for line in f:
+        parts = line.split()
+        if len(parts) >= 2:
+          info[parts[0].rstrip(":")] = int(parts[1])
+    total = info.get("MemTotal", 0)
+    avail = info.get("MemAvailable", info.get("MemFree", 0))
+    return int(round((1.0 - avail / total) * 100)) if total > 0 else 0
+  except OSError:
+    return 0
+
+
+def _build_status(params: Params) -> dict:
+  cpu_c, gpu_c = _read_thermal_temps()
+  try:
+    disk = shutil.disk_usage("/data")
+    disk_free_gb = round(disk.free / (1024 ** 3), 1)
+    disk_free_pct = round(disk.free / disk.total * 100, 1) if disk.total else 0.0
+  except OSError:
+    disk_free_gb, disk_free_pct = 0.0, 0.0
+
+  big_b = get_active_bundle(params, chestnut=True)
+  small_b = get_active_bundle(params, chestnut=False)
+  p4_peer = tcfg.get_p4_peer()
+  p4_info = {
+    "enabled": tcfg.get_p4_enabled(),
+    "online": p4_peer is not None,
+    "front_min_cm": p4_peer.get("front_min_cm", -1) if p4_peer else -1,
+    "rear_min_cm": p4_peer.get("rear_min_cm", -1) if p4_peer else -1,
+    "pack_temp_c": round(float(p4_peer.get("pack_temp_c", 0.0)), 1) if p4_peer else None,
+    "ambient_temp_c": round(float(p4_peer.get("ambient_temp_c", 0.0)), 1) if p4_peer else None,
+    "preheat_enabled": tcfg.get_p4_preheat_enabled(),
+    "preheat_heating": bool(p4_peer.get("preheat_heating", False)) if p4_peer else False,
+    "preheat_target_c": tcfg.get_p4_preheat_target_c(),
+  }
+
+  return {
+    "ok": True,
+    "ts": time.time(),
+    "is_offroad": params.get_bool("IsOffroad"),
+    "chestnut_present": chestnut_present(),
+    "chestnut_active": params.get_bool("ChestnutActive"),
+    "chestnut_loading": params.get_bool("ChestnutLoading"),
+    "active_big_model": big_b.displayName if big_b else None,
+    "active_small_model": small_b.displayName if small_b else None,
+    "cpu_temp_c": cpu_c,
+    "gpu_temp_c": gpu_c,
+    "mem_used_pct": _read_mem_used_pct(),
+    "disk_free_gb": disk_free_gb,
+    "disk_free_pct": disk_free_pct,
+    "p4": p4_info,
+  }
+
+
+def _build_config() -> dict:
+  return {
+    "levels": tcfg.load_config(),
+    "flags": {
+      "tlssc": tcfg.get_tlssc_enabled(),
+      "tlssc_alert": tcfg.get_tlssc_alert_enabled(),
+      "auto_personality": tcfg.get_auto_personality_enabled(),
+      "auto_lc_smooth": tcfg.get_auto_lc_smooth_enabled(),
+      "cutin": tcfg.get_cutin_assist_enabled(),
+      "side_avoid": tcfg.get_side_avoid_enabled(),
+      "blinker_pause": tcfg.get_blinker_pause_lat_enabled(),
+      "cem": tcfg.get_cem_enabled(),
+      "lc_abort": tcfg.get_lc_abort_enabled(),
+      "p4_enabled": tcfg.get_p4_enabled(),
+      "p4_preheat_enabled": tcfg.get_p4_preheat_enabled(),
+    },
+    "p4_preheat_target_c": tcfg.get_p4_preheat_target_c(),
+  }
+
+
+def _apply_config(patch: dict) -> dict:
+  if "preset_mode" in patch:
+    val = int(patch["preset_mode"])
+    if val in (0, 1, 2):
+      tcfg.apply_preset(val)
+    else:
+      tcfg.set_level("preset_mode", 3)
+  if "control_mode" in patch:
+    tcfg.set_control_mode(int(patch["control_mode"]))
+
+  for key in ("launch_level", "lead_launch_level", "brake_level", "follow_level", "coast_level", "sla_mode", "coop_mode"):
+    if key in patch:
+      tcfg.set_level(key, int(patch[key]))
+
+  flag_setters = {
+    "tlssc": tcfg.set_tlssc_enabled,
+    "tlssc_alert": tcfg.set_tlssc_alert_enabled,
+    "auto_personality": tcfg.set_auto_personality_enabled,
+    "auto_lc_smooth": tcfg.set_auto_lc_smooth_enabled,
+    "cutin": tcfg.set_cutin_assist_enabled,
+    "side_avoid": tcfg.set_side_avoid_enabled,
+    "blinker_pause": tcfg.set_blinker_pause_lat_enabled,
+    "cem": tcfg.set_cem_enabled,
+    "lc_abort": tcfg.set_lc_abort_enabled,
+    "p4_enabled": tcfg.set_p4_enabled,
+    "p4_preheat_enabled": tcfg.set_p4_preheat_enabled,
+  }
+  for key, setter in flag_setters.items():
+    if key in patch:
+      setter(bool(patch[key]))
+  if "p4_preheat_target_c" in patch:
+    tcfg.set_p4_preheat_target_c(float(patch["p4_preheat_target_c"]))
+  return _build_config()
+
+
+def _list_models(params: Params) -> dict:
+  model_root = Paths.model_root()
+
+  def _extract(cache_key: str) -> list[dict]:
+    raw = params.get(cache_key)
+    if not isinstance(raw, dict):
+      return []
+    out = []
+    for b in reversed(raw.get("bundles", [])):
+      models = b.get("models") or []
+      fn = models[0].get("artifact", {}).get("file_name") if models else None
+      dl = bool(fn and os.path.isfile(os.path.join(model_root, fn)))
+      out.append({
+        "ref": b.get("ref", ""),
+        "display_name": b.get("display_name", ""),
+        "generation": b.get("generation"),
+        "file_name": fn,
+        "downloaded": dl,
+      })
+    return out
+
+  big_b = get_active_bundle(params, chestnut=True)
+  small_b = get_active_bundle(params, chestnut=False)
+  return {
+    "chestnut": _extract("ModelManager_ModelsCache_Chestnut"),
+    "qcom": _extract("ModelManager_ModelsCache"),
+    "active_chestnut": big_b.ref if big_b else None,
+    "active_qcom": small_b.ref if small_b else None,
+  }
+
+
+def _select_model(params: Params, source: str, ref: str) -> dict:
+  if source not in ("chestnut", "qcom") or not ref:
+    raise ValueError("invalid source or ref")
+  cache_key = "ModelManager_ModelsCache_Chestnut" if source == "chestnut" else "ModelManager_ModelsCache"
+  raw = params.get(cache_key)
+  if not isinstance(raw, dict):
+    raise ValueError("model catalog not cached")
+  parsed = ModelParser.parse_models(raw)
+  target = next((b for b in parsed if b.ref == ref), None)
+  if target is None:
+    raise ValueError("model ref not found")
+  fn = target.models[0].artifact.fileName if target.models else ""
+  if fn and os.path.isfile(os.path.join(Paths.model_root(), fn)):
+    params.put(ACTIVE_BUNDLE_KEYS[source], target.to_dict(), block=True)
+    return {"ok": True, "switched": True, "display_name": target.displayName}
+  params.put("ModelManager_DownloadRef", ref, block=True)
+  return {"ok": True, "switched": False, "downloading": True, "display_name": target.displayName}
+
+
+def _list_routes(limit: int = 30) -> list[dict]:
+  if not REALDATA_DIR.is_dir():
+    return []
+  grouped: dict[str, list[dict]] = {}
+  for entry in REALDATA_DIR.iterdir():
+    if not entry.is_dir() or not _SEG_RE.match(entry.name):
+      continue
+    route, idx_str = entry.name.rsplit("--", 1)
+    idx = int(idx_str)
+    cams = []
+    has_qcam = (entry / "qcamera.ts").is_file()
+    seg_bytes = 0
+    for cam in ("fcamera", "ecamera", "dcamera"):
+      p = entry / f"{cam}.hevc"
+      if p.is_file():
+        cams.append(cam)
+        seg_bytes += p.stat().st_size
+    if has_qcam:
+      seg_bytes += (entry / "qcamera.ts").stat().st_size
+    if not has_qcam and not cams:
+      continue
+    mtime = entry.stat().st_mtime
+    grouped.setdefault(route, []).append({
+      "name": entry.name,
+      "index": idx,
+      "mtime": mtime,
+      "has_qcamera": has_qcam,
+      "cameras": cams,
+      "size_bytes": seg_bytes,
+    })
+
+  routes = []
+  for route, segs in grouped.items():
+    segs.sort(key=lambda s: s["index"])
+    latest_mtime = max(s["mtime"] for s in segs)
+    earliest_mtime = min(s["mtime"] for s in segs)
+    dt_str = datetime.datetime.fromtimestamp(earliest_mtime).strftime("%m-%d %H:%M")
+    routes.append({
+      "route": route,
+      "time_str": dt_str,
+      "latest_mtime": latest_mtime,
+      "segment_count": len(segs),
+      "total_mb": round(sum(s["size_bytes"] for s in segs) / (1024 * 1024), 1),
+      "segments": segs,
+    })
+  routes.sort(key=lambda r: r["latest_mtime"], reverse=True)
+  return routes[:limit]
+
+
+def _get_or_mux_mp4(seg_name: str, cam: str) -> Path:
+  if not _SEG_RE.match(seg_name) or cam not in _VALID_CAMS:
+    raise FileNotFoundError("invalid segment or camera")
+  src = REALDATA_DIR / seg_name / f"{cam}.hevc"
+  if not src.is_file():
+    raise FileNotFoundError(f"missing {src.name}")
+
+  MP4_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+  dst = MP4_CACHE_DIR / f"{seg_name}_{cam}.mp4"
+  with _MUX_LOCK:
+    if not dst.is_file() or dst.stat().st_mtime < src.stat().st_mtime:
+      mux_hevc_to_mp4(str(src), str(dst), fps=20)
+    # Trim LRU cache so /tmp never fills up
+    cached = sorted(MP4_CACHE_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in cached[MP4_CACHE_MAX_FILES:]:
+      try:
+        old.unlink()
+      except OSError:
+        pass
+  return dst
+
+
+class CompanionHandler(BaseHTTPRequestHandler):
+  protocol_version = "HTTP/1.1"
+  params = Params()
+
+  def log_message(self, format: str, *args) -> None:
+    return
+
+  def _send_cors(self) -> None:
+    self.send_header("Access-Control-Allow-Origin", "*")
+    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
+
+  def _send_json(self, payload: dict, status: int = HTTPStatus.OK) -> None:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    self.send_response(status)
+    self._send_cors()
+    self.send_header("Content-Type", "application/json; charset=utf-8")
+    self.send_header("Content-Length", str(len(body)))
+    self.send_header("Cache-Control", "no-store")
+    self.end_headers()
+    self.wfile.write(body)
+
+  def _send_bytes(self, body: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
+    self.send_response(status)
+    self._send_cors()
+    self.send_header("Content-Type", content_type)
+    self.send_header("Content-Length", str(len(body)))
+    self.end_headers()
+    self.wfile.write(body)
+
+  def _send_file_range(self, path: Path, content_type: str, download_name: str | None = None) -> None:
+    size = path.stat().st_size
+    range_hdr = self.headers.get("Range")
+    start, end = 0, size - 1
+    status = HTTPStatus.OK
+    if range_hdr and range_hdr.startswith("bytes="):
+      spec = range_hdr[6:].split(",", 1)[0].strip()
+      s_str, _, e_str = spec.partition("-")
+      if s_str:
+        start = max(0, int(s_str))
+      if e_str:
+        end = min(size - 1, int(e_str))
+      if start > end or start >= size:
+        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+        self.send_header("Content-Range", f"bytes */{size}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return
+      status = HTTPStatus.PARTIAL_CONTENT
+
+    length = end - start + 1
+    self.send_response(status)
+    self._send_cors()
+    self.send_header("Content-Type", content_type)
+    self.send_header("Accept-Ranges", "bytes")
+    self.send_header("Content-Length", str(length))
+    if status == HTTPStatus.PARTIAL_CONTENT:
+      self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+    if download_name:
+      self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+    self.end_headers()
+    with open(path, "rb") as f:
+      f.seek(start)
+      remaining = length
+      while remaining > 0:
+        chunk = f.read(min(256 * 1024, remaining))
+        if not chunk:
+          break
+        self.wfile.write(chunk)
+        remaining -= len(chunk)
+
+  def do_OPTIONS(self) -> None:
+    self.send_response(HTTPStatus.NO_CONTENT)
+    self._send_cors()
+    self.send_header("Content-Length", "0")
+    self.end_headers()
+
+  def do_GET(self) -> None:
+    path = unquote(urlparse(self.path).path)
+    try:
+      if path in ("/", "/index.html"):
+        self._send_bytes(UI_HTML_PATH.read_bytes(), "text/html; charset=utf-8")
+        return
+      if path == "/api/status":
+        self._send_json(_build_status(self.params))
+        return
+      if path == "/api/config":
+        self._send_json(_build_config())
+        return
+      if path == "/api/models":
+        self._send_json(_list_models(self.params))
+        return
+      if path == "/api/dashcam/routes":
+        self._send_json({"routes": _list_routes()})
+        return
+
+      if path.startswith("/api/dashcam/hls/") and path.endswith(".m3u8"):
+        target = path[len("/api/dashcam/hls/"):-len(".m3u8")]
+        segs: list[str] = []
+        if _SEG_RE.match(target):
+          if (REALDATA_DIR / target / "qcamera.ts").is_file():
+            segs = [target]
+        elif _ROUTE_RE.match(target):
+          matched = [
+            e.name for e in REALDATA_DIR.glob(f"{target}--*")
+            if e.is_dir() and _SEG_RE.match(e.name) and (e / "qcamera.ts").is_file()
+          ]
+          segs = sorted(matched, key=lambda n: int(n.rsplit("--", 1)[1]))
+        if not segs:
+          self._send_json({"error": "playlist not found"}, HTTPStatus.NOT_FOUND)
+          return
+        lines = [
+          "#EXTM3U",
+          "#EXT-X-VERSION:3",
+          "#EXT-X-TARGETDURATION:65",
+          "#EXT-X-MEDIA-SEQUENCE:0",
+          "#EXT-X-PLAYLIST-TYPE:VOD",
+        ]
+        for s in segs:
+          lines.append("#EXTINF:60.0,")
+          lines.append(f"/api/dashcam/raw/{s}/qcamera.ts")
+        lines.append("#EXT-X-ENDLIST")
+        self._send_bytes(("\n".join(lines) + "\n").encode("utf-8"), "application/vnd.apple.mpegurl")
+        return
+
+      if path.startswith("/api/dashcam/raw/"):
+        parts = path[len("/api/dashcam/raw/"):].split("/")
+        if len(parts) == 2 and _SEG_RE.match(parts[0]) and parts[1] == "qcamera.ts":
+          fp = REALDATA_DIR / parts[0] / "qcamera.ts"
+          if fp.is_file():
+            self._send_file_range(fp, "video/mp2t")
+            return
+        self._send_json({"error": "file not found"}, HTTPStatus.NOT_FOUND)
+        return
+
+      if path.startswith("/api/dashcam/mp4/") and path.endswith(".mp4"):
+        parts = path[len("/api/dashcam/mp4/"):-len(".mp4")].split("/")
+        if len(parts) == 2:
+          mp4 = _get_or_mux_mp4(parts[0], parts[1])
+          self._send_file_range(mp4, "video/mp4", download_name=f"{parts[0]}_{parts[1]}.mp4")
+          return
+        self._send_json({"error": "invalid mp4 path"}, HTTPStatus.BAD_REQUEST)
+        return
+
+      self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+    except FileNotFoundError as e:
+      self._send_json({"error": str(e)}, HTTPStatus.NOT_FOUND)
+    except Exception as e:
+      cloudlog.exception(f"c4_companion GET {path} failed: {e}")
+      self._send_json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+  def do_POST(self) -> None:
+    path = unquote(urlparse(self.path).path)
+    try:
+      clen = int(self.headers.get("Content-Length", "0"))
+      raw = self.rfile.read(min(clen, 64 * 1024)) if clen > 0 else b"{}"
+      body = json.loads(raw.decode("utf-8") or "{}")
+      if not isinstance(body, dict):
+        self._send_json({"error": "expected JSON object"}, HTTPStatus.BAD_REQUEST)
+        return
+
+      if path == "/api/config":
+        self._send_json(_apply_config(body))
+        return
+      if path == "/api/models/select":
+        self._send_json(_select_model(self.params, str(body.get("source", "")), str(body.get("ref", ""))))
+        return
+      if path == "/api/system/onroad_cycle":
+        if not body.get("confirm"):
+          self._send_json({"error": "confirm required"}, HTTPStatus.BAD_REQUEST)
+          return
+        self.params.put_bool("OnroadCycleRequested", True)
+        self._send_json({"ok": True})
+        return
+      if path == "/api/system/reboot":
+        if not body.get("confirm"):
+          self._send_json({"error": "confirm required"}, HTTPStatus.BAD_REQUEST)
+          return
+        threading.Timer(0.5, lambda: subprocess.run(["sudo", "reboot"], check=False)).start()
+        self._send_json({"ok": True})
+        return
+
+      self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+    except ValueError as e:
+      self._send_json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
+    except Exception as e:
+      cloudlog.exception(f"c4_companion POST {path} failed: {e}")
+      self._send_json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+
+def _start_bonjour(port: int) -> subprocess.Popen | None:
+  bin_path = shutil.which("avahi-publish-service")
+  if not bin_path:
+    return None
+  try:
+    return subprocess.Popen(
+      [bin_path, "C4 Companion", "_c4companion._tcp", str(port), "path=/api/status"],
+      stdout=subprocess.DEVNULL,
+      stderr=subprocess.DEVNULL,
+    )
+  except OSError:
+    return None
+
+
+def main() -> None:
+  try:
+    os.nice(10)
+  except OSError:
+    pass
+
+  avahi = _start_bonjour(PORT)
+  server = ThreadingHTTPServer(("0.0.0.0", PORT), CompanionHandler)
+  cloudlog.warning(f"c4_companion listening on 0.0.0.0:{PORT}")
+  try:
+    server.serve_forever()
+  finally:
+    server.server_close()
+    if avahi is not None:
+      avahi.terminate()
+
+
+if __name__ == "__main__":
+  main()
