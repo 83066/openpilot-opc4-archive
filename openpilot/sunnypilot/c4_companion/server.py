@@ -227,6 +227,22 @@ def _build_status(params: Params) -> dict:
   }
 
 
+def _sync_local_uploader_toggle(enabled: bool) -> None:
+  """Update optional local CAN uploader daemon's enabled flag without reading/exposing any server fields."""
+  cfg_path = Path("/data/c4_can_uploader.json")
+  if not cfg_path.is_file():
+    return
+  try:
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+      data["enabled"] = bool(enabled)
+      tmp = cfg_path.with_suffix(".json.tmp")
+      tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+      os.replace(tmp, cfg_path)
+  except (OSError, ValueError):
+    pass
+
+
 def _build_config() -> dict:
   return {
     "levels": tcfg.load_config(),
@@ -242,6 +258,7 @@ def _build_config() -> dict:
       "lc_abort": tcfg.get_lc_abort_enabled(),
       "p4_enabled": tcfg.get_p4_enabled(),
       "p4_preheat_enabled": tcfg.get_p4_preheat_enabled(),
+      "log_upload": tcfg.get_log_upload_enabled(),
     },
     "p4_preheat_target_c": tcfg.get_p4_preheat_target_c(),
   }
@@ -273,6 +290,7 @@ def _apply_config(patch: dict) -> dict:
     "lc_abort": tcfg.set_lc_abort_enabled,
     "p4_enabled": tcfg.set_p4_enabled,
     "p4_preheat_enabled": tcfg.set_p4_preheat_enabled,
+    "log_upload": lambda v: (tcfg.set_log_upload_enabled(v), _sync_local_uploader_toggle(v)),
   }
   for key, setter in flag_setters.items():
     if key in patch:
