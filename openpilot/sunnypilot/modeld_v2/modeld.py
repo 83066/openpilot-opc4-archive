@@ -353,42 +353,16 @@ def main(demo=False):
     else:
       params.put_bool("ChestnutActive", model is not None)
 
-  small_model = None
-  small_model_holder: list[ModelState | None] = [None]
-  small_model_ready = threading.Event()
-  defer_small_fallback = bool(CHESTNUT and model is not None and not jetlink_adapter.link_on())
-  if defer_small_fallback:
-    # Spawn before config_realtime_process() so fallback QCOM load/warmup stays at normal CFS priority
-    # while the Chestnut AMD model immediately starts serving frames.
-    def _load_small_fallback() -> None:
-      try:
-        ts0 = time.monotonic()
-        sm_inst = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
-        ts1 = time.monotonic()
-        sm_inst.warmup()
-        ts2 = time.monotonic()
-        small_model_holder[0] = sm_inst
-        cloudlog.warning(
-          f"fallback small model ready in {ts2 - ts0:.2f}s "
-          f"(load={ts1 - ts0:.2f}s warm={ts2 - ts1:.2f}s)"
-        )
-      except Exception:
-        cloudlog.exception("background fallback small model load failed")
-      finally:
-        small_model_ready.set()
-    threading.Thread(target=_load_small_fallback, daemon=True).start()
-  else:
-    t_s0 = time.monotonic()
-    small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
-    t_s1 = time.monotonic()
-    if small_model is not None:
-      t_small_load = t_s1 - t_s0
-    if model is None:
-      model = small_model
-    elif small_model is not None:
-      small_model.warmup()  # the chestnut's fallback: its first run is ~1.3 s
-      t_small_warm = time.monotonic() - t_s1
-    small_model_ready.set()
+  t_s0 = time.monotonic()
+  small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
+  t_s1 = time.monotonic()
+  if small_model is not None:
+    t_small_load = t_s1 - t_s0
+  if model is None:
+    model = small_model
+  elif small_model is not None:
+    small_model.warmup()  # the chestnut's fallback: its first run is ~1.3 s
+    t_small_warm = time.monotonic() - t_s1
   if not CHESTNUT and not jetlink_prepared:
     jetlink_adapter.prepare(False)
   model = jetlink_adapter.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
@@ -397,8 +371,7 @@ def main(demo=False):
   cloudlog.warning(
     f"models loaded in {time.monotonic() - st:.1f}s "
     f"(wait={t_wait:.2f}s big_load={t_big_load:.2f}s big_warm={t_big_warm:.2f}s "
-    f"small_load={t_small_load:.2f}s small_warm={t_small_warm:.2f}s "
-    f"small_deferred={defer_small_fallback}), modeld starting"
+    f"small_load={t_small_load:.2f}s small_warm={t_small_warm:.2f}s), modeld starting"
   )
 
   if CHESTNUT and getattr(model, "chestnut", False):
@@ -560,13 +533,6 @@ def main(demo=False):
         raise
       cloudlog.exception("big model failed, fall back to small")
       params.put_bool("ChestnutActive", False)
-      if small_model is None:
-        if not small_model_ready.is_set():
-          cloudlog.warning("big model failed while fallback small model still loading, waiting...")
-          small_model_ready.wait(timeout=15.0)
-        small_model = small_model_holder[0]
-        if small_model is None:
-          small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
       assert small_model is not None
       recovery.failed(model)  # re-tested in the background; back on the big model as soon as it is healthy
       model = small_model
