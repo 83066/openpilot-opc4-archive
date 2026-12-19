@@ -75,6 +75,7 @@ CAN_FUTURE_TOLERANCE_S = 0.05   # Source frame can arrive just after this cycle 
 
 # Require an observed stop and independent green samples before proposing a launch.
 # The planner still has to grant permission on every cycle.
+MODEL_WAIT_S = 1.0            # fixed deadline from confirmed green, never renewed by cached frames
 LAUNCH_WINDOW_S = 6.0           # max assist duration after trigger
 ROLLING_GREEN_WINDOW_S = 1.0   # brief coast assist after a confirmed red-to-green transition
 LAUNCH_END_V = 18.0 / 3.6       # stop assisting above 18 kph (model has clearly taken over)
@@ -205,6 +206,8 @@ class TeslaTlsscController:
     self._reset_launch()
 
   def _reset_launch(self) -> None:
+    self.launch_resumed = False
+    self.launch_wait = None  # (start, model timestamp, stop session) before first assist only
     self.launch_until = -10.0
     self.launch_accel = 0.0
     self.launch_active = False
@@ -215,6 +218,8 @@ class TeslaTlsscController:
     self.now = 0.0
 
   def _start_launch(self, now: float, *, rolling: bool = False, by_model: bool = False) -> None:
+    self.launch_wait = None
+    self.launch_resumed = False
     self.launch_by_model = by_model
     if not self.launch_active:
       self.launch_accel = self.launch_profile["a_start"]
@@ -259,10 +264,37 @@ class TeslaTlsscController:
     except OSError:
       pass
 
-  def launch_assist(self, v_ego: float, a_e2e: float, *, allowed: bool = False, allow_rolling: bool = False) -> tuple[bool, float]:
+  def launch_assist(self, v_ego: float, a_e2e: float, *, allowed: bool = False, allow_rolling: bool = False,
+                    model_stop: bool = False, model_ns: int = 0, model_a: float = 0.) -> tuple[bool, float]:
     """Called by the planner after update(): (active, launch accel floor for the e2e candidate)."""
     if not self.launch_active:
       return False, 0.0
+    # The caller checks all non-model gates on every tick. Never defer
+    # a hard veto, a moving/implicit launch or an assist already in progress.
+    if model_stop or self.launch_wait is not None:
+      eligible = (allowed and not self.launch_announced and not self.launch_rolling and not self.launch_by_model
+                  and self.engaged and 0 <= v_ego < .3 and self.launch_session == self.session_id > 0
+                  and self.green_last is not None and self.green_last == self.last_frame_ts and self.dist_age <= .55
+                  and not (self.near_lead_blocked or self.tl_red_visible or self.highway_suppressed
+                           or self.signal_ambiguous or self.green_pending or self.red_active or self.red_latched)
+                  and self.now < self.launch_until and not self.p4_blocks_launch(v_ego)
+                  and math.isfinite(a_e2e) and math.isfinite(model_a) and min(a_e2e, model_a) > LAUNCH_E2E_ABORT
+                  and model_ns > 0)
+      if eligible and self.launch_wait is None:
+        self.launch_wait = (self.now, model_ns, self.session_id)
+      if eligible:
+        start, stamp, session = self.launch_wait
+        eligible = (0 <= self.now-start < MODEL_WAIT_S and session == self.session_id and model_ns >= stamp)
+      if eligible and (model_stop or model_ns == stamp or min(a_e2e, model_a) <= 0.):
+        self.launch_wait = (start, model_ns, session)
+        self.launch_accel = 0.
+        self._publish_ui_state(self.now, False)
+        return False, 0.
+      self.launch_wait = None
+      allowed = eligible and not model_stop
+      if allowed:
+        self.launch_resumed = True
+        self.launch_accel = self.launch_profile["a_start"]
     if (not allowed or self.near_lead_blocked or self.p4_blocks_launch(v_ego) or not self.engaged or self.now >= self.launch_until or v_ego >= LAUNCH_END_V or
         a_e2e <= LAUNCH_E2E_ABORT or self.tl_red_visible or self.highway_suppressed or
         (self.launch_rolling and not allow_rolling)):
@@ -276,7 +308,12 @@ class TeslaTlsscController:
     self._publish_ui_state(self.now, False)
     if self.launch_rolling:
       return True, 0.0
-    self.launch_accel = min(self.launch_profile["a_max"], self.launch_accel + self.launch_profile["jerk"] * self.dt)
+    # Only a deferred launch starts from the stationary floor. Preserve
+    # the normal release curve on uninterrupted greens.
+    if self.launch_resumed and v_ego < .3:
+      self.launch_accel = self.launch_profile["a_start"]
+    else:
+      self.launch_accel = min(self.launch_profile["a_max"], self.launch_accel + self.launch_profile["jerk"] * self.dt)
     return True, self.launch_accel
 
   def _clear_stop(self, *, keep_green=False) -> None:
@@ -496,6 +533,7 @@ class TeslaTlsscController:
     can_now = tlssc_can_time() if now is None else now
     a_cmd, should_stop = self._update_core(sm, v_ego, a_prev, reset_state, t_now, can_now, tlssc_data)
     if not self.launch_active:
+      self.launch_wait = None
       self._publish_ui_state(t_now, should_stop)
     return a_cmd, should_stop
 

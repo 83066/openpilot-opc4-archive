@@ -557,6 +557,64 @@ class TestAntiStallReleases(unittest.TestCase):
     self.assertFalse(ok_abort)
 
 
+class TestGreenModelWait(unittest.TestCase):
+  def start(self, level=1):
+    from openpilot.selfdrive.controls.lib.tesla_custom_config import LAUNCH_PROFILES
+    c, sm = make_controller()
+    c.launch_profile = LAUNCH_PROFILES[level]
+    t = hold_at_red(c, sm)
+    for i in range(1, 8):
+      now = t + .05*i
+      sm.stamp(now)
+      c.update(sm, 0., 0., False, now=now, tlssc_data=dict(frame(now, sim.GREEN, 3.), ts=now))
+      self.assertEqual(c.launch_assist(0., -.1, allowed=True, model_stop=True, model_ns=i, model_a=-.1), (False, 0.))
+    self.assertIsNotNone(c.launch_wait)
+    self.assertEqual(c.launch_accel, 0.)
+    self.assertEqual(c._ui_chime_seq, 0)
+    return c, sm, now
+
+  def test_wait_then_ramp_only_after_motion(self):
+    for level in range(3):
+      c, sm, t = self.start(level)
+      a0 = c.launch_profile["a_start"]
+      for stamp, a, expected in [(7, .2, False), (8, -.1, False), (9, .2, True), (10, .2, True)]:
+        t += .05
+        sm.stamp(t)
+        c.update(sm, 0., 0., False, now=t, tlssc_data=dict(frame(t, sim.GREEN, 3.), ts=t))
+        self.assertEqual(c.launch_assist(0., a, allowed=True, model_ns=stamp, model_a=a), (expected, a0 if expected else 0.))
+      self.assertEqual(c._ui_chime_seq, 1)
+      self.assertGreater(c.launch_assist(.4, .2, allowed=True)[1], a0)
+      self.assertFalse(c.launch_assist(.4, .2, allowed=True, model_stop=True, model_ns=11)[0])
+      self.assertFalse(c.launch_assist(0., .2, allowed=True, model_ns=12, model_a=.2)[0])
+
+  def test_wait_cancellation_is_terminal(self):
+    for case in ("timeout", "stop_return", "dark", "driver", "veto", "near", "p4", "session", "old_model",
+                 "cached_green", "moving", "hard_brake", "missing"):
+      c, sm, t = self.start()
+      for i in range(1, 24):
+        t += .05
+        sm.stamp(t)
+        sm["carState"].gasPressed = case == "driver"
+        light = {"stop_return": sim.RED, "dark": sim.NONE}.get(case, sim.GREEN)
+        ts = t-i*.05 if case == "cached_green" else t
+        data = dict(frame(ts, light, 3.), ts=ts)
+        v = .4 if case == "moving" else 0.
+        c.update(sm, v, 0., False, now=t, tlssc_data={} if case == "missing" else data)
+        if case == "session":
+          c.session_id += 1
+        if case == "p4":
+          c.p4_lead = SimpleNamespace(get=lambda: (3., 0.))
+        if case == "near":
+          c.near_lead_blocked = True
+        stop = (case == "timeout" and i < 22) or (case == "cached_green" and i < 14)
+        ok, _ = c.launch_assist(v, .1, allowed=case != "veto", model_stop=stop,
+                                model_ns=6 if case == "old_model" else 7+i, model_a=-.8 if case == "hard_brake" else .1)
+        self.assertFalse(ok, case)
+      self.assertIsNone(c.launch_wait)
+      self.assertFalse(c.launch_active)
+      self.assertEqual(c._ui_chime_seq, 0)
+
+
 class TestLaunchAndSignalIntegrity(unittest.TestCase):
   def test_cached_red_and_repeated_time_cannot_arm(self):
     c, sm = make_controller()

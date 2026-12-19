@@ -1201,8 +1201,54 @@ class LeadPullawayLaunchController:
     self._profile = LEAD_LAUNCH_PROFILES[self._level]
     self._cfg_cnt = 0
     self._p4_blocked = False
+    self._reset_trend()
     self.reset()
     self.p4_radar = p4_radar if p4_radar is not None else P4RadarUdpClient()
+
+  def _reset_trend(self):
+    self._trend_track_id: int | None = None
+    self._trend_radar_ns: int | None = None
+    self._trend_d0 = 0.0
+    self._trend_last_d = 0.0
+    self._trend_frames = 0
+    self.trend_ready = False
+
+  def observe_lead_trend(self, *, v_ego: float, lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
+                         red_light_blocking: bool, track_id: int = -1, radar_ns: int | None = None) -> bool:
+    """Passively observe sustained lead departure while stopped (even while model_stop holds).
+    Never triggers acceleration on its own; only trims post-release confirm delay once all hard gates open."""
+    if (red_light_blocking or not lead_present or not (0.0 <= v_ego < 0.3)
+        or not all(map(math.isfinite, (v_ego, d_rel, v_lead, v_rel)))
+        or d_rel <= 0.0 or v_lead < 0.35 or v_rel < 0.15):
+      self._reset_trend()
+      return False
+    if radar_ns is not None:
+      if radar_ns <= 0:
+        self._reset_trend()
+        return False
+      if self._trend_radar_ns is not None:
+        dt_ns = radar_ns - self._trend_radar_ns
+        if dt_ns == 0:
+          return self.trend_ready  # ignore cached radar frame
+        if not 0 < dt_ns <= 150_000_000:
+          self._reset_trend()
+          return False
+    if self._trend_track_id != track_id or self._trend_frames == 0:
+      self._trend_track_id = track_id
+      self._trend_radar_ns = radar_ns
+      self._trend_d0 = d_rel
+      self._trend_last_d = d_rel
+      self._trend_frames = 1
+      self.trend_ready = False
+      return False
+    if d_rel < self._trend_last_d - 0.05 or d_rel - self._trend_last_d > 1.5:
+      self._reset_trend()
+      return False
+    self._trend_radar_ns = radar_ns
+    self._trend_last_d = d_rel
+    self._trend_frames += 1
+    self.trend_ready = (self._trend_frames >= 3 and (d_rel - self._trend_d0) >= 0.25)
+    return self.trend_ready
 
   def _refresh_config(self):
     if self._cfg_cnt % 20 == 0:
@@ -1263,11 +1309,15 @@ class LeadPullawayLaunchController:
         if not self._confirm_s:
           self._from_stop = 0 <= v_ego < 0.3
         self._confirm_s += dt
-        # Even the fastest preset needs a second observation from rest.
-        minimum = max(p["confirm_s"], 2 * dt) if radar_ns is not None and self._from_stop else p["confirm_s"]
+        # Even the fastest preset needs a second fresh radar observation from rest.
+        # If passive pre-observation already confirmed sustained lead opening of this track, use trend_confirm_s.
+        trend_ok = self.trend_ready and self._trend_track_id == track_id
+        base_confirm = p.get("trend_confirm_s", p["confirm_s"]) if trend_ok else p["confirm_s"]
+        minimum = max(base_confirm, 2 * dt) if radar_ns is not None and self._from_stop else base_confirm
         if self._confirm_s >= minimum:
           self._active = True
           self._elapsed_s = 0.0
+          self._reset_trend()
           self._a_cmd = p["a_start"] if self._from_stop and radar_ns is not None else max(p["a_start"], e2e_a)
           return True, self._a_cmd
       else:
