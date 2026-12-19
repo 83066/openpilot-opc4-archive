@@ -27,7 +27,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
@@ -385,7 +385,9 @@ class CompanionHandler(BaseHTTPRequestHandler):
     self.end_headers()
 
   def do_GET(self) -> None:
-    path = unquote(urlparse(self.path).path)
+    parsed_url = urlparse(self.path)
+    path = unquote(parsed_url.path)
+    query = parse_qs(parsed_url.query)
     try:
       if path in ("/", "/index.html"):
         self._send_bytes(UI_HTML_PATH.read_bytes(), "text/html; charset=utf-8")
@@ -446,7 +448,8 @@ class CompanionHandler(BaseHTTPRequestHandler):
         parts = path[len("/api/dashcam/mp4/"):-len(".mp4")].split("/")
         if len(parts) == 2:
           mp4 = _get_or_mux_mp4(parts[0], parts[1])
-          self._send_file_range(mp4, "video/mp4", download_name=f"{parts[0]}_{parts[1]}.mp4")
+          dl_name = f"{parts[0]}_{parts[1]}.mp4" if query.get("download") == ["1"] else None
+          self._send_file_range(mp4, "video/mp4", download_name=dl_name)
           return
         self._send_json({"error": "invalid mp4 path"}, HTTPStatus.BAD_REQUEST)
         return
