@@ -152,6 +152,27 @@ class TestLeadPullawayLaunch(unittest.TestCase):
       c.update(4.6, True, True, False, True, 7.9, 5.5, .9, .59, False, .96)
     self.assertFalse(self._relax(c)[0])
 
+  def test_independent_departure_then_ego_motion(self):
+    c = self._make_ctrl(2)
+    def step(t, v=0., lead=1.8):
+      return c.update(v, True, True, False, True, 7.9, lead, lead-v, .59, False, .12,
+                      radar_ns=1_000_000_000 + t*50_000_000)
+    self.assertFalse(step(0)[0])
+    self.assertFalse(step(0)[0])
+    first = step(1)
+    self.assertEqual(first, (True, c._profile["a_start"]))
+    for t in range(2, 7):
+      self.assertEqual(step(t), first)
+      self.assertFalse(self._relax(c, v_ego=0.)[0])
+    moving = step(7, .4)
+    self.assertGreater(moving[1], first[1])
+    self.assertEqual(step(7, .4), moving)
+    self.assertEqual(step(8, .4, .1), (False, 0.))
+    self.assertFalse(step(9)[0])
+    self.assertFalse(step(14)[0])  # source gap
+    self.assertFalse(step(15)[0])
+    self.assertFalse(step(13)[0])  # time reversal
+
   def test_queue_restart_rearms_from_zero(self):
     for level, frames in ((0, 6), (1, 3), (2, 1)):
       c = self._started(level)
@@ -674,6 +695,36 @@ class TestRadarFrames(unittest.TestCase):
       (b'P4_HELLO 192.168.43.77', "192.168.43.11"), BlockingIOError()]):
       self.r.poll_front_blocked(now=10.)
     self.assertEqual(self.r.p4_ip, "192.168.43.10")
+
+
+class TestOptionalP4AndLimits(unittest.TestCase):
+  def test_absent_disabled_lost_and_recovered(self):
+    from json import dumps
+    r = P4RadarUdpClient(enabled=False)
+    r._is_active = lambda now: r._runtime_enabled
+    r.poll_front_blocked(now=10.)
+    self.assertTrue(r.launch_permitted(10.))
+    for frame, distance, t in [(1, 55, 11.), (2, 500, 18.)]:
+      payload = dict(ok=True, front_frames=frame, front_age_ms=10, front=[distance]*6, front_min_cm=distance)
+      self.assertTrue(r.ingest_payload(dumps(payload).encode(), now=t, sender_ip="192.168.43.131"))
+      self.assertEqual(r.launch_permitted(t), frame == 2)
+      for elapsed in (.7, 6.1):
+        r.poll_front_blocked(now=t+elapsed)
+        self.assertFalse(r.launch_permitted(t+elapsed))
+    r._runtime_enabled = False
+    r.poll_front_blocked(now=25.)
+    self.assertTrue(r.launch_permitted(25.))
+
+  def test_limit_spike_or_gap_keeps_prior_cap(self):
+    from openpilot.selfdrive.controls.lib.tesla_drive_assist import TeslaSpeedLimitAssist
+    c = TeslaSpeedLimitAssist()
+    c._refresh_config = lambda: None
+    c._mode = 1
+    for kph in (50, 100, 50, 0, 100, 0, 50):
+      self.assertAlmostEqual(c.update(50/3.6, 100/3.6, kph/3.6, True, False)*3.6, 50.)
+    for _ in range(12):
+      cap = c.update(50/3.6, 100/3.6, 90/3.6, True, False)
+    self.assertAlmostEqual(cap*3.6, 90.)
 
 
 if __name__ == "__main__":
