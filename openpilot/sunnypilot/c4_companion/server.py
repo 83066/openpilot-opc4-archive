@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from openpilot.cereal import messaging
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
@@ -48,6 +49,100 @@ _SEG_RE = re.compile(r"^[0-9a-f]{8}--[0-9a-f]{10}--\d+$")
 _ROUTE_RE = re.compile(r"^[0-9a-f]{8}--[0-9a-f]{10}$")
 _VALID_CAMS = frozenset({"fcamera", "ecamera", "dcamera"})
 _MUX_LOCK = threading.Lock()
+_TELEM_LOCK = threading.Lock()
+_TELEM_CACHE: dict = {
+  "c4_fan_rpm": None,
+  "gpu_live": None,
+  "model_exec_ms": None,
+}
+
+
+def _telemetry_loop() -> None:
+  try:
+    sm = messaging.SubMaster(["chestnutGpuState", "peripheralState", "drivingModelData"])
+  except Exception:
+    return
+  while True:
+    try:
+      sm.update(200)
+      with _TELEM_LOCK:
+        if sm.updated["peripheralState"]:
+          _TELEM_CACHE["c4_fan_rpm"] = int(sm["peripheralState"].fanSpeedRpm)
+        if sm.updated["drivingModelData"]:
+          mt = float(sm["drivingModelData"].modelExecutionTime)
+          if mt > 0:
+            _TELEM_CACHE["model_exec_ms"] = round(mt * 1000.0, 1)
+        if sm.updated["chestnutGpuState"] and sm.valid["chestnutGpuState"]:
+          g = sm["chestnutGpuState"]
+          _TELEM_CACHE["gpu_live"] = {
+            "ts": time.time(),
+            "temp_c": round(float(g.tempC), 1),
+            "mem_temp_c": round(float(g.memoryTempC), 1),
+            "power_w": round(float(g.powerDrawW), 1),
+            "power_limit_w": round(float(g.powerLimitW), 1),
+            "usage_pct": round(float(g.gpuUsagePercent), 1),
+            "clock_mhz": int(round(float(g.gpuClockMhz))),
+            "fan_rpm": int(round(float(g.fanSpeedRpm))),
+          }
+    except Exception:
+      time.sleep(1.0)
+
+
+def _read_gpu_telemetry(params: Params, big_bundle) -> dict:
+  specs = {}
+  try:
+    with open("/data/chestnut_gpu_specs.json", "r", encoding="utf-8") as f:
+      specs = json.load(f)
+  except (OSError, ValueError):
+    pass
+
+  shm_info = None
+  try:
+    with open("/dev/shm/chestnut_gpu_info.json", "r", encoding="utf-8") as f:
+      d = json.load(f)
+      if time.time() - float(d.get("ts", 0)) <= 15.0:
+        shm_info = d
+  except (OSError, ValueError):
+    pass
+
+  with _TELEM_LOCK:
+    live = dict(_TELEM_CACHE["gpu_live"]) if _TELEM_CACHE["gpu_live"] else None
+    c4_fan_rpm = _TELEM_CACHE["c4_fan_rpm"]
+    model_exec_ms = _TELEM_CACHE["model_exec_ms"]
+
+  if live and time.time() - float(live.get("ts", 0)) > 15.0:
+    live = None
+
+  src = live or shm_info or {}
+  active = params.get_bool("ChestnutActive")
+  model_vram_gb = None
+  if big_bundle and big_bundle.models:
+    pkl_path = os.path.join(Paths.model_root(), big_bundle.models[0].artifact.fileName)
+    if os.path.isfile(pkl_path):
+      # Weights + runtime activations/KV buffers (~1.35x pkl size when active)
+      model_vram_gb = round(os.path.getsize(pkl_path) / (1024 ** 3) * 1.35, 2)
+
+  vram_total_gb = (shm_info or {}).get("vram_total_gb") or specs.get("vram_total_gb") or 8.0
+  vram_used_gb = (shm_info or {}).get("vram_used_gb")
+  if active and (vram_used_gb is None or vram_used_gb <= 0.1):
+    vram_used_gb = model_vram_gb
+  elif not active:
+    vram_used_gb = 0.0
+
+  return {
+    "online": bool(live or shm_info or active),
+    "temp_c": src.get("temp_c"),
+    "mem_temp_c": src.get("mem_temp_c"),
+    "usage_pct": src.get("usage_pct"),
+    "clock_mhz": src.get("clock_mhz"),
+    "fan_rpm": src.get("fan_rpm"),
+    "power_w": src.get("power_w"),
+    "power_limit_w": src.get("power_limit_w") or specs.get("power_limit_w") or 100.0,
+    "vram_used_gb": vram_used_gb,
+    "vram_total_gb": vram_total_gb,
+    "model_exec_ms": model_exec_ms if active else None,
+    "c4_fan_rpm": c4_fan_rpm,
+  }
 
 
 def _read_thermal_temps() -> tuple[float | None, float | None]:
@@ -127,6 +222,7 @@ def _build_status(params: Params) -> dict:
     "mem_used_pct": _read_mem_used_pct(),
     "disk_free_gb": disk_free_gb,
     "disk_free_pct": disk_free_pct,
+    "gpu": _read_gpu_telemetry(params, big_b),
     "p4": p4_info,
   }
 
@@ -520,6 +616,7 @@ def main() -> None:
   except OSError:
     pass
 
+  threading.Thread(target=_telemetry_loop, daemon=True).start()
   avahi = _start_bonjour(PORT)
   server = ThreadingHTTPServer(("0.0.0.0", PORT), CompanionHandler)
   cloudlog.warning(f"c4_companion listening on 0.0.0.0:{PORT}")
