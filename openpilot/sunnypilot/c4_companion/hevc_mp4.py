@@ -248,6 +248,12 @@ def mux_hevc_to_mp4(hevc_path: str, mp4_path: str, fps: int = 20) -> int:
   timescale = fps * 1000
   sample_delta = 1000
   duration = len(samples) * sample_delta
+  # ISO BMFF epoch is 1904-01-01 UTC (2082844800 seconds before 1970-01-01)
+  try:
+    rec_unix = max(0, int(os.path.getmtime(hevc_path)) - int(len(samples) / max(fps, 1)))
+  except OSError:
+    rec_unix = 0
+  mp4_time = (rec_unix + 2082844800) & 0xFFFFFFFF if rec_unix > 0 else 0
 
   ftyp = _box(b"ftyp", b"mp42" + struct.pack(">I", 0) + b"mp42isomhvc1")
 
@@ -257,7 +263,7 @@ def mux_hevc_to_mp4(hevc_path: str, mp4_path: str, fps: int = 20) -> int:
   def _build_moov(mdat_data_offset: int) -> bytes:
     mvhd = _fullbox(
       b"mvhd", 0, 0,
-      struct.pack(">IIII", 0, 0, timescale, duration)
+      struct.pack(">IIII", mp4_time, mp4_time, timescale, duration)
       + struct.pack(">IH10s", 0x00010000, 0x0100, b"\x00" * 10)
       + struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
       + b"\x00" * 24
@@ -266,7 +272,7 @@ def mux_hevc_to_mp4(hevc_path: str, mp4_path: str, fps: int = 20) -> int:
 
     tkhd = _fullbox(
       b"tkhd", 0, 3,  # enabled + in_movie
-      struct.pack(">IIIII", 0, 0, 1, 0, duration)
+      struct.pack(">IIIII", mp4_time, mp4_time, 1, 0, duration)
       + b"\x00" * 8
       + struct.pack(">hhhh", 0, 0, 0, 0)
       + struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
@@ -275,7 +281,7 @@ def mux_hevc_to_mp4(hevc_path: str, mp4_path: str, fps: int = 20) -> int:
 
     mdhd = _fullbox(
       b"mdhd", 0, 0,
-      struct.pack(">IIIIHH", 0, 0, timescale, duration, 0x55C4, 0),
+      struct.pack(">IIIIHH", mp4_time, mp4_time, timescale, duration, 0x55C4, 0),
     )
     hdlr = _fullbox(b"hdlr", 0, 0, struct.pack(">I4s12s", 0, b"vide", b"\x00" * 12) + b"VideoHandler\x00")
     vmhd = _fullbox(b"vmhd", 0, 1, struct.pack(">HHHH", 0, 0, 0, 0))
@@ -318,14 +324,21 @@ def mux_hevc_to_mp4(hevc_path: str, mp4_path: str, fps: int = 20) -> int:
   moov = _build_moov(mdat_data_offset)
 
   tmp_path = f"{mp4_path}.{os.getpid()}.tmp"
-  with open(tmp_path, "wb") as out:
-    out.write(ftyp)
-    out.write(moov)
-    if mdat_header_size == 16:
-      out.write(struct.pack(">I4sQ", 1, b"mdat", 16 + mdat_payload_size))
-    else:
-      out.write(struct.pack(">I4s", 8 + mdat_payload_size, b"mdat"))
-    for s in samples:
-      out.write(s)
-  os.replace(tmp_path, mp4_path)
+  try:
+    with open(tmp_path, "wb") as out:
+      out.write(ftyp)
+      out.write(moov)
+      if mdat_header_size == 16:
+        out.write(struct.pack(">I4sQ", 1, b"mdat", 16 + mdat_payload_size))
+      else:
+        out.write(struct.pack(">I4s", 8 + mdat_payload_size, b"mdat"))
+      for s in samples:
+        out.write(s)
+    os.replace(tmp_path, mp4_path)
+  except Exception:
+    try:
+      os.unlink(tmp_path)
+    except OSError:
+      pass
+    raise
   return len(samples)

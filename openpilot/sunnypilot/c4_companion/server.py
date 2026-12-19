@@ -41,9 +41,10 @@ from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_b
 
 PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
 REALDATA_DIR = Path(os.environ.get("C4_REALDATA_DIR", "/data/media/0/realdata"))
-MP4_CACHE_DIR = Path("/tmp/c4_companion_mp4")
-MP4_CACHE_MAX_FILES = 6
+MP4_CACHE_DIR = Path("/data/tmp/c4_companion_mp4")
+MP4_CACHE_MAX_FILES = 3
 UI_HTML_PATH = Path(__file__).with_name("ui.html")
+_LOCAL_TZ = datetime.timezone(datetime.timedelta(hours=8))
 
 _SEG_RE = re.compile(r"^[0-9a-f]{8}--[0-9a-f]{10}--\d+$")
 _ROUTE_RE = re.compile(r"^[0-9a-f]{8}--[0-9a-f]{10}$")
@@ -386,10 +387,11 @@ def _list_routes(limit: int = 30) -> list[dict]:
     segs.sort(key=lambda s: s["index"])
     latest_mtime = max(s["mtime"] for s in segs)
     earliest_mtime = min(s["mtime"] for s in segs)
-    dt_str = datetime.datetime.fromtimestamp(earliest_mtime).strftime("%m-%d %H:%M")
+    dt_str = datetime.datetime.fromtimestamp(earliest_mtime, _LOCAL_TZ).strftime("%m-%d %H:%M")
     routes.append({
       "route": route,
       "time_str": dt_str,
+      "earliest_mtime": earliest_mtime,
       "latest_mtime": latest_mtime,
       "segment_count": len(segs),
       "total_mb": round(sum(s["size_bytes"] for s in segs) / (1024 * 1024), 1),
