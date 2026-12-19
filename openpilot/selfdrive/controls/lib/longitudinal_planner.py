@@ -253,9 +253,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     )
     lead_signal_blocking = False if far_queue_ambiguous_relax else red_light_blocking
     if p4.integration_enabled:
+      # P4 only vetoes launch on extreme-close (<=50 cm) physical bumper obstacles; rely on radarState + big model otherwise.
       p4_ok = not p4_blocked and p4.launch_permitted(time.monotonic())
-      if p4_ok and engaged and v_ego < LAUNCH_GUARD_MAX_V:
-        p4_ok = not self.tesla_tlssc.p4_blocks_launch(v_ego)
     else:
       p4_ok = True
     # Hard vetoes take precedence over a temporary stop requested by the model.
