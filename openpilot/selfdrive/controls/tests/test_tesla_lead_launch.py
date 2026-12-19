@@ -806,6 +806,18 @@ class TestLeadTrendAndThreeTierReplay(unittest.TestCase):
     self.assertLess(peaks[0], peaks[1])
     self.assertLess(peaks[1], peaks[2])
 
+  def test_standard_tier_covers_real_4_14m_queue_gap_and_rejects_too_close(self):
+    std = self._make(1)
+    # 3.8 m (< 3.9 m) stays inactive
+    for _ in range(4):
+      active, _ = std.update(0.0, True, True, False, True, 3.8, 1.3, 0.5, 0.8, False, 0.05, dt=0.05)
+      self.assertFalse(active)
+    # 4.14 m (observed in route 000000f3) triggers cleanly on 3rd tick
+    for tick in range(1, 4):
+      active, accel = std.update(0.0, True, True, False, True, 4.14, 1.3, 0.5, 0.8, False, 0.05, dt=0.05)
+      self.assertEqual(active, tick >= 3)
+    self.assertAlmostEqual(accel, cfg_mod.LEAD_LAUNCH_PROFILES[1]["a_start"], places=3)
+
 
 if __name__ == "__main__":
   unittest.main()

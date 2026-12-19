@@ -234,31 +234,43 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       or self.tesla_tlssc.tl_red_visible or self.tesla_tlssc.red_active or self.tesla_tlssc.red_latched
       or self.tesla_tlssc.braking or a_tlssc < ACCEL_MAX or should_stop_tlssc
     )
+    # Far back in a queue (>25 m from the stop line), distant arrow/head flips (signal_ambiguous alone,
+    # with no red/brake/latch) should not stall follow-launch behind a moving lead.
+    far_queue_ambiguous_relax = (
+      _lead_one.present and self.tesla_tlssc.last_dist > 25.0
+      and not (self.tesla_tlssc.green_pending or self.tesla_tlssc.tl_red_visible
+               or self.tesla_tlssc.red_active or self.tesla_tlssc.red_latched
+               or self.tesla_tlssc.braking or a_tlssc < ACCEL_MAX or should_stop_tlssc)
+    )
+    lead_signal_blocking = False if far_queue_ambiguous_relax else red_light_blocking
     p4_ok = not p4_blocked and p4.launch_permitted(time.monotonic())
     if p4_ok and engaged and v_ego < LAUNCH_GUARD_MAX_V and p4.integration_enabled:
       p4_ok = not self.tesla_tlssc.p4_blocks_launch(v_ego)
     # Hard vetoes take precedence over a temporary stop requested by the model.
-    block = None
-    if not launch_valid:
-      block = "sensors"
-    elif not engaged or reset_state or not self.CP.openpilotLongitudinalControl or not sm['carControl'].longActive:
-      block = "inactive"
-    elif sm['carState'].gasPressed or sm['carState'].brakePressed:
-      block = "driver"
-    elif sm['carState'].stockFcw or sm['carState'].stockAeb or self.fcw:
-      block = "collision"
-    elif red_light_blocking:
-      block = "signal"
-    elif not p4_ok:
-      block = "p4"
-    elif self.mpc.solution_status or output_should_stop_mpc or not output_a_target_mpc > 0:
-      block = "mpc"
-    elif cruise_should_stop or not self.a_cruise > 0:
-      block = "cruise"
-    elif not (output_a_target_e2e > LAUNCH_E2E_ABORT and model_action.desiredAcceleration > LAUNCH_E2E_ABORT):
-      block = "model_brake"
-    elif not single_lead_valid:
-      block = "second_target"
+    def _launch_block(signal_blocking: bool) -> str | None:
+      if not launch_valid:
+        return "sensors"
+      if not engaged or reset_state or not self.CP.openpilotLongitudinalControl or not sm['carControl'].longActive:
+        return "inactive"
+      if sm['carState'].gasPressed or sm['carState'].brakePressed:
+        return "driver"
+      if sm['carState'].stockFcw or sm['carState'].stockAeb or self.fcw:
+        return "collision"
+      if signal_blocking:
+        return "signal"
+      if not p4_ok:
+        return "p4"
+      if self.mpc.solution_status or output_should_stop_mpc or not output_a_target_mpc > 0:
+        return "mpc"
+      if cruise_should_stop or not self.a_cruise > 0:
+        return "cruise"
+      if not (output_a_target_e2e > LAUNCH_E2E_ABORT and model_action.desiredAcceleration > LAUNCH_E2E_ABORT):
+        return "model_brake"
+      if not single_lead_valid:
+        return "second_target"
+      return None
+
+    block = _launch_block(red_light_blocking)
     tl_launch_ok = block is None and not model_stop
     green_block = block or ("lead" if _lead_one.present or self.tesla_tlssc.near_lead_blocked else None)
     green_requested = self.tesla_tlssc.launch_active
@@ -285,18 +297,19 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       d_rel=_lead_one.dRel,
       v_lead=_lead_one.vLead,
       v_rel=_lead_one.vRel,
-      red_light_blocking=red_light_blocking,
+      red_light_blocking=lead_signal_blocking,
       track_id=_lead_one.radarTrackId,
       radar_ns=sm.logMonoTime["radarState"],
     ) if engaged and launch_valid else False
-    lead_ok = tl_launch_ok and self.mpc.source == LongitudinalPlanSource.lead0
+    lead_launch_allowed = _launch_block(lead_signal_blocking) is None and not model_stop
+    lead_ok = lead_launch_allowed and self.mpc.source == LongitudinalPlanSource.lead0
     lead_launch_active, a_lead_launch = self.lead_pullaway.update(
       v_ego=v_ego,
       engaged=lead_ok,
       sensors_valid=launch_valid,
       track_id=_lead_one.radarTrackId,
       radar_ns=sm.logMonoTime["radarState"],
-      red_light_blocking=red_light_blocking,
+      red_light_blocking=lead_signal_blocking,
       lead_present=_lead_one.present,
       d_rel=_lead_one.dRel,
       v_lead=_lead_one.vLead,
@@ -315,7 +328,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     relax_active, a_relax = self.lead_pullaway.follow_relax(
       v_ego=v_ego,
       engaged=engaged,
-      red_light_blocking=red_light_blocking,
+      red_light_blocking=lead_signal_blocking,
       lead_present=_lead_one.present,
       d_rel=_lead_one.dRel,
       v_lead=_lead_one.vLead,
