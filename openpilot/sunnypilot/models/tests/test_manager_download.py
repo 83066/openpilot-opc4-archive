@@ -177,6 +177,7 @@ class ManagerDownloadTestBase(OpenpilotTestCase):
     self.manager.selected_bundle = None
     self.manager.active_bundle = None
     self.manager.available_models = []
+    self.manager.source_models = {}
     self.manager.chestnut_present = False
     self.manager._block_size = 256
     self.manager._download_start_times = {}

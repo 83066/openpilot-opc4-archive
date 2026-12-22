@@ -421,3 +421,15 @@ class TestOpc4ModelChoices(unittest.TestCase):
       choices.record_run("qcom", "a", True, self.path)
       choices.record_run("qcom", "unknown", False, self.path)
     write.assert_not_called()
+
+  def test_restore_prefers_verified_backup_over_failed_run_pick(self):
+    root = self.path.parent / "models"
+    params = FakeParams()
+    self._pick(params, "qcom", self._bundle("good_a"))
+    choices.record_run("qcom", "good_a", True, self.path)
+    self._pick(params, "qcom", self._bundle("broken_b"))
+    choices.record_run("qcom", "broken_b", False, self.path)
+    params.remove(QCOM)
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["qcom"])
+    self.assertEqual(params.get(QCOM)["ref"], "good_a")
+    self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "broken_b")

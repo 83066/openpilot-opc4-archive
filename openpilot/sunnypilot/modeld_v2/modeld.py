@@ -8,7 +8,9 @@ See the LICENSE.md file in the root directory for more details.
 
 from collections.abc import Callable
 import gc
+import json
 import os
+from pathlib import Path
 os.environ['GMMU'] = '0'
 os.environ.setdefault('AM_POWER_LIMIT', '100')
 os.environ.setdefault('AM_PERF_LEVEL', 'high')
@@ -61,6 +63,7 @@ from openpilot.sunnypilot.system.opc4_model_choices import record_run, runnable_
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
+ACTIVE_MODEL_STATE_PATH = Path("/dev/shm/opc4_active_model.json")
 
 
 def _pkl_exists(path):
@@ -105,6 +108,9 @@ class ModelState(ModelStateBase):
     else:
       model_bundle = bundle if bundle is not None else get_active_bundle(chestnut=chestnut)
     self.generation = model_bundle.generation if model_bundle is not None else None
+    self.model_ref = model_bundle.ref if model_bundle is not None else None
+    self.display_name = model_bundle.displayName if model_bundle is not None else None
+    self.is_fallback = bundle is not None
     overrides = {override.key: override.value for override in model_bundle.overrides} if model_bundle else {}
 
     self.LAT_SMOOTH_SECONDS = float(overrides.get('lat', ".0"))
@@ -267,22 +273,59 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
-def verify_runs(model: ModelState) -> None:
+def validate_outputs(outputs) -> bool:
+  """Check that a model run returned a usable dict with a non-empty floating-point 'plan' and all finite arrays."""
+  if not chestnut_recovery.all_finite(outputs):
+    return False
+  plan = outputs.get('plan')
+  if not isinstance(plan, np.ndarray) or plan.ndim < 1 or plan.size == 0 or plan.shape[0] < 1:
+    return False
+  if not np.issubdtype(plan.dtype, np.floating):
+    return False
+  return True
+
+
+def verify_runs(model: ModelState, label: str = "small") -> None:
   """A model can load and still fail its first run (memory, graph, executor), which must not wait for the road."""
   outputs = model.warmup()  # ~1.3 s, which the first frame would take otherwise
-  if not outputs or 'plan' not in outputs or not chestnut_recovery.all_finite(outputs):
-    raise RuntimeError("the small model's test run gave no usable output")
+  if not validate_outputs(outputs):
+    raise RuntimeError(f"the {label} model's test run gave no usable output")
 
 
-def load_small_model(cam_w: int, cam_h: int) -> ModelState:
-  """The small model, loaded and run once, or if it fails the best earlier one that does: without a small model
-  modeld cannot start. For this drive only, the slot is left as it is."""
+def _publish_running_model(model: ModelState | None, *, fallback_reason: str | None = None,
+                           small_backup_ready: bool | None = None,
+                           path: Path = ACTIVE_MODEL_STATE_PATH) -> None:
+  """Write the model actually driving right now to /dev/shm so Companion/IPA never misreports a fallback."""
+  try:
+    if model is None:
+      path.unlink(missing_ok=True)
+      return
+    source = "chestnut" if getattr(model, "chestnut", False) else "qcom"
+    payload = {
+      "source": source,
+      "ref": getattr(model, "model_ref", None) or None,
+      "display_name": getattr(model, "display_name", None) or None,
+      "fallback": bool(getattr(model, "is_fallback", False) or fallback_reason is not None),
+      "fallback_reason": fallback_reason,
+      "small_backup_ready": small_backup_ready,
+      "ts": round(time.time(), 2),
+    }
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(path)
+  except OSError:
+    pass
+
+
+def load_small_model(cam_w: int, cam_h: int, *, big_in_charge: bool = False) -> ModelState | None:
+  """The small model, loaded and verified once, or if it fails the best earlier one that passes verification.
+  Never returns an unverified/failed model: if a working big model is in charge and no small model passes,
+  returns None (so GPU failover will not switch onto a broken small model); otherwise raises."""
   active = get_active_bundle(chestnut=False)
   active_ref = active.ref if active is not None else None
-  model = None
   try:
     model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
-    verify_runs(model)
+    verify_runs(model, "small")
   except Exception:
     cloudlog.exception("small model failed, trying the earlier ones")
     if active_ref:
@@ -290,7 +333,7 @@ def load_small_model(cam_w: int, cam_h: int) -> ModelState:
     for backup in filter(None, map(_parse_active_bundle, runnable_fallbacks("qcom", exclude_ref=active_ref))):
       try:
         backup_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False, bundle=backup)
-        verify_runs(backup_model)
+        verify_runs(backup_model, "small")
       except Exception:
         cloudlog.exception(f"earlier small model {backup.displayName} failed too")
         record_run("qcom", backup.ref, False)
@@ -298,9 +341,10 @@ def load_small_model(cam_w: int, cam_h: int) -> ModelState:
       record_run("qcom", backup.ref, True)
       cloudlog.warning(f"using the earlier small model {backup.displayName}")
       return backup_model
-    if model is None:
-      raise
-    return model  # it loaded: a failed test run is no reason to keep a working big model from driving
+    if big_in_charge:
+      cloudlog.error("no verified small backup model available; big model will drive without small fallback")
+      return None
+    raise
   if active_ref:
     record_run("qcom", active_ref, True)
   return model
@@ -366,6 +410,8 @@ def main(demo=False):
   t_wait = t_big_load = t_big_warm = t_small_load = 0.0
   if CHESTNUT:
     big_model = None
+    big_bundle = get_active_bundle(chestnut=True)
+    big_ref = big_bundle.ref if big_bundle is not None else None
     def load_big():
       nonlocal big_model, t_wait, t_big_load, t_big_warm
       try:
@@ -374,11 +420,15 @@ def main(demo=False):
         t1 = time.monotonic()
         m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
         t2 = time.monotonic()
-        m.warmup()
+        verify_runs(m, "big")
         t3 = time.monotonic()
         t_wait, t_big_load, t_big_warm = t1 - t0, t2 - t1, t3 - t2
+        if big_ref:
+          record_run("chestnut", big_ref, True)
         big_model = m
       except Exception:
+        if big_ref:
+          record_run("chestnut", big_ref, False)
         cloudlog.exception("chestnut load failed")
     loader = threading.Thread(target=load_big, daemon=True)
     loader.start()
@@ -396,7 +446,7 @@ def main(demo=False):
       params.put_bool("ChestnutActive", model is not None)
 
   t_s0 = time.monotonic()
-  small_model = load_small_model(cam_w, cam_h) if model is None or CHESTNUT else None
+  small_model = load_small_model(cam_w, cam_h, big_in_charge=model is not None) if model is None or CHESTNUT else None
   if small_model is not None:
     t_small_load = time.monotonic() - t_s0
   if model is None:
@@ -406,6 +456,11 @@ def main(demo=False):
   model = jetlink_adapter.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
   params.put_bool("ChestnutLoading", False)
   assert model is not None
+  _publish_running_model(
+    model,
+    fallback_reason=("small_verify_failed" if not getattr(model, "chestnut", False) and getattr(model, "is_fallback", False) else None),
+    small_backup_ready=small_model is not None,
+  )
   cloudlog.warning(
     f"models loaded in {time.monotonic() - st:.1f}s "
     f"(wait={t_wait:.2f}s big_load={t_big_load:.2f}s big_warm={t_big_warm:.2f}s "
@@ -503,6 +558,7 @@ def main(demo=False):
       if chestnut_state is not None:
         chestnut_state.big = True
       run_count = 0
+      _publish_running_model(model, fallback_reason=None, small_backup_ready=small_model is not None)
       cloudlog.warning(f"chestnut recovered, back on the big model (recovery {recovery.recoveries})")
 
     sm.update(0)
@@ -571,11 +627,15 @@ def main(demo=False):
         raise
       cloudlog.exception("big model failed, fall back to small")
       params.put_bool("ChestnutActive", False)
-      assert small_model is not None
+      if small_model is None:
+        _publish_running_model(None)
+        cloudlog.error("big model failed and no verified small backup is available")
+        raise
       recovery.failed(model)  # re-tested in the background; back on the big model as soon as it is healthy
       model = small_model
       if chestnut_state is not None:
         chestnut_state.big = False
+      _publish_running_model(model, fallback_reason="chestnut_failed", small_backup_ready=True)
       run_count = 0
       model_output = None
     mt2 = time.perf_counter()
@@ -638,3 +698,5 @@ if __name__ == "__main__":
   except Exception:
     cloudlog.exception("modeld exception")
     raise
+  finally:
+    _publish_running_model(None)

@@ -61,7 +61,7 @@ class TestFallback(OpenpilotTestCase):
     except Exception as e:
       assert "AMD" in str(e) or "device" in str(e).lower()
 
-  def _small_load(self, monkeypatch, *, broken=(), loads_only=(), backups=("one", "two")):
+  def _small_load(self, monkeypatch, *, broken=(), loads_only=(), backups=("one", "two"), big_in_charge=False):
     """Runs load_small_model; returns what it gave, the models tried and what was recorded about them."""
     bundles = {ref: SimpleNamespace(ref=ref, displayName=ref, generation=12, is20hz=True) for ref in ("active", *backups)}
     tried, recorded = [], []
@@ -86,7 +86,8 @@ class TestFallback(OpenpilotTestCase):
     monkeypatch.setattr(modeld_module, "_parse_active_bundle", lambda raw: bundles[raw["ref"]])
     monkeypatch.setattr(modeld_module, "record_run", lambda source, ref, ok: recorded.append((source, ref, ok)))
     try:
-      return modeld_module.load_small_model(CAM_W, CAM_H).ref, tried, recorded
+      res = modeld_module.load_small_model(CAM_W, CAM_H, big_in_charge=big_in_charge)
+      return (None if res is None else res.ref), tried, recorded
     except RuntimeError as e:
       return str(e), tried, recorded
 
@@ -98,7 +99,8 @@ class TestFallback(OpenpilotTestCase):
       "one", ["active", "one"], [("qcom", "active", False), ("qcom", "one", True)])
 
   def test_a_small_model_that_loads_but_does_not_run_gives_way_too(self, monkeypatch):
-    for output in (None, {}, {"meta": np.zeros(3)}, {"plan": np.array([0., np.nan])}, {"plan": np.array([np.inf])}):
+    for output in (None, {}, {"meta": np.zeros(3)}, {"plan": None}, {"plan": np.array([])},
+                   {"plan": np.array([1, 2], dtype=np.int32)}, {"plan": np.array([0., np.nan])}, {"plan": np.array([np.inf])}):
       used, tried, _ = self._small_load(monkeypatch, loads_only={"active": output})
       assert (used, tried) == ("one", ["active", "one"]), output
 
@@ -108,10 +110,11 @@ class TestFallback(OpenpilotTestCase):
     assert recorded == [("qcom", "active", False), ("qcom", "one", False), ("qcom", "two", True)]
 
   def test_without_a_usable_earlier_one(self, monkeypatch):
-    # nothing to drive with: the load error stands
+    # nothing to drive with: load or warmup error stands when no big model is in charge
     assert self._small_load(monkeypatch, broken=("active", "one"), backups=("one",))[:2] == ("does not load", ["active", "one"])
-    # it loaded, only its test run failed: modeld must still start, a big model may be driving
-    assert self._small_load(monkeypatch, loads_only={"active": None}, backups=())[0] == "active"
+    assert self._small_load(monkeypatch, loads_only={"active": None}, backups=())[:2] == ("does not run", ["active"])
+    # with a working big model in charge, a failed small backup returns None instead of an unverified model
+    assert self._small_load(monkeypatch, loads_only={"active": None}, backups=(), big_in_charge=True)[:2] == (None, ["active"])
 
   def test_the_meta_layout_goes_with_the_model_that_made_the_output(self, monkeypatch):
     # the GPU drops while a backup of another kind stands by. The two layouts are equal today; this keeps it right if they part

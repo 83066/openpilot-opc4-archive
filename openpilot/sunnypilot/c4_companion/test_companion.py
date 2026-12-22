@@ -369,6 +369,14 @@ class CompanionTest(unittest.TestCase):
       self.assertEqual(states()[0]["slot"], "active")
       params.get_bool.side_effect = lambda k: k == "ChestnutActive"
       self.assertEqual(states()[0]["slot"], "fallback", "the big model is driving")
+      # when modeld falls back to an earlier verified model 'ok', 'ok' must show as active and 'slot' not
+      runtime_file = self.root / "opc4_active_model.json"
+      runtime_file.write_text(json.dumps({"source": "qcom", "ref": "ok", "display_name": "OK",
+                                          "fallback": True, "fallback_reason": "small_verify_failed", "ts": time.time()}))
+      with patch.object(s, "ACTIVE_MODEL_STATE_PATH", runtime_file):
+        st, _ = states()
+        self.assertEqual(st["ok"], "active")
+        self.assertEqual(st["slot"], "fallback")
 
   def test_the_file_check_stops_when_the_car_starts(self):
     s = self.s

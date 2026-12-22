@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 import asyncio
+import itertools
 import os
 import re
 import tempfile
@@ -537,7 +538,11 @@ class ModelManagerSP:
     like = _parse_active_bundle(saved_bundle("qcom")) or next(iter(defaults), None)
     others = sorted((b for b in runnable if b not in defaults), reverse=True, key=lambda b: (
       like is not None and b.generation == like.generation, like is not None and b.is20hz == like.is20hz, b.index))
-    for raw in (*runnable_fallbacks("qcom"), *(b.to_dict() for b in (*defaults, *others) if _bundle_is_valid_locally(b))):
+    candidates = itertools.chain(
+      runnable_fallbacks("qcom"),
+      (b.to_dict() for b in itertools.chain(defaults, others) if _bundle_is_valid_locally(b)),
+    )
+    for raw in candidates:
       bundle = _parse_active_bundle(raw)
       # one the catalog no longer lists would be cleared again by the next validation
       if (bundle is not None and bundle.runner == custom.ModelManagerSP.Runner.tinygrad

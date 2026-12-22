@@ -24,7 +24,13 @@ RUN_TIMEOUT_MS = 250    # GPU wait limit once loaded: a hung GPU falls back in a
 
 
 def all_finite(outputs) -> bool:
-  return outputs is not None and all(np.all(np.isfinite(v)) for v in outputs.values() if isinstance(v, np.ndarray))
+  if not isinstance(outputs, dict) or not outputs:
+    return False
+  for v in outputs.values():
+    if isinstance(v, np.ndarray):
+      if not np.issubdtype(v.dtype, np.number) or not np.all(np.isfinite(v)):
+        return False
+  return True
 
 
 def probe(model, clear_error: Callable[[], None], clock: Callable[[], float]) -> bool:

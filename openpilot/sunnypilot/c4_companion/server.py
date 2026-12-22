@@ -50,6 +50,7 @@ from openpilot.sunnypilot.system.opc4_model_choices import forget_file, record_m
 PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
 REALDATA_DIR = Path(os.environ.get("C4_REALDATA_DIR", "/data/media/0/realdata"))
 MP4_CACHE_DIR = Path("/data/tmp/c4_companion_mp4")
+ACTIVE_MODEL_STATE_PATH = Path("/dev/shm/opc4_active_model.json")
 MP4_CACHE_MAX_FILES = 3
 UI_HTML_PATH = Path(__file__).with_name("ui.html")
 _LOCAL_TZ = datetime.timezone(datetime.timedelta(hours=8))
@@ -395,6 +396,22 @@ def _verify_files(files: list[tuple[str, str]]) -> None:
     _VERIFY_LOCK.release()
 
 
+def _read_running_model(started: bool) -> dict | None:
+  """Read the actual driving model published by modeld_v2 (accurate even during backup fallback)."""
+  if not started:
+    return None
+  try:
+    data = json.loads(ACTIVE_MODEL_STATE_PATH.read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return None
+  if not isinstance(data, dict):
+    return None
+  src, ref = data.get("source"), data.get("ref")
+  if src not in ("chestnut", "qcom") or not isinstance(ref, str) or not ref:
+    return None
+  return data
+
+
 def _model_state(ref: str, files: list[tuple[str, str]], present: int, slot: dict) -> str:
   """What the apps show: not_downloaded, incomplete, downloading, downloaded (not checked yet), verified, invalid
   (damaged), and for the model in the slot selected, active (driving now) or fallback (standing in for the pick)."""
@@ -405,8 +422,10 @@ def _model_state(ref: str, files: list[tuple[str, str]], present: int, slot: dic
   checks = [known_match(path, sha256) for path, sha256 in files]
   if False in checks:
     return "invalid"
+  if ref and ref == slot.get("running_ref"):
+    return "active"
   if ref and ref == slot["ref"]:
-    return "active" if slot["running"] else "fallback" if ref == slot["fallback"] else "selected"
+    return "active" if (slot["running"] and not slot.get("running_ref")) else "fallback" if ref == slot["fallback"] else "selected"
   return "downloaded" if None in checks else "verified"
 
 
@@ -421,12 +440,14 @@ def _list_models(params: Params) -> dict:
   big_b = get_selected_bundle(params, "chestnut")
   small_b = get_selected_bundle(params, "qcom")
   started = _STATE[1] is True
-  big_drives = started and params.get_bool("ChestnutActive")
+  running_model = _read_running_model(started)
+  big_drives = (running_model["source"] == "chestnut") if running_model else (started and params.get_bool("ChestnutActive"))
 
   def _slot(source: str, bundle, running: bool) -> dict:
     waiting = pending.get(source)
-    return {"ref": bundle.ref if bundle else None, "running": running, "downloading": downloading,
-            "fallback": waiting.get("fallback") if isinstance(waiting, dict) else None}
+    running_ref = running_model["ref"] if (running_model and running_model["source"] == source) else None
+    return {"ref": bundle.ref if bundle else None, "running": running, "running_ref": running_ref,
+            "downloading": downloading, "fallback": waiting.get("fallback") if isinstance(waiting, dict) else None}
 
   def _extract(cache_key: str, slot: dict) -> list[dict]:
     raw = params.get(cache_key)
@@ -471,6 +492,7 @@ def _list_models(params: Params) -> dict:
     "qcom": qcom,
     "active_chestnut": big_b.ref if big_b else None,
     "active_qcom": small_b.ref if small_b else None,
+    "running_model": running_model,
     "manager_ready": manager_ready,
     "hint": None if manager_ready else "请熄火后再切换、下载或删除模型",
   }

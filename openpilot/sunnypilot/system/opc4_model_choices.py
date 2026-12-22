@@ -176,6 +176,20 @@ def _set_last_good(lg: dict, source: str, entry: dict) -> None:
   lg[source] = entry
 
 
+def _has_failed_run(lg: dict, source: str, bundle: dict) -> bool:
+  """True when this exact bundle (same ref and artifact hashes) was already recorded as ran=False."""
+  ref = bundle.get("ref")
+  if not ref:
+    return False
+  files = _bundle_files(bundle)
+  previous = lg.get(PREVIOUS_KEY)
+  for entry in (lg.get(source), previous.get(source) if isinstance(previous, dict) else None):
+    if (isinstance(entry, dict) and entry.get("ran") is False and isinstance(entry.get("bundle"), dict)
+        and entry["bundle"].get("ref") == ref and _bundle_files(entry["bundle"]) == files):
+      return True
+  return False
+
+
 def _runnable_fallbacks(lg: dict, source: str, root: str | Path, exclude_ref: str | None = None) -> list[dict]:
   previous = lg.get(PREVIOUS_KEY)
   entries = [e for e in (lg.get(source), previous.get(source) if isinstance(previous, dict) else None)
@@ -455,6 +469,14 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
     if not isinstance(pick, dict) or not pick.get("ref"):
       pick = None
     if pick is not None and _bundle_files_ready(pick, root):
+      if source == "qcom" and _has_failed_run(lg, source, pick):
+        # Keep the user's desired pick in opc4_model_choices.json, but prefer a verified backup over
+        # repeatedly booting onto a model whose exact files already failed runtime verification.
+        fallback = next(iter(_runnable_fallbacks(lg, source, root, exclude_ref=pick["ref"])), None)
+        if fallback is not None:
+          params.put(key, fallback, block=True)
+          restored.append(source)
+          continue
       params.put(key, pick, block=True)
       restored.append(source)
       continue
