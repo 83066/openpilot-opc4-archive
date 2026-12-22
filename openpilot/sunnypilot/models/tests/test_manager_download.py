@@ -683,21 +683,31 @@ class TestBigModelSlotWithoutChestnut(ManagerDownloadTestBase):
   def _big_bundle(ref: str = "big") -> custom.ModelManagerSP.ModelBundle:
     return ModelParser.parse_models({"bundles": [manifest_bundle(ref, ref, is_big=True)]})[0]
 
-  def test_no_chestnut_stores_the_slot_without_fetching(self):
+  def test_no_chestnut_can_still_predownload_big_model_files(self):
+    # Users can manually pre-download big models before plugging in the Chestnut eGPU;
+    # a file-less bundle (e.g. Jetlink catalog) still completes without fetching.
+    self.manager.chestnut_present = False
+    self.manager.chestnut_seen = False
+    with mock.patch.object(self.manager, '_process_artifact', new=mock.AsyncMock()) as fetch:
+      self.manager.download(self._big_bundle(), self.dest, "chestnut")
+    fetch.assert_called_once()
+    stored = [c for c in self.manager.params.put.call_args_list if c.args[0] == ACTIVE_BUNDLE_KEYS["chestnut"]]
+    assert len(stored) == 1 and stored[0].args[1]["ref"] == "big"
+
+  def test_fileless_big_bundle_stores_without_fetching(self):
     self.manager.chestnut_present = False
     statuses = []
 
     def report():
       statuses.append(self.manager.selected_bundle.status)
+    bundle = custom.ModelManagerSP.ModelBundle(**raw_bundle("jetlink-big"))
     with mock.patch.object(self.manager, '_process_artifact', new=mock.AsyncMock()) as fetch, \
          mock.patch.object(self.manager, '_report_status', side_effect=report):
-      self.manager.download(self._big_bundle(), self.dest, "chestnut")
+      self.manager.download(bundle, self.dest, "chestnut")
     fetch.assert_not_called()
-    # never said to be downloading: nothing is fetched, and with no files the
-    # mici panel would divide a download's progress by zero
     assert statuses == [custom.ModelManagerSP.DownloadStatus.downloaded]
     stored = [c for c in self.manager.params.put.call_args_list if c.args[0] == ACTIVE_BUNDLE_KEYS["chestnut"]]
-    assert len(stored) == 1 and stored[0].args[1]["ref"] == "big"
+    assert len(stored) == 1 and stored[0].args[1]["ref"] == "jetlink-big"
 
   def test_a_chestnut_still_fetches_the_files(self):
     self.manager.chestnut_present = True

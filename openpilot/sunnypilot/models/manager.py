@@ -388,10 +388,11 @@ class ModelManagerSP:
 
   async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> None:
     self.selected_bundle = model_bundle
-    # the big model's files are only fetched where a chestnut can run them; see _fetch_big_model_files
+    # Allow manually pre-downloading big models even before a chestnut/eGPU is connected;
+    # Jetlink catalog entries carry no artifacts (models == []) so they remain metadata-only.
     start_seq = get_choice_seq(source)
-    models = [] if source == "chestnut" and not self.chestnut_owner else self.selected_bundle.models
-    if source == "chestnut" and models:
+    models = self.selected_bundle.models
+    if source == "chestnut" and models and self.chestnut_owner:
       self._set_chestnut_alert("Offroad_ChestnutModelMissing", False)
       self._set_chestnut_alert("Offroad_ChestnutModelDownloading", True)
     if models:
@@ -424,7 +425,7 @@ class ModelManagerSP:
       self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.downloaded
       entry = model_bundle.to_dict()
       held = self.params.get(ACTIVE_BUNDLE_KEYS[source]) if source == "chestnut" else None
-      if (not entry.get("models") and self.chestnut_owner and isinstance(held, dict) and held.get("models")
+      if (not entry.get("models") and isinstance(held, dict) and held.get("models")
           and held.get("ref") == entry.get("ref")):
         # jetlink's entry of the chestnut's own model (no files: a Jetson holds them): keep the files the
         # slot already has, or modeld starts on the small model (2026-12-15)
@@ -599,7 +600,7 @@ class ModelManagerSP:
         other = self.model_fetcher.big_cache.for_hardware(self.chestnut_present) if big_models else {}
         old_pick = next((b for b in other.get("bundles", []) if b.get("ref") == ref_to_download), None)
         if old_pick is None:
-          catalogs_ready = bool(self.source_models.get("qcom")) and (not self.chestnut_present or bool(big_models))
+          catalogs_ready = bool(self.source_models.get("qcom")) and bool(big_models)
           if catalogs_ready:
             ticks = self._unresolved_ticks.get(ref_to_download, 0) + 1
             self._unresolved_ticks[ref_to_download] = ticks
