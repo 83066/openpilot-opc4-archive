@@ -47,7 +47,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
-from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
+from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants, meta_constants_of
 from openpilot.sunnypilot.modeld_v2.model_settings import ModelSettings
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.helpers import load_model, prefetch_model_file
@@ -57,7 +57,7 @@ from openpilot.sunnypilot.models.helpers import _parse_active_bundle, get_active
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.modeld_v2 import chestnut_recovery
-from openpilot.sunnypilot.system.opc4_model_choices import runnable_fallback
+from openpilot.sunnypilot.system.opc4_model_choices import record_run, runnable_fallbacks
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
@@ -146,14 +146,16 @@ class ModelState(ModelStateBase):
     else:
       self.constants = ModelConstants()
 
+    self.meta_constants = load_meta_constants(bundle) if bundle else None
     self.parser = Parser()
     self.prev_desire = np.zeros(self.constants.DESIRE_LEN, dtype=np.float32)
 
-  def warmup(self) -> None:
+  def warmup(self) -> dict[str, np.ndarray] | None:
     dummy_frames, transforms, dummy_inputs = self.adapter.get_dummy_inputs()
-    self.run(dummy_frames, transforms, dummy_inputs)
+    outputs = self.run(dummy_frames, transforms, dummy_inputs)
     self.adapter.reset_warmup_buffers()
     self.prev_desire[:] = 0
+    return outputs
 
   @property
   def mlsim(self) -> bool:
@@ -265,21 +267,43 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
-def load_small_model(cam_w: int, cam_h: int, big_in_charge: bool) -> ModelState:
-  """The small model, or if it does not load the last working one before it: without either modeld cannot run.
-  For this drive only, the slot is left as it is."""
+def verify_runs(model: ModelState) -> None:
+  """A model can load and still fail its first run (memory, graph, executor), which must not wait for the road."""
+  outputs = model.warmup()  # ~1.3 s, which the first frame would take otherwise
+  if not outputs or 'plan' not in outputs or not chestnut_recovery.all_finite(outputs):
+    raise RuntimeError("the small model's test run gave no usable output")
+
+
+def load_small_model(cam_w: int, cam_h: int) -> ModelState:
+  """The small model, loaded and run once, or if it fails the best earlier one that does: without a small model
+  modeld cannot start. For this drive only, the slot is left as it is."""
+  active = get_active_bundle(chestnut=False)
+  active_ref = active.ref if active is not None else None
+  model = None
   try:
-    return ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
+    model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
+    verify_runs(model)
   except Exception:
-    active = get_active_bundle(chestnut=False)
-    backup = _parse_active_bundle(runnable_fallback("qcom", exclude_ref=active.ref if active is not None else None))
-    if backup is None:
+    cloudlog.exception("small model failed, trying the earlier ones")
+    if active_ref:
+      record_run("qcom", active_ref, False)
+    for backup in filter(None, map(_parse_active_bundle, runnable_fallbacks("qcom", exclude_ref=active_ref))):
+      try:
+        backup_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False, bundle=backup)
+        verify_runs(backup_model)
+      except Exception:
+        cloudlog.exception(f"earlier small model {backup.displayName} failed too")
+        record_run("qcom", backup.ref, False)
+        continue
+      record_run("qcom", backup.ref, True)
+      cloudlog.warning(f"using the earlier small model {backup.displayName}")
+      return backup_model
+    if model is None:
       raise
-    # the planner and meta constants go by the bundle in the slot, so without a chestnut's in charge it has to be alike
-    if not big_in_charge and active is not None and (backup.generation, backup.is20hz) != (active.generation, active.is20hz):
-      raise
-    cloudlog.exception(f"small model failed to load, using {backup.displayName}")
-    return ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False, bundle=backup)
+    return model  # it loaded: a failed test run is no reason to keep a working big model from driving
+  if active_ref:
+    record_run("qcom", active_ref, True)
+  return model
 
 
 def main(demo=False):
@@ -339,7 +363,7 @@ def main(demo=False):
   st = time.monotonic()
 
   model = None
-  t_wait = t_big_load = t_big_warm = t_small_load = t_small_warm = 0.0
+  t_wait = t_big_load = t_big_warm = t_small_load = 0.0
   if CHESTNUT:
     big_model = None
     def load_big():
@@ -372,15 +396,11 @@ def main(demo=False):
       params.put_bool("ChestnutActive", model is not None)
 
   t_s0 = time.monotonic()
-  small_model = load_small_model(cam_w, cam_h, big_in_charge=model is not None) if model is None or CHESTNUT else None
-  t_s1 = time.monotonic()
+  small_model = load_small_model(cam_w, cam_h) if model is None or CHESTNUT else None
   if small_model is not None:
-    t_small_load = t_s1 - t_s0
+    t_small_load = time.monotonic() - t_s0
   if model is None:
     model = small_model
-  elif small_model is not None:
-    small_model.warmup()  # the chestnut's fallback: its first run is ~1.3 s
-    t_small_warm = time.monotonic() - t_s1
   if not CHESTNUT and not jetlink_prepared:
     jetlink_adapter.prepare(False)
   model = jetlink_adapter.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
@@ -389,7 +409,7 @@ def main(demo=False):
   cloudlog.warning(
     f"models loaded in {time.monotonic() - st:.1f}s "
     f"(wait={t_wait:.2f}s big_load={t_big_load:.2f}s big_warm={t_big_warm:.2f}s "
-    f"small_load={t_small_load:.2f}s small_warm={t_small_warm:.2f}s), modeld starting"
+    f"small_load_and_warm={t_small_load:.2f}s), modeld starting"
   )
 
   if CHESTNUT and getattr(model, "chestnut", False):
@@ -578,7 +598,8 @@ def main(demo=False):
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
-                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen, meta_constants)
+                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen,
+                     meta_constants_of(model, meta_constants))
       modelv2_send.modelV2.big = model.chestnut
       # as stock modeld's fill_driving_model_data: the qlog's only model message
       drivingdata_send.drivingModelData.big = model.chestnut

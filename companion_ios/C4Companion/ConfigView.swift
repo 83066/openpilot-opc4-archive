@@ -120,8 +120,8 @@ struct ConfigView: View {
 
         if let m = store.models {
           let canManage = m.managerReady ?? true
-          let bigs = m.chestnut.filter { $0.downloaded }
-          let smalls = m.qcom.filter { $0.downloaded }
+          let bigs = m.chestnut.filter { $0.isListed || $0.ref == m.activeChestnut }
+          let smalls = m.qcom.filter { $0.isListed || $0.ref == m.activeQcom }
 
           if let hint = m.hint, !hint.isEmpty, !canManage {
             Text(hint)
@@ -164,7 +164,7 @@ struct ConfigView: View {
   private func modelRow(item: C4ModelEntry, active: Bool, source: String, canManage: Bool = true) -> some View {
     HStack(spacing: 10) {
       Button {
-        if !active && canManage {
+        if (!active || item.state == "invalid") && canManage {
           Task { await store.selectModel(source: source, ref: item.ref, name: item.displayName) }
         }
       } label: {
@@ -174,9 +174,9 @@ struct ConfigView: View {
               .font(.system(size: 14, weight: active ? .semibold : .regular))
               .foregroundStyle(Theme.textPrimary)
               .lineLimit(1)
-            Text("gen \(item.generation ?? 12) · \(Int(item.sizeMb ?? 0)) MB\(active ? " · 当前使用" : "")")
+            Text("gen \(item.generation ?? 12) · \(Int(item.sizeMb ?? 0)) MB\((item.stateText ?? (active ? "当前使用" : nil)).map { " · " + $0 } ?? "")")
               .font(.system(size: 11))
-              .foregroundStyle(active ? Theme.accent : Theme.textSecondary)
+              .foregroundStyle(item.state == "invalid" ? Theme.red : active ? Theme.accent : Theme.textSecondary)
           }
           Spacer()
           Image(systemName: active ? "checkmark.circle.fill" : "circle")

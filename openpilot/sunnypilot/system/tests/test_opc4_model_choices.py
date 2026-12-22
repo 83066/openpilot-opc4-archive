@@ -44,13 +44,14 @@ class TestOpc4ModelChoices(unittest.TestCase):
 
   def test_snapshot_then_restore_after_slot_cleared(self):
     params = FakeParams({
-      QCOM: {"ref": "small-user", "internalName": "USER"},
+      QCOM: self._bundle("small-user"),
       CHESTNUT: {"ref": "big-user", "internalName": "MINE"},
     })
-    choices.snapshot_model_choices(params, self.path)
+    root = self.path.parent / "models"
+    choices.snapshot_model_choices(params, self.path, model_root=root)
     params.remove(QCOM)
     params.remove(CHESTNUT)
-    restored = choices.restore_model_choices(params, self.path)
+    restored = choices.restore_model_choices(params, self.path, model_root=root)
     self.assertEqual(sorted(restored), ["chestnut", "qcom"])
     self.assertEqual(params.get(QCOM)["ref"], "small-user")
     self.assertEqual(params.get(CHESTNUT)["ref"], "big-user")
@@ -127,7 +128,7 @@ class TestOpc4ModelChoices(unittest.TestCase):
     good_bundle = {
       "ref": "small-good",
       "internalName": "GOOD",
-      "models": [{"artifact": {"fileName": "good_small.pkl"}}],
+      "models": [{"artifact": {"fileName": "good_small.pkl", "downloadUri": {"sha256": hashlib.sha256(b"ok").hexdigest()}}}],
     }
     missing_bundle = {
       "ref": "small-missing",
@@ -214,7 +215,8 @@ class TestOpc4ModelChoices(unittest.TestCase):
     root.mkdir(exist_ok=True)
     if on_disk:
       (root / f"{ref}.pkl").write_bytes(b"ok")
-    return {"ref": ref, "internalName": ref.upper(), "models": [{"artifact": {"fileName": f"{ref}.pkl"}}]}
+    return {"ref": ref, "internalName": ref.upper(), "models": [
+      {"artifact": {"fileName": f"{ref}.pkl", "downloadUri": {"uri": "", "sha256": hashlib.sha256(b"ok").hexdigest()}}}]}
 
   def test_only_consecutive_catalog_misses_retire_a_pick(self):
     params = FakeParams({QCOM: self._bundle("mine")})
@@ -264,11 +266,6 @@ class TestOpc4ModelChoices(unittest.TestCase):
     self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), [])
     self.assertEqual(params.get(choices.CARRY_OVER_KEY)["qcom"], {"ref": "second", "internalName": "SECOND"})
 
-  def _hashed(self, ref):
-    bundle = self._bundle(ref)
-    bundle["models"][0]["artifact"]["downloadUri"] = {"uri": "", "sha256": hashlib.sha256(b"ok").hexdigest()}
-    return bundle
-
   def _pick(self, params, source, bundle):
     params.put(ACTIVE_BUNDLE_KEYS[source], bundle)
     choices.record_manual_choice(params, source, self.path, model_root=self.path.parent / "models")
@@ -282,8 +279,8 @@ class TestOpc4ModelChoices(unittest.TestCase):
             name.unlink(missing_ok=True)
           params = FakeParams()
           if with_backup:
-            self._pick(params, "qcom", self._hashed("first"))
-          self._pick(params, "qcom", self._hashed("second"))
+            self._pick(params, "qcom", self._bundle("first"))
+          self._pick(params, "qcom", self._bundle("second"))
           (root / "second.pkl").write_bytes(b"KO")  # same size
           if emptied:
             params.remove(QCOM)
@@ -295,8 +292,8 @@ class TestOpc4ModelChoices(unittest.TestCase):
   def test_a_damaged_backup_is_not_used(self):
     root = self.path.parent / "models"
     params = FakeParams()
-    self._pick(params, "qcom", self._hashed("first"))
-    self._pick(params, "qcom", self._hashed("second"))
+    self._pick(params, "qcom", self._bundle("first"))
+    self._pick(params, "qcom", self._bundle("second"))
     for name in ("first", "second"):
       (root / f"{name}.pkl").write_bytes(b"KO")
     params.remove(QCOM)
@@ -306,8 +303,8 @@ class TestOpc4ModelChoices(unittest.TestCase):
   def test_a_big_pick_gets_an_intact_small_backup_at_boot_with_default_chosen(self):
     root = self.path.parent / "models"
     params = FakeParams()
-    self._pick(params, "chestnut", self._hashed("big"))
-    self._pick(params, "qcom", self._hashed("small"))
+    self._pick(params, "chestnut", self._bundle("big"))
+    self._pick(params, "qcom", self._bundle("small"))
     params.remove(QCOM)
     choices.remember_default("qcom", self.path, params=params)
     self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["qcom"])
@@ -376,9 +373,51 @@ class TestOpc4ModelChoices(unittest.TestCase):
 
   def test_deep_clear_forgets_only_the_backups(self):
     params = FakeParams()
-    self._pick(params, "qcom", self._hashed("first"))
-    self._pick(params, "qcom", self._hashed("second"))
+    self._pick(params, "qcom", self._bundle("first"))
+    self._pick(params, "qcom", self._bundle("second"))
     self.assertEqual(choices.kept_files(self.path), {"first.pkl", "second.pkl"})
     choices.forget_fallbacks(self.path)
     self.assertEqual(choices.kept_files(self.path), {"second.pkl"})
     self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "second")
+
+  def test_a_bundle_without_files_or_checksums_is_never_ready(self):
+    root = self.path.parent / "models"
+    root.mkdir()
+    (root / "a.pkl").write_bytes(b"ok")
+    for bundle in ({"ref": "a"}, {"ref": "a", "models": []},
+                   {"ref": "a", "models": [{"artifact": {"fileName": "a.pkl"}}]},
+                   {"ref": "a", "models": [{"artifact": {"fileName": "a.pkl", "downloadUri": {"sha256": "abc"}}}]}):
+      with self.subTest(bundle=bundle):
+        self.assertFalse(choices._bundle_files_ready(bundle, root))
+        params = FakeParams({QCOM: bundle})
+        choices.record_manual_choice(params, "qcom", self.path, model_root=root)
+        params.remove(QCOM)
+        self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), [])
+        self.assertIsNone(params.get(QCOM))
+        self.assertEqual(params.get(choices.CARRY_OVER_KEY)["qcom"]["ref"], "a")  # fetched again by its ref
+
+  def test_a_model_that_ran_is_the_better_backup(self):
+    root = self.path.parent / "models"
+    params = FakeParams()
+    refs = lambda: [b["ref"] for b in choices.runnable_fallbacks("qcom", self.path, root)]
+    for ref in ("first", "second"):
+      self._pick(params, "qcom", self._bundle(ref))
+    self.assertEqual(refs(), ["second", "first"])
+    choices.record_run("qcom", "first", True, self.path)
+    self.assertEqual(refs(), ["first", "second"])
+    choices.record_run("qcom", "second", False, self.path)
+    self.assertEqual(refs(), ["first"])
+    # it failed: the next pick must not push the good one out
+    self._pick(params, "qcom", self._bundle("third"))
+    self.assertEqual(refs(), ["first", "third"])
+    choices.record_run("qcom", "third", True, self.path)
+    self._pick(params, "qcom", self._bundle("third"))
+    self.assertEqual(refs(), ["third", "first"], "picking it again keeps what is known")
+
+  def test_a_result_already_known_is_not_written_again(self):
+    self._pick(FakeParams(), "qcom", self._bundle("a"))
+    choices.record_run("qcom", "a", True, self.path)
+    with mock.patch.object(choices, "_write") as write:
+      choices.record_run("qcom", "a", True, self.path)
+      choices.record_run("qcom", "unknown", False, self.path)
+    write.assert_not_called()

@@ -6,7 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 import requests
 from requests.exceptions import (SSLError, RequestException, HTTPError)
 from openpilot.common.params import Params
@@ -14,6 +14,9 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.models.helpers import is_bundle_version_compatible
 from openpilot.sunnypilot.models.mirrors import candidate_manifest_urls, get_via_doh, is_html_hijack, mark_preferred
 from openpilot.cereal import custom
+
+
+FETCH_BUDGET_S = 20.0  # one refresh over all mirrors; the manager waits for it
 
 
 class ModelParser:
@@ -177,6 +180,7 @@ class ModelFetcher:
     model_url, _ = self.MODEL_SOURCES[source]
     candidates = candidate_manifest_urls(model_url)
     last_http_error: HTTPError | None = None
+    deadline = time.monotonic() + FETCH_BUDGET_S
 
     def _run_one(idx: int, url: str, timeout: tuple[float, float]):
       try:
@@ -222,11 +226,14 @@ class ModelFetcher:
     if remaining:
       wave_size = 4
       for start in range(0, len(remaining), wave_size):
+        if time.monotonic() >= deadline:
+          cloudlog.warning(f"Giving up on the {source} manifest until the next refresh")
+          break
         wave = remaining[start:start + wave_size]
         pool = ThreadPoolExecutor(max_workers=len(wave))
         try:
           futs = [pool.submit(_run_one, c_idx, c_url, (3.0, 6.0)) for c_idx, c_url in wave]
-          for fut in as_completed(futs):
+          for fut in as_completed(futs, timeout=max(0.1, deadline - time.monotonic())):
             w_idx, w_url, w_res, w_err = fut.result()
             if w_res is not None:
               json_data, parsed = w_res
@@ -236,6 +243,8 @@ class ModelFetcher:
               return parsed
             if w_err is not None:
               last_http_error = w_err
+        except FuturesTimeoutError:
+          pass  # the deadline above ends it
         finally:
           pool.shutdown(wait=False, cancel_futures=True)
 

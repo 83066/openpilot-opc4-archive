@@ -335,6 +335,7 @@ final class C4Store: ObservableObject {
       req.httpMethod = "POST"
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       req.httpBody = try JSONSerialization.data(withJSONObject: ["source": source, "ref": ref])
+      req.timeoutInterval = 30  // the C4 checks the whole file before it switches
       let (data, resp) = try await session.data(for: req)
       guard epoch == generation, accept(resp), parked else {
         hapticError()
@@ -343,7 +344,9 @@ final class C4Store: ObservableObject {
         return
       }
       hapticSuccess()
-      showToast("已切换：\(name)")
+      // the C4 also answers 200 when the files are missing or damaged: it fetches them and switches afterwards
+      let switched = (try? JSONDecoder().decode(C4SelectResponse.self, from: data))?.switched ?? true
+      showToast(switched ? "已切换：\(name)" : "\(name) 正在下载，完成后自动切换")
       await refreshModels()
       await refreshStatus()
     } catch {

@@ -44,7 +44,7 @@ from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
 from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux_hevc_to_mp4
 from openpilot.sunnypilot.models.fetcher import ModelParser
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_artifacts, get_active_model_runner, get_selected_bundle
-from openpilot.sunnypilot.models.model_files import file_matches
+from openpilot.sunnypilot.models.model_files import file_matches, known_match
 from openpilot.sunnypilot.system.opc4_model_choices import forget_file, record_manual_choice, snapshot_model_choices
 
 PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
@@ -377,10 +377,58 @@ def _apply_config(patch: dict) -> dict:
   return _build_config()
 
 
+_VERIFY_LOCK = threading.Lock()
+
+
+def _verify_files(files: list[tuple[str, str]]) -> None:
+  """Check files nobody has checked yet, one by one, so the list can tell a damaged one. The results are kept
+  (model_files), so this runs once per download."""
+  try:
+    for path, sha256 in files:
+      if not _offroad_models_ready():
+        return
+      try:
+        file_matches(path, sha256)
+      except OSError:
+        cloudlog.exception("companion could not read a model file")
+  finally:
+    _VERIFY_LOCK.release()
+
+
+def _model_state(ref: str, files: list[tuple[str, str]], present: int, slot: dict) -> str:
+  """What the apps show: not_downloaded, incomplete, downloading, downloaded (not checked yet), verified, invalid
+  (damaged), and for the model in the slot selected, active (driving now) or fallback (standing in for the pick)."""
+  if ref and ref == slot["downloading"]:
+    return "downloading"
+  if not files or present < len(files):
+    return "incomplete" if present else "not_downloaded"
+  checks = [known_match(path, sha256) for path, sha256 in files]
+  if False in checks:
+    return "invalid"
+  if ref and ref == slot["ref"]:
+    return "active" if slot["running"] else "fallback" if ref == slot["fallback"] else "selected"
+  return "downloaded" if None in checks else "verified"
+
+
 def _list_models(params: Params) -> dict:
   model_root = Paths.model_root()
+  unchecked: list[tuple[str, str]] = []
+  downloading = params.get("ModelManager_DownloadRef")
+  if isinstance(downloading, bytes):
+    downloading = downloading.decode(errors="ignore")
+  pending = params.get("ModelManager_CarryOver")
+  pending = pending if isinstance(pending, dict) else {}
+  big_b = get_selected_bundle(params, "chestnut")
+  small_b = get_selected_bundle(params, "qcom")
+  started = _STATE[1] is True
+  big_drives = started and params.get_bool("ChestnutActive")
 
-  def _extract(cache_key: str) -> list[dict]:
+  def _slot(source: str, bundle, running: bool) -> dict:
+    waiting = pending.get(source)
+    return {"ref": bundle.ref if bundle else None, "running": running, "downloading": downloading,
+            "fallback": waiting.get("fallback") if isinstance(waiting, dict) else None}
+
+  def _extract(cache_key: str, slot: dict) -> list[dict]:
     raw = params.get(cache_key)
     if not isinstance(raw, dict):
       return []
@@ -392,6 +440,14 @@ def _list_models(params: Params) -> dict:
       present = [os.path.join(model_root, name) for name in fns if os.path.isfile(os.path.join(model_root, name)) and os.path.getsize(os.path.join(model_root, name)) > 0]
       dl = bool(fns) and len(present) == len(fns)
       status = "ready" if dl else ("incomplete" if present else "not_downloaded")
+      hashes = {(m.get("artifact") or {}).get("file_name"): ((m["artifact"].get("download_uri") or {}).get("sha256") or "")
+                for m in models if m.get("artifact")}
+      files = [(os.path.join(model_root, name), hashes[name]) for name in fns]
+      state = _model_state(b.get("ref", ""), files, len(present), slot)
+      if dl:
+        unchecked.extend(f for f in files if known_match(*f) is None and f not in unchecked)
+      if state == "invalid":
+        dl, status = False, "invalid"  # apps that know no states must not call it downloaded
       size_mb = round(sum(os.path.getsize(p) for p in present) / (1024 * 1024), 1) if present else 0.0
       out.append({
         "ref": b.get("ref", ""),
@@ -400,16 +456,19 @@ def _list_models(params: Params) -> dict:
         "file_name": fn,
         "downloaded": dl,
         "status": status,
+        "state": state,
         "size_mb": size_mb,
       })
     return out
 
-  big_b = get_selected_bundle(params, "chestnut")
-  small_b = get_selected_bundle(params, "qcom")
   manager_ready = _offroad_models_ready()
+  chestnut = _extract("ModelManager_ModelsCache_Chestnut", _slot("chestnut", big_b, big_drives))
+  qcom = _extract("ModelManager_ModelsCache", _slot("qcom", small_b, started and not big_drives))
+  if unchecked and manager_ready and _VERIFY_LOCK.acquire(blocking=False):
+    threading.Thread(target=_verify_files, args=(unchecked,), daemon=True).start()
   return {
-    "chestnut": _extract("ModelManager_ModelsCache_Chestnut"),
-    "qcom": _extract("ModelManager_ModelsCache"),
+    "chestnut": chestnut,
+    "qcom": qcom,
     "active_chestnut": big_b.ref if big_b else None,
     "active_qcom": small_b.ref if small_b else None,
     "manager_ready": manager_ready,

@@ -103,12 +103,13 @@ def _bundle_filenames(bundle: dict) -> set[str]:
 
 
 def _bundle_files_ready(bundle: dict, model_root: str | Path) -> bool:
-  """Every file is there and has the content the bundle names. Hashes a file only when it changed."""
+  """Every file is there and has the content the bundle names. Hashes a file only when it changed.
+  A bundle without files (jetlink's entry of a big model, or a truncated one) has nothing to run here."""
   root = Path(model_root)
+  files = _bundle_files(bundle)
   try:
-    return all(file_matches(root / name, sha256) if sha256 else (root / name).stat().st_size > 0
-               for name, sha256 in _bundle_files(bundle).items())
-  except OSError:  # missing, or unreadable: modeld could not load it either
+    return bool(files) and all(file_matches(root / name, sha256 or "") for name, sha256 in files.items())
+  except OSError:  # unreadable: modeld could not load it either
     return False
 
 
@@ -164,25 +165,51 @@ def _set_last_good(lg: dict, source: str, entry: dict) -> None:
   """Make entry the last-good pick, keeping the different model it replaces: the newest pick is usually
   also the last good one, so on its own it is no fallback when that pick's files go missing."""
   old = lg.get(source)
-  if isinstance(old, dict) and isinstance(old.get("bundle"), dict) and old["bundle"].get("ref") != entry["bundle"]["ref"]:
+  if isinstance(old, dict) and isinstance(old.get("bundle"), dict):
     previous = lg.get(PREVIOUS_KEY)
-    lg[PREVIOUS_KEY] = {**(previous if isinstance(previous, dict) else {}), source: old}
+    previous = previous if isinstance(previous, dict) else {}
+    if old["bundle"].get("ref") == entry["bundle"]["ref"]:
+      if "ran" in old and _bundle_files(old["bundle"]) == _bundle_files(entry["bundle"]):
+        entry = {**entry, "ran": old["ran"]}
+    elif old.get("ran") is not False or source not in previous:  # one that failed to run is no backup
+      lg[PREVIOUS_KEY] = {**previous, source: old}
   lg[source] = entry
 
 
-def _runnable_fallback(lg: dict, source: str, root: str | Path, exclude_ref: str | None = None) -> dict | None:
+def _runnable_fallbacks(lg: dict, source: str, root: str | Path, exclude_ref: str | None = None) -> list[dict]:
   previous = lg.get(PREVIOUS_KEY)
-  for entry in (lg.get(source), previous.get(source) if isinstance(previous, dict) else None):
-    bundle = entry.get("bundle") if isinstance(entry, dict) and entry.get("mode") == "bundle" else None
-    if isinstance(bundle, dict) and bundle.get("ref") and bundle["ref"] != exclude_ref and _bundle_files_ready(bundle, root):
-      return bundle
-  return None
+  entries = [e for e in (lg.get(source), previous.get(source) if isinstance(previous, dict) else None)
+             if isinstance(e, dict) and e.get("mode") == "bundle" and isinstance(e.get("bundle"), dict) and e.get("ran") is not False]
+  entries.sort(key=lambda e: e.get("ran") is not True)  # one modeld has run before goes first
+  return [e["bundle"] for e in entries
+          if e["bundle"].get("ref") and e["bundle"]["ref"] != exclude_ref and _bundle_files_ready(e["bundle"], root)]
 
 
-def runnable_fallback(source: str, path: Path = CHOICES_PATH, model_root: str | Path | None = None,
-                      *, exclude_ref: str | None = None) -> dict | None:
-  """The newest earlier pick whose files are here and intact."""
-  return _runnable_fallback(_read(last_good_path(path)), source, model_root or _default_model_root(), exclude_ref)
+def runnable_fallbacks(source: str, path: Path = CHOICES_PATH, model_root: str | Path | None = None,
+                       *, exclude_ref: str | None = None) -> list[dict]:
+  """Earlier picks whose files are here and intact, best first: one that has run, then the newest."""
+  return _runnable_fallbacks(_read(last_good_path(path)), source, model_root or _default_model_root(), exclude_ref)
+
+
+def record_run(source: str, ref: str, ok: bool, path: Path = CHOICES_PATH) -> None:
+  """Whether modeld could load and run the model: only a run proves one a dependable backup."""
+  lg_path = last_good_path(path)
+
+  def outdated(lg: dict) -> list[dict]:
+    previous = lg.get(PREVIOUS_KEY)
+    return [e for e in (lg.get(source), previous.get(source) if isinstance(previous, dict) else None)
+            if isinstance(e, dict) and isinstance(e.get("bundle"), dict) and e["bundle"].get("ref") == ref and e.get("ran") is not ok]
+
+  if not outdated(_read(lg_path)):  # every start of modeld but the first: no lock, no write
+    return
+  try:
+    with _locked(path):
+      lg = _read(lg_path)
+      for entry in outdated(lg):
+        entry["ran"] = ok
+      _write(lg_path, lg)
+  except OSError:
+    pass
 
 
 def kept_files(path: Path = CHOICES_PATH) -> set[str]:
@@ -417,8 +444,11 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
   for source in ("chestnut", "qcom"):  # the small slot's need of a backup depends on the big one
     key = ACTIVE_BUNDLE_KEYS[source]
     held = params.get(key)
-    if held is not None and (source == "chestnut" or not isinstance(held, dict) or _bundle_files_ready(held, root)):
-      continue
+    if held is not None:
+      # asked for the big one too: its files are hashed here once if they changed, and not in the manager's loop
+      intact = isinstance(held, dict) and _bundle_files_ready(held, root)
+      if intact or source == "chestnut":
+        continue
     saved = data.get(source)
     saved = saved if isinstance(saved, dict) else {}
     pick = saved.get("bundle") if saved.get("mode") == "bundle" and saved.get("retired") is not True else None
@@ -432,7 +462,7 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
     # Fall back to an earlier model that is intact, and keep the pick in CarryOver to download it again.
     # Without a pick (Default) only a big model needs a small bundle: its fallback, which modeld_v2 requires.
     big_selected = source == "qcom" and params.get(ACTIVE_BUNDLE_KEYS["chestnut"]) is not None
-    fallback = _runnable_fallback(lg, source, root) if pick is not None or big_selected else None
+    fallback = next(iter(_runnable_fallbacks(lg, source, root)), None) if pick is not None or big_selected else None
     if fallback is None and source == "chestnut" and pick is not None:
       params.put(key, pick, block=True)
       restored.append(source)

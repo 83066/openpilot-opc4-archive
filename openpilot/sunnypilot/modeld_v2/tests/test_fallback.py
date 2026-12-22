@@ -8,13 +8,17 @@ See the LICENSE.md file in the root directory for more details.
 import pickle
 from types import SimpleNamespace
 
-import pytest
+import numpy as np
 
 from openpilot.common.hardware import hw
 from openpilot.common.test import OpenpilotTestCase
 import openpilot.sunnypilot.modeld_v2.modeld as modeld_module
+from openpilot.sunnypilot.modeld_v2.constants import Meta
+from openpilot.sunnypilot.modeld_v2.meta_20hz import Meta20hz
+from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants, meta_constants_of
 from openpilot.sunnypilot.modeld_v2.tests import helpers as tests_helpers
 from openpilot.sunnypilot.modeld_v2.tests.helpers import DummyModel, DummyBundle, CAM_W, CAM_H
+from openpilot.sunnypilot.models.split_model_constants import SplitModelConstants
 
 tmp_path = tests_helpers.tmp_path
 
@@ -57,35 +61,74 @@ class TestFallback(OpenpilotTestCase):
     except Exception as e:
       assert "AMD" in str(e) or "device" in str(e).lower()
 
-  def _small_load(self, monkeypatch, *, backup_generation=12, backup=True):
-    """Runs load_small_model with a slot model that does not load; returns the bundles tried."""
-    active = SimpleNamespace(ref="active", displayName="Active", generation=12, is20hz=True)
-    earlier = SimpleNamespace(ref="earlier", displayName="Earlier", generation=backup_generation, is20hz=True)
-    tried = []
-    def model_state(cam_w, cam_h, chestnut, bundle=None):
-      tried.append(bundle)
-      if bundle is None:
-        raise RuntimeError("does not load")
-      return bundle
-    def fallback(source, *, exclude_ref):
-      assert (source, exclude_ref) == ("qcom", "active")
-      return {"ref": "earlier"} if backup else None
-    monkeypatch.setattr(modeld_module, "ModelState", model_state)
-    monkeypatch.setattr(modeld_module, "get_active_bundle", lambda params=None, *, chestnut=None: active)
-    monkeypatch.setattr(modeld_module, "runnable_fallback", fallback)
-    monkeypatch.setattr(modeld_module, "_parse_active_bundle", lambda raw: earlier if raw else None)
-    return earlier, tried
+  def _small_load(self, monkeypatch, *, broken=(), loads_only=(), backups=("one", "two")):
+    """Runs load_small_model; returns what it gave, the models tried and what was recorded about them."""
+    bundles = {ref: SimpleNamespace(ref=ref, displayName=ref, generation=12, is20hz=True) for ref in ("active", *backups)}
+    tried, recorded = [], []
+
+    class Model:
+      def __init__(self, cam_w, cam_h, chestnut, bundle=None):
+        self.ref = "active" if bundle is None else bundle.ref
+        tried.append(self.ref)
+        if self.ref in broken:
+          raise RuntimeError("does not load")
+
+      def warmup(self):
+        if self.ref in loads_only:
+          if loads_only[self.ref] is None:
+            raise RuntimeError("does not run")
+          return loads_only[self.ref]
+        return {"plan": np.zeros(3)}
+
+    monkeypatch.setattr(modeld_module, "ModelState", Model)
+    monkeypatch.setattr(modeld_module, "get_active_bundle", lambda params=None, *, chestnut=None: bundles["active"])
+    monkeypatch.setattr(modeld_module, "runnable_fallbacks", lambda source, *, exclude_ref: [{"ref": r} for r in backups if r != exclude_ref])
+    monkeypatch.setattr(modeld_module, "_parse_active_bundle", lambda raw: bundles[raw["ref"]])
+    monkeypatch.setattr(modeld_module, "record_run", lambda source, ref, ok: recorded.append((source, ref, ok)))
+    try:
+      return modeld_module.load_small_model(CAM_W, CAM_H).ref, tried, recorded
+    except RuntimeError as e:
+      return str(e), tried, recorded
+
+  def test_a_good_small_model_is_run_once_and_remembered(self, monkeypatch):
+    assert self._small_load(monkeypatch) == ("active", ["active"], [("qcom", "active", True)])
 
   def test_a_small_model_that_does_not_load_gives_way_to_the_earlier_one(self, monkeypatch):
-    for big_in_charge, generation in ((True, 12), (True, 9), (False, 12)):
-      earlier, tried = self._small_load(monkeypatch, backup_generation=generation)
-      assert modeld_module.load_small_model(CAM_W, CAM_H, big_in_charge) is earlier
-      assert tried == [None, earlier]
+    assert self._small_load(monkeypatch, broken=("active",)) == (
+      "one", ["active", "one"], [("qcom", "active", False), ("qcom", "one", True)])
 
-  def test_the_load_error_stands_without_a_usable_earlier_one(self, monkeypatch):
-    # the rest of the stack goes by the slot's bundle, so alone in charge it has to be of the same kind
-    for big_in_charge, kwargs in ((True, {"backup": False}), (False, {"backup_generation": 9})):
-      _, tried = self._small_load(monkeypatch, **kwargs)
-      with pytest.raises(RuntimeError, match="does not load"):
-        modeld_module.load_small_model(CAM_W, CAM_H, big_in_charge)
-      assert tried == [None]
+  def test_a_small_model_that_loads_but_does_not_run_gives_way_too(self, monkeypatch):
+    for output in (None, {}, {"meta": np.zeros(3)}, {"plan": np.array([0., np.nan])}, {"plan": np.array([np.inf])}):
+      used, tried, _ = self._small_load(monkeypatch, loads_only={"active": output})
+      assert (used, tried) == ("one", ["active", "one"]), output
+
+  def test_every_earlier_model_is_tried(self, monkeypatch):
+    used, tried, recorded = self._small_load(monkeypatch, broken=("active",), loads_only={"one": None})
+    assert (used, tried) == ("two", ["active", "one", "two"])
+    assert recorded == [("qcom", "active", False), ("qcom", "one", False), ("qcom", "two", True)]
+
+  def test_without_a_usable_earlier_one(self, monkeypatch):
+    # nothing to drive with: the load error stands
+    assert self._small_load(monkeypatch, broken=("active", "one"), backups=("one",))[:2] == ("does not load", ["active", "one"])
+    # it loaded, only its test run failed: modeld must still start, a big model may be driving
+    assert self._small_load(monkeypatch, loads_only={"active": None}, backups=())[0] == "active"
+
+  def test_the_meta_layout_goes_with_the_model_that_made_the_output(self, monkeypatch):
+    # the GPU drops while a backup of another kind stands by. The two layouts are equal today; this keeps it right if they part
+    big = SimpleNamespace(meta_constants=load_meta_constants(DummyBundle(is_20hz=True)))
+    small = SimpleNamespace(meta_constants=load_meta_constants(DummyBundle(is_20hz=False)))
+    startup = big.meta_constants
+    assert meta_constants_of(big, startup) is Meta20hz
+    assert meta_constants_of(small, startup) is Meta
+    assert meta_constants_of(SimpleNamespace(), startup) is Meta20hz  # jetlink's wrapper and the built-in model
+
+  def test_a_loaded_model_knows_its_own_meta_layout(self, tmp_path, monkeypatch):
+    monkeypatch.setattr(hw.Paths, 'model_root', staticmethod(lambda: str(tmp_path)))
+    monkeypatch.setattr(modeld_module, 'load_model', lambda path, **_: pickle.loads(open(path, 'rb').read()))
+    # the slot says 20 Hz (a big model, say); the backup handed in does not
+    monkeypatch.setattr(modeld_module, 'get_active_bundle', lambda params=None, *, chestnut=None: DummyBundle(is_20hz=True))
+    backup = DummyBundle(models=[DummyModel('supercombo', 'backup.pkl')], generation=9)
+    (tmp_path / 'backup.pkl').write_bytes(pickle.dumps(tests_helpers.make_pkl_data(tests_helpers.ARCHETYPES['supercombo_non20hz'])))
+    model = modeld_module.ModelState(CAM_W, CAM_H, chestnut=False, bundle=backup)
+    assert model.meta_constants is Meta
+    assert model.constants.MODEL_FREQ == SplitModelConstants.MODEL_FREQ, "a fallback must not change the control rate"

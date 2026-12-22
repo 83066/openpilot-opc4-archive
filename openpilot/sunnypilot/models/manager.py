@@ -27,8 +27,9 @@ from openpilot.sunnypilot.models.fetcher_zp import ModelFetcherZP
 from openpilot.sunnypilot.models.mirrors import candidate_download_urls, get_via_doh, is_html_hijack, mark_preferred
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, _bundle_artifacts, _bundle_is_valid_locally, _bundle_needs_reset, _parse_active_bundle,
                                                   get_active_bundle, get_selected_bundle, resolve_bundle_by_ref, validate_active_bundles, verify_file)
+from openpilot.sunnypilot.models.model_files import file_matches
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF, DEFAULT_MODEL_REF
-from openpilot.sunnypilot.system.opc4_model_choices import (get_choice_seq, is_default_choice, kept_files, record_manual_choice, runnable_fallback,
+from openpilot.sunnypilot.system.opc4_model_choices import (get_choice_seq, is_default_choice, kept_files, record_manual_choice, runnable_fallbacks,
                                                              saved_bundle, snapshot_model_choices)
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
@@ -175,6 +176,7 @@ class ModelManagerSP:
     self._unresolved_ticks: dict[str, int] = {}
     self._auto_refs: set[str] = set()
     self._retry_ref: str | None = None  # left queued by a failed attempt, waiting for _retry_after
+    self._retry_written: tuple[int, int] | None = None  # that ref as the param held it then, see _ref_written
     self.available_models: list[custom.ModelManagerSP.ModelBundle] = []
     self.source_models: dict[str, list[custom.ModelManagerSP.ModelBundle]] = {}
     self.selected_bundle: custom.ModelManagerSP.ModelBundle = None
@@ -336,6 +338,7 @@ class ModelManagerSP:
           if self._download_interrupted():
             raise DownloadCancelled("Download cancelled")
           os.replace(partial, full_path)
+          file_matches(full_path, expected_hash)  # remembered, so no other process hashes it in its loop
           if len(candidates) > 1:
             mark_preferred("hf", idx)
           break
@@ -425,6 +428,7 @@ class ModelManagerSP:
         # jetlink's entry of the chestnut's own model (no files: a Jetson holds them): keep the files the
         # slot already has, or modeld starts on the small model (2026-12-15)
         entry["models"] = held["models"]
+      self._big_files_checked.discard(model_bundle.ref)  # fetched: damaged later, it is fetched again
       if get_choice_seq(source) != start_seq:
         cloudlog.warning(f"Skipping activation of {model_bundle.ref}: newer user model choice recorded for {source}")
         return
@@ -457,10 +461,10 @@ class ModelManagerSP:
     files (_download_bundle), validation never resets the slot over missing
     files (helpers.validate_active_bundles), and here they are fetched once a
     chestnut has been fitted (now or on an earlier drive: ChestnutSeen), or
-    again if they went missing. An empty slot fetches the Default bundle:
+    again if they went missing or were damaged. An empty slot fetches the Default bundle:
     zoompilot installs leave the built-in pkl out (.lfsconfig), so stock modeld
-    would drive the small model. Once per ref per process, so a download that
-    keeps failing does not spin; online only, so the once is not spent on a
+    would drive the small model. Once per ref until it succeeds or the network
+    comes back, so a download that keeps failing does not spin; online only, so the once is not spent on a
     comma with no network."""
     if not self.chestnut_owner or not self.online:
       return
@@ -480,8 +484,8 @@ class ModelManagerSP:
       bundle = None
     elif (bundle := get_selected_bundle(self.params, "chestnut")) is None or not bundle.models:
       return
-    self._big_files_checked.add(ref)
-    if bundle is None or not _bundle_is_valid_locally(bundle):
+    if bundle is None or not _bundle_is_valid_locally(bundle):  # intact ones are looked at again: they can still be damaged
+      self._big_files_checked.add(ref)
       cloudlog.warning(f"Fetching the files of the big model {bundle.displayName if bundle else 'Default'} for the chestnut")
       self._auto_refs.add(ref)
       self.params.put("ModelManager_DownloadRef", ref)
@@ -490,6 +494,15 @@ class ModelManagerSP:
     # nothing the chestnut can run: offline, or a download that failed until the next drive
     missing = self.chestnut_owner and get_active_bundle(self.params, chestnut=True) is None
     self._set_chestnut_alert("Offroad_ChestnutModelMissing", missing)
+
+  def _ref_written(self) -> tuple[int, int] | None:
+    """Tells one write of DownloadRef from the next: picking the model that waits for its retry writes the same
+    ref again, in a new file (Params::put renames it into place)."""
+    try:
+      st = os.stat(self.params.get_param_path("ModelManager_DownloadRef"))
+      return st.st_ino, st.st_mtime_ns
+    except (OSError, TypeError):
+      return None
 
   def _download_failed(self, ref: str, error: Exception) -> None:
     """Leaves a failed download queued for its next attempt; a cancelled, replaced or hopeless one is dropped."""
@@ -503,6 +516,7 @@ class ModelManagerSP:
     else:
       self._fail_counts[ref] = count
       self._retry_ref = ref
+      self._retry_written = self._ref_written()
       delay = DOWNLOAD_BACKOFF_S[count - 1]
     self._retry_after[ref] = time.monotonic() + delay
 
@@ -517,12 +531,17 @@ class ModelManagerSP:
     if get_selected_bundle(self.params, "chestnut") is None or get_selected_bundle(self.params, "qcom") is not None:
       return
     small_models = self.source_models.get("qcom") or []
-    defaults = [b for b in (next((b for b in small_models if b.ref == DEFAULT_MODEL_REF), None), find_default_bundle(small_models))
-                if b is not None and _bundle_artifacts(b)]
-    for raw in (runnable_fallback("qcom"), *(b.to_dict() for b in defaults if _bundle_is_valid_locally(b))):
+    runnable = [b for b in small_models if b.runner == custom.ModelManagerSP.Runner.tinygrad and _bundle_artifacts(b)]  # by modeld_v2
+    defaults = [b for b in (next((b for b in runnable if b.ref == DEFAULT_MODEL_REF), None), find_default_bundle(runnable)) if b is not None]
+    # last, any other small model still on disk: the ones most like the pick first, then the newest
+    like = _parse_active_bundle(saved_bundle("qcom")) or next(iter(defaults), None)
+    others = sorted((b for b in runnable if b not in defaults), reverse=True, key=lambda b: (
+      like is not None and b.generation == like.generation, like is not None and b.is20hz == like.is20hz, b.index))
+    for raw in (*runnable_fallbacks("qcom"), *(b.to_dict() for b in (*defaults, *others) if _bundle_is_valid_locally(b))):
       bundle = _parse_active_bundle(raw)
       # one the catalog no longer lists would be cleared again by the next validation
-      if bundle is not None and not _bundle_needs_reset(bundle, small_models or None, True):
+      if (bundle is not None and bundle.runner == custom.ModelManagerSP.Runner.tinygrad
+          and not _bundle_needs_reset(bundle, small_models or None, True)):
         cloudlog.warning(f"Using {bundle.displayName} from disk as the small backup model")
         self._mark_stand_in(bundle.ref)
         self.params.put(ACTIVE_BUNDLE_KEYS["qcom"], raw, block=True)
@@ -558,8 +577,9 @@ class ModelManagerSP:
     # loops so a ref queued during a download starts in the same tick, without
     # the bar dropping to idle for a tick between the two transfers
     last_ref = None
-    if self._retry_ref is not None and self.params.get("ModelManager_DownloadRef") != self._retry_ref:
-      self._fail_counts.pop(self._retry_ref, None)  # cancelled or replaced while it waited
+    if self._retry_ref is not None and (self.params.get("ModelManager_DownloadRef") != self._retry_ref
+                                        or self._ref_written() != self._retry_written):
+      self._fail_counts.pop(self._retry_ref, None)  # cancelled, replaced or picked again while it waited
       self._auto_refs.discard(self._retry_ref)
       self._retry_ref = None
     while (ref_to_download := self.params.get("ModelManager_DownloadRef")) is not None:
@@ -638,6 +658,7 @@ class ModelManagerSP:
         self.online = self.sm['deviceState'].networkType != log.DeviceState.NetworkType.none
         if self.online and not self._prev_online:
           self._retry_after.clear()
+          self._big_files_checked.clear()
         self._prev_online = self.online
         self.source_models = {source: self.model_fetcher.get_bundles_for_source(source) for source in ModelFetcher.MODEL_SOURCES}
         self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]

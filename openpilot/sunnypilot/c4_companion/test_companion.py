@@ -1,4 +1,5 @@
 """Offline companion tests with stubbed vehicle dependencies and a real HTTP handler."""
+import hashlib
 import importlib.util
 import io
 import json
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from openpilot.sunnypilot.c4_companion.access import Access, PairingDisplay, byte_range
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
+from openpilot.sunnypilot.models import model_files
 
 
 def load_server():
@@ -248,8 +250,8 @@ class CompanionTest(unittest.TestCase):
       ref="big-a",
       displayName="Big A",
       models=[
-        SimpleNamespace(artifact=SimpleNamespace(fileName="a.pkl")),
-        SimpleNamespace(artifact=SimpleNamespace(fileName="b.pkl")),
+        SimpleNamespace(artifact=SimpleNamespace(fileName=name, downloadUri=SimpleNamespace(sha256=hashlib.sha256(b"ok").hexdigest())))
+        for name in ("a.pkl", "b.pkl")
       ],
       to_dict=lambda: {"ref": "big-a"},
     )
@@ -325,6 +327,56 @@ class CompanionTest(unittest.TestCase):
       p.start()
       self.addCleanup(p.stop)
     return params, root
+
+  def test_the_list_tells_the_states_of_a_model_apart(self):
+    from types import SimpleNamespace
+    s = self.s
+    root = self.root / "models"
+    root.mkdir()
+    good = hashlib.sha256(b"ok").hexdigest()
+    for name in ("ok", "slot", "bad", "new"):
+      (root / f"{name}.pkl").write_bytes(b"no" if name == "bad" else b"ok")
+    refs = ("ok", "slot", "bad", "new", "absent", "coming")
+    catalog = {"bundles": [{"ref": r, "models": [{"artifact": {"file_name": f"{r}.pkl", "download_uri": {"sha256": good}}}]} for r in refs]}
+    values = {"ModelManager_ModelsCache": catalog, "ModelManager_DownloadRef": "coming"}
+    params = Mock()
+    params.get.side_effect = values.get
+    params.get_bool.return_value = False
+    def states():
+      with patch.object(s.threading, "Thread") as thread:
+        listed = s._list_models(params)["qcom"]
+      if thread.called:
+        s._VERIFY_LOCK.release()
+      self.unchecked = [Path(f[0]).stem for f in thread.call_args.kwargs["args"][0]] if thread.called else []
+      return {m["ref"]: m["state"] for m in listed}, {m["ref"]: m["downloaded"] for m in listed}
+    with patch.object(s.Paths, "model_root", return_value=str(root)), \
+         patch.object(model_files, "HASHES_PATH", self.root / "hashes.json"), patch.object(model_files, "_hashes", None), \
+         patch.object(s, "get_selected_bundle", side_effect=lambda _p, src: SimpleNamespace(ref="slot") if src == "qcom" else None), \
+         patch.object(s, "_offroad_models_ready", return_value=True):
+      state, _ = states()
+      self.assertEqual(state, {"ok": "downloaded", "slot": "selected", "bad": "downloaded", "new": "downloaded",
+                               "absent": "not_downloaded", "coming": "downloading"})
+      self.assertEqual(sorted(self.unchecked), ["bad", "new", "ok", "slot"])
+      s._VERIFY_LOCK.acquire()
+      s._verify_files([(str(root / f"{n}.pkl"), good) for n in ("ok", "slot", "bad")])
+      state, downloaded = states()
+      self.assertEqual({k: state[k] for k in ("ok", "bad", "new")}, {"ok": "verified", "bad": "invalid", "new": "downloaded"})
+      self.assertFalse(downloaded["bad"], "an app that knows no states must not offer it as downloaded")
+      self.assertEqual(self.unchecked, ["new"])
+      values["ModelManager_CarryOver"] = {"qcom": {"ref": "mine", "fallback": "slot"}}
+      self.assertEqual(states()[0]["slot"], "fallback")
+      s._STATE = (s._now(), True)
+      self.assertEqual(states()[0]["slot"], "active")
+      params.get_bool.side_effect = lambda k: k == "ChestnutActive"
+      self.assertEqual(states()[0]["slot"], "fallback", "the big model is driving")
+
+  def test_the_file_check_stops_when_the_car_starts(self):
+    s = self.s
+    s._VERIFY_LOCK.acquire()
+    with patch.object(s, "_offroad_models_ready", side_effect=[True, False]), patch.object(s, "file_matches") as check:
+      s._verify_files([("a", ""), ("b", "")])
+    check.assert_called_once()
+    self.assertFalse(s._VERIFY_LOCK.locked())
 
   def test_select_checks_the_content(self):
     params, _ = self._select_setup(b"no")

@@ -243,6 +243,8 @@ async function togglePreheat(){
   await saveConfig({p4_preheat_enabled: on});
 }
 
+const MODEL_STATES = {downloading:'正在下载', downloaded:'已下载', verified:'校验通过', invalid:'文件异常，选它会重新下载', incomplete:'文件不完整', selected:'已选择', active:'正在运行', fallback:'临时顶替'};
+
 async function loadModels(){
   const m = await api('/api/models');
   const ready = m.manager_ready !== false;
@@ -252,10 +254,10 @@ async function loadModels(){
     const sel = document.getElementById(id);
     sel.innerHTML = '';
     sel.disabled = !ready;
-    list.filter(x=>x.downloaded).forEach(x=>{
+    list.filter(x=>x.downloaded || x.ref === act || ['downloading','invalid'].includes(x.state)).forEach(x=>{
       const o = document.createElement('option');
       o.value = x.ref;
-      o.textContent = x.display_name;
+      o.textContent = x.display_name + (MODEL_STATES[x.state] ? ' · ' + MODEL_STATES[x.state] : '');
       if(x.ref === act) o.selected = true;
       sel.appendChild(o);
     });
@@ -270,9 +272,10 @@ function parseErr(e){
 
 async function selectModel(source, ref){
   try{
-    await api('/api/models/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source, ref})});
-    toast('已切换模型');
+    const r = await api('/api/models/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source, ref})});
+    toast(r.switched === false ? '文件缺失或异常，正在下载，完成后自动切换' : '已切换模型');
     loadStatus();
+    loadModels();
   }catch(e){
     toast(parseErr(e));
     loadModels();
