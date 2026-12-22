@@ -2,6 +2,7 @@
 import time
 
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigToggle
+from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.hardware import road_speed_control as road
 from openpilot.system.ui.widgets.scroller import NavScroller
 
@@ -27,6 +28,10 @@ class RoadSpeedLayout(NavScroller):
       self.choices[key] = (button, labels)
       return button
 
+    self.review = BigToggle("驾驶影子记录", initial_state=road.SHADOW_FLAG.is_file(), toggle_callback=self.toggle_review,
+                            description="记录限速、跟车、踏板和转向，不改变控制。\n手动路测请另行关闭限速辅助。\n仅停车设置，本机保留约四小时。")
+    self.review_status = BigButton("影子记录状态")
+    self.review_last = BigButton("最近记录 · 本次开机")
     self.target = BigButton("限速目标", "等待数据", description="未同步时受驾驶员设定速度约束。\n原有视觉限速设置仍独立生效。")
     self.action = BigButton("调速状态")
     self.confirm = BigButton("确认提速", description="只确认当前限速目标。\n不会操作滚轮或改变巡航。")
@@ -43,6 +48,7 @@ class RoadSpeedLayout(NavScroller):
                                                     ("sync", "同步条件"), ("margin", "预告距离"))}
     self._scroller.add_widgets([
       toggle("enabled", "限速辅助", "全控下实际改变巡航目标，默认关闭。"),
+      self.review, self.review_status, self.review_last,
       self.target, self.action, self.confirm, self.resume,
       choice("mode", "控制模式", road.MODES, "仅显示、仅降速、自动升降或确认提速。"),
       choice("source", "限速来源", road.SOURCES, "比较原车 CAN 与 C4 地图。\nP4 只作对照。"),
@@ -55,6 +61,17 @@ class RoadSpeedLayout(NavScroller):
     for key in ("manual", "protect"):
       self.switches[key].set_enabled(False)
     self.refresh()
+
+  def toggle_review(self, enabled):
+    if ui_state.is_offroad():
+      try:
+        if enabled:
+          road.SHADOW_FLAG.touch(mode=0o600, exist_ok=True)
+        else:
+          road.SHADOW_FLAG.unlink(missing_ok=True)
+      except OSError:
+        self.review_status.set_value("保存失败")
+    self.review.set_checked(road.SHADOW_FLAG.is_file())
 
   def refresh(self):
     for key, button in self.switches.items():
@@ -91,7 +108,29 @@ class RoadSpeedLayout(NavScroller):
     if time.monotonic() < self.next_refresh:
       return
     self.next_refresh = time.monotonic() + .3
-    data = road.status(time.monotonic_ns())
+    now = time.monotonic_ns()
+    armed = road.SHADOW_FLAG.is_file()
+    self.review.set_enabled(ui_state.is_offroad())
+    self.review.set_checked(armed)
+    record = road.read(road.SHADOW_STATUS)
+    label = "已关闭"
+    if armed:
+      label = "等待行程" if ui_state.is_offroad() else "未收到记录状态"
+      if road.recent(now, record.get("ns"), 2.5):
+        if record.get("state") == "error":
+          label = "记录异常"
+        elif record.get("state") == "route":
+          label = "等待行程编号"
+        elif road.recent(now, record.get("last"), 2.5):
+          label = f"记录中 · {record.get('count', 0)}"
+        else:
+          label = "等待 D 挡数据"
+    self.review_status.set_value(label)
+    last = road.read(road.SHADOW_STATUS.with_name("speed_last.json"))
+    count = last.get("count")
+    route = last.get("route")
+    self.review_last.set_value(f"{route[:8]} · {count} 条" if isinstance(route, str) and type(count) is int else "--")
+    data = road.status(now)
     if data.get("cfg") != self.cfg or not self.cfg["enabled"]:
       data = {}
     state = data.get("state")

@@ -4,6 +4,8 @@ import math
 from pathlib import Path
 import time
 
+SHADOW_FLAG = Path("/data/road_speed_shadow.enabled")
+SHADOW_STATUS = Path("/dev/shm/road_speed_shadow.json")
 CONFIG = Path("/data/road_speed_control.json")
 STATUS = Path("/dev/shm/road_speed_control.json")
 CONFIRM = Path("/dev/shm/road_speed_confirm.json")
