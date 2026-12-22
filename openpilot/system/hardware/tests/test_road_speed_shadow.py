@@ -119,8 +119,16 @@ class TestRoadShadow(unittest.TestCase):
     layout = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, modules):
       spec.loader.exec_module(layout)
+    self.enterContext(patch.object(layout.learning, "ROOT", self.root / "learning"))
     panel = layout.DrivingShadowLayout()
     panel.refresh()
+    panel.learn_toggle.set_checked.assert_called_with(True)
+    panel.save_learning(False)
+    panel.refresh()
+    panel.learn_toggle.set_checked.assert_called_with(False)
+    panel.save_learning(True)
+    panel.learn_toggle.set_checked.assert_called_with(True)
+    panel.progress["city"].set_value.assert_called_with("等待样本")
     panel.toggle.set_checked.assert_called_with(True)
     panel.status.set_value.assert_called_with("已开启 · 等待行程")
     panel.save(False)
@@ -135,6 +143,9 @@ class TestRoadShadow(unittest.TestCase):
     state.is_offroad.return_value = False
     panel.save(False)
     panel.toggle.set_enabled.assert_called_with(False)
+    panel.save_learning(False)
+    panel.learn_toggle.set_enabled.assert_called_with(False)
+    self.assertTrue(layout.learning.enabled())
     self.assertTrue(shadow.road.shadow_enabled())
     shadow.road.write(shadow.road.SHADOW_STATUS, {"ns": self.t, "last": self.t, "count": 23})
     with patch("time.monotonic_ns", return_value=self.t):

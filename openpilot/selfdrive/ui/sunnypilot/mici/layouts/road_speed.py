@@ -3,6 +3,7 @@ import time
 
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigToggle
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.system.hardware import driving_learning as learning
 from openpilot.system.hardware import road_speed_control as road
 from openpilot.system.ui.widgets.scroller import NavScroller
 
@@ -146,9 +147,24 @@ class DrivingShadowLayout(NavScroller):
                             description="仅停车时可设置。记录跟车、踏板、转向和限速，保存在本机，不改变控制。")
     self.status = BigButton("记录状态")
     self.last = BigButton("最近记录", "本次开机暂无记录")
-    self._scroller.add_widgets([self.toggle, self.status, self.last,
+    self.learn_toggle = BigToggle("个性化学习", initial_state=learning.enabled(), toggle_callback=self.save_learning,
+                                  description="仅学习手动驾驶，最近 30 趟保存在本机。进度满后待仿真验证，不自动接管。")
+    self.learn_status = BigButton("学习状态")
+    self.progress = {k: BigButton(v + " · 估计") for k, v in learning.ROADS.items()}
+    self._scroller.add_widgets([self.toggle, self.status, self.last, self.learn_toggle, self.learn_status,
+                                BigButton("样本进度", "响应 / 跟车 / 收油"), *self.progress.values(),
+                                BigButton("个性化控制", "未启用 · 仅学习"),
                                 BigButton("采集范围", "特斯拉 · D 挡 · 约 10 Hz"),
                                 BigButton("本机保留", "最近 240 段 · 约 4 小时")])
+
+  def save_learning(self, enabled):
+    if ui_state.is_offroad():
+      try:
+        learning.set_enabled(enabled)
+        self.error_until = 0.
+      except OSError:
+        self.error_until = time.monotonic() + 3.
+    self.refresh()
 
   def save(self, enabled):
     if ui_state.is_offroad():
@@ -173,6 +189,26 @@ class DrivingShadowLayout(NavScroller):
     self.toggle.set_enabled(ui_state.is_offroad())
     armed = road.shadow_enabled()
     self.toggle.set_checked(armed)
+    self.learn_toggle.set_enabled(ui_state.is_offroad())
+    studying = learning.enabled()
+    self.learn_toggle.set_checked(studying)
+    state = "已关闭"
+    if studying:
+      if not armed or ui_state.params.get_bool("DisableLogging"):
+        state = "暂停 · 记录关闭"
+      elif ui_state.is_offroad():
+        state = "等待手动驾驶"
+      else:
+        info = road.read(road.SHADOW_STATUS)
+        if not road.recent(time.monotonic_ns(), info.get("ns"), 2.5):
+          state = "等待记录器"
+        elif info.get("learning_error") or info.get("state") == "error":
+          state = "异常 · 已暂停"
+        else:
+          state = "仅采集手动驾驶"
+    self.learn_status.set_value(state)
+    for key, value in learning.display().items():
+      self.progress[key].set_value(value)
     if time.monotonic() < self.error_until:
       label = "保存失败"
     elif not armed:
