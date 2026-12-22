@@ -252,7 +252,7 @@ def run(params, messaging, gps):
   try:
     while True:
       start = time.monotonic_ns()
-      if not road.SHADOW_FLAG.is_file() or params.get_bool("DisableLogging"):
+      if not road.shadow_enabled() or params.get_bool("DisableLogging"):
         return
       key = params.get("CurrentRoute")
       key = key.decode() if isinstance(key, bytes) else key
@@ -298,7 +298,7 @@ def main():
   from openpilot.common.params import Params
 
   params = Params()
-  while road.SHADOW_FLAG.is_file() and not params.get_bool("DisableLogging"):
+  while road.shadow_enabled() and not params.get_bool("DisableLogging"):
     try:
       run(params, messaging, get_gps_location_service(params))
     except Exception:
