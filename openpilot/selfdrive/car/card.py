@@ -227,6 +227,7 @@ class Car:
     if self.road_speed is not None:
       CS_SP.roadSpeedCapKph = self.road_speed.update(can_list, CS, self.sm, self.CI.CC._lat_only_mode)
       CS_SP.roadSpeedAheadDistance = self.road_speed.ahead_distance()
+      CS_SP.roadSpeedSyncActive = self.road_speed.automatic_setting
     return CS, CS_SP, RD
 
   def state_publish(self, CS: car.CarState, CS_SP: custom.CarStateSP, RD: structs.RadarDataT | None):

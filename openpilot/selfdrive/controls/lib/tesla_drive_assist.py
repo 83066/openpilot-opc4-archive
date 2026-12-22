@@ -142,8 +142,16 @@ class TeslaSpeedLimitAssist:
       return lim_kph * 1.10
     return lim_kph
 
+  def sync_ceiling_kph(self, lim_ms: float) -> float:
+    if not self._mode:
+      return 130.
+    # A pending, missing or invalid sign must never authorize an upward tick.
+    if not SLA_MIN_VALID_KPH <= lim_ms * CV.MS_TO_KPH <= SLA_MAX_VALID_KPH or self._pending_lim_kph or not self._confirmed_lim_kph:
+      return 0.
+    return self.apply_offset_kph(self._confirmed_lim_kph, self._mode)
+
   def update(self, v_ego: float, v_cruise: float, lim_ms: float, enabled: bool, gas_pressed: bool,
-             dt: float = DT_MDL, v_cruise_driver: float | None = None) -> float:
+             dt: float = DT_MDL, v_cruise_driver: float | None = None, *, automatic_setting=False) -> float:
     self._refresh_config()
     if self._mode == 0 or not enabled or gas_pressed:
       self.reset()
@@ -159,7 +167,7 @@ class TeslaSpeedLimitAssist:
     # Use the raw driver set speed (before curve speed reduction) to detect manual scroll-up
     # so exiting a curve and restoring cruise speed never falsely overrides the road speed limit.
     driver_v_cruise = v_cruise if v_cruise_driver is None else v_cruise_driver
-    if self._prev_v_cruise is not None and driver_v_cruise > self._prev_v_cruise + 0.1:
+    if not automatic_setting and self._prev_v_cruise is not None and driver_v_cruise > self._prev_v_cruise + 0.1:
       self._override_lim_kph = self._confirmed_lim_kph
     self._prev_v_cruise = driver_v_cruise
 

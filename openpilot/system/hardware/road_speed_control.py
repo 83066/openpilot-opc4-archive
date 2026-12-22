@@ -4,6 +4,8 @@ import math
 from pathlib import Path
 import time
 
+from openpilot.common.road_limits import MapLimitReader, recent
+
 SHADOW_FLAG = Path("/data/road_speed_shadow.enabled")
 SHADOW_STATUS = Path("/dev/shm/road_speed_shadow.json")
 CONFIG = Path("/data/road_speed_control.json")
@@ -42,10 +44,6 @@ def config():
       result[k] = v
   result["manual"] = result["protect"] = True
   return result
-
-
-def recent(now, stamp, ttl):
-  return type(stamp) is int and 0 < stamp <= now <= stamp + int(ttl * 1e9)
 
 
 def status(now):
@@ -123,11 +121,45 @@ def approach_distance(speed, ahead):
   return max(0., speed**2 - end**2) / (2 * .95) + speed * 3.5
 
 
+SYNC_STATES = {"disabled": "已关闭", "bus": "未识别车辆总线", "restart": "下一行程生效", "offline": "等待 Panda",
+               "unknown": "固件能力未知·同步停用", "no_long": "固件未开放纵向", "mode": "等待 Tesla 纵向模式",
+               "firmware": "固件未开放同步", "locked": "安全层未放行", "stale": "等待车辆报文", "units": "仅支持公里制",
+               "idle": "等待全控", "ready": "就绪", "pending": "等待原车反馈", "manual": "驾驶员调速",
+               "limited": "规划限制提速", "neutral": "等待滚轮回中", "fault": "反馈异常·本次仅降速"}
+
+
+def short_notice(row, active, cfg, elapsed=0.):
+  """Warn before confirmation on a short approach. Never promote an unconfirmed limit to control."""
+  pending = (row["state"] == "stable" and row.get("set_kph") and row["ahead"] and
+             row["ahead"] < row["set_kph"] and row["speed_kph"] >= 90.)
+  if not (active and cfg["mode"] and cfg["ahead"] and row["source"] == "ahead" and not row["conflict"]
+          and (pending or (row["state"] in ("ahead", "hold") and row["target"] == row["ahead"]))):
+    return False
+  speed, end = row["speed_kph"] / 3.6, row["ahead"] / 3.6
+  # Estimate the transition back to normal cruise braking around 20-25 m/s.
+  # Charge actuator and ramp delay only once per confirmed approach.
+  if speed <= end + 1. or not row["distance"]:
+    return False
+  split = min(speed, max(23., end + 7.5))
+  braking = (speed**2 - split**2) / (2 * 1.6) + (split**2 - end**2) / (2 * 1.1)
+  # The map period is already partially spent while waiting for confirmation.
+  reserve = speed * (2.25 + max(0., 1. - elapsed) if pending else .5 + max(0., 1.75 - elapsed))
+  return 0. < row["distance"] < braking + reserve
+
+
+def warning_limit(data, now):
+  value = data.get("ahead")
+  if data.get("warning") is True and recent(now, data.get("ns"), .4) and type(value) is int and 5 <= value <= 150:
+    return value
+  return None
+
+
 class SpeedPolicy:
   def __init__(self):
     self.cfg = self.current = self.last_set = None
     self.manual = False
     self.last = self.wheel_seen = 0
+    self.map_reader = MapLimitReader()
     self.previous_distance = 0.
     self.feedback = self.cluster = self.last_feedback = None
     self.feedback_ns = 0
@@ -171,7 +203,7 @@ class SpeedPolicy:
     return event
 
   def step(self, now, cfg, car, mapped, speed, setting, ahead=None, distance=None, confirm=None,
-           *, car_ns=None, map_ns=None, wheel=None):
+           *, car_ns=None, map_ns=None, wheel=None, preview_confirmed=True):
     # For direct simulations each step supplies a new observation unless stamps are provided.
     car_ns = now if car_ns is None else car_ns
     map_ns = now if map_ns is None else map_ns
@@ -219,6 +251,7 @@ class SpeedPolicy:
       # Invalid samples and pedal overrides do not authorize leaving a manual hold.
       self.withdraw_raise()
       self.matched_ns = 0
+      self.feedback = None
       return result("idle")
     if self.current is None:
       self.current = setting
@@ -261,6 +294,8 @@ class SpeedPolicy:
     # Count independent observations, never multiple polls of one cached map or CAN frame.
     min_span = 900_000_000 if proposed > self.current else 1
     new_samples = all(stamp - initial >= min_span for stamp, initial in zip(stamps, self.first, strict=True))
+    if origin == "ahead" and not preview_confirmed:
+      return result("stable")
     if not new_samples or now - self.since < (1_000_000_000 if proposed > self.current else 500_000_000):
       return result("stable")
     if proposed > self.current and cfg["mode"] == 3:
@@ -277,7 +312,7 @@ def sample(sm, gps, now, can, policy, cfg, *, live=None):
   def fresh(name, ttl):
     return sm.valid[name] and recent(now, sm.logMonoTime[name], ttl)
 
-  loc, road = sm[gps], sm["liveMapDataSP"]
+  loc = sm[gps]
   if live is None:
     cs = sm["carState"]
     valid = fresh("carState", .2)
@@ -288,26 +323,23 @@ def sample(sm, gps, now, can, policy, cfg, *, live=None):
   valid = valid and cs.canValid and math.isfinite(cs.vEgo) and 0 <= cs.vEgo < 100
   active = active and valid and not cs.brakePressed and not cs.gasPressed
   setting = round(cs.vCruise) if active and 0 < cs.vCruise <= 200 else None
-  mapped = ahead = distance = None
   speed = max(0., cs.vEgo) if valid else 0.
-  # Internal qcomgpsd does not populate horizontalAccuracy. Do not treat zero as measured accuracy.
-  accuracy_ok = 0 < loc.horizontalAccuracy <= 20 or (gps == "gpsLocation" and loc.horizontalAccuracy == 0)
-  if (fresh(gps, 2.) and loc.hasFix and accuracy_ok and fresh("liveMapDataSP", 2.)
-      and 0 <= time.time() - loc.unixTimestampMillis * .001 <= 3):  # noqa: TID251 - GPS reports UTC Unix milliseconds
-    if road.speedLimitValid:
-      mapped = limit(road.speedLimit * 3.6)
-    if road.speedLimitAheadValid and math.isfinite(road.speedLimitAheadDistance):
-      ahead = limit(road.speedLimitAhead * 3.6)
-      distance = round(max(0., road.speedLimitAheadDistance - speed * (now-sm.logMonoTime["liveMapDataSP"])*1e-9), 1)
+  snapshot = policy.map_reader.read(sm, gps, speed, now)
+  mapped = limit(snapshot.current * 3.6)
+  ahead = limit(snapshot.ahead * 3.6)
+  distance = round(snapshot.distance, 1) if ahead else None
   token = confirmation.get("token") if recent(now, confirmation.get("ns"), 2.) else None
   cluster = getattr(cs, "vCruiseCluster", 0.)
   wheel = policy.observe_wheel(now, can, round(cluster) if active and 0 < cluster <= 200 else None)
   row = policy.step(now, cfg, can.value(now) if valid else None, mapped, speed, setting, ahead, distance, token,
-                   car_ns=can.limit_ns, map_ns=sm.logMonoTime["liveMapDataSP"], wheel=wheel)
+                   car_ns=can.limit_ns, map_ns=sm.logMonoTime["liveMapDataSP"], wheel=wheel, preview_confirmed=snapshot.confirmed)
   if wheel:
     policy.last_feedback, policy.feedback_ns = wheel, now
   row["wheel_status"] = policy.last_feedback if recent(now, policy.feedback_ns, 2.) else None
-  row.update(gps_accuracy=loc.horizontalAccuracy if 0 < loc.horizontalAccuracy < 1e5 else None,
+  row.update(raw_distance=round(sm["liveMapDataSP"].speedLimitAheadDistance, 1) if ahead else None,
+             map_status=snapshot.status, preview_confirmed=snapshot.confirmed,
+             map_age_ms=round((now - sm.logMonoTime["liveMapDataSP"]) / 1e6) if recent(now, sm.logMonoTime["liveMapDataSP"], 60.) else None,
+             gps_accuracy=loc.horizontalAccuracy if 0 < loc.horizontalAccuracy < 1e5 else None,
              car_ns=can.limit_ns, map_ns=sm.logMonoTime["liveMapDataSP"], gps_ns=sm.logMonoTime[gps])
   return row
 
@@ -338,7 +370,7 @@ P4 = Path("/dev/shm/road_speed_p4.json")
 def publish_p4(shadow, stamp):
   try:
     now = time.monotonic_ns()
-    if status(now).get("state") not in (None, "off"):
+    if status(now).get("state") not in (None, "off") or recent(now, read(SHADOW_STATUS).get("ns"), 2.):
       write(P4, dict(p4_review(shadow, stamp), ns=now))
   except (OSError, ValueError, TypeError, KeyError):
     # Optional P4 data must never interrupt the chassis logger.

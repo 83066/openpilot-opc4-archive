@@ -32,9 +32,9 @@ class RoadSpeedLayout(NavScroller):
                             description="记录限速、跟车、踏板和转向，不改变控制。\n手动路测请另行关闭限速辅助。\n仅停车设置，本机保留约四小时。")
     self.review_status = BigButton("影子记录状态")
     self.review_last = BigButton("最近记录 · 本次开机")
-    self.target = BigButton("限速目标", "等待数据", description="未同步时受驾驶员设定速度约束。\n原有视觉限速设置仍独立生效。")
+    self.target = BigButton("限速目标", "等待数据", description="未同步时受驾驶员设定速度约束。\n规划器统一采用较低的有效上限。")
     self.action = BigButton("调速状态")
-    self.confirm = BigButton("确认提速", description="只确认当前限速目标。\n不会操作滚轮或改变巡航。")
+    self.confirm = BigButton("确认提速", description="只确认当前限速目标。\n开启同步时可能上调原车巡航。")
     self.confirm.set_click_callback(self.accept)
     self.resume = BigButton("恢复调速", description="解除本次手动调速暂停。")
     self.resume.set_click_callback(self.accept)
@@ -45,10 +45,12 @@ class RoadSpeedLayout(NavScroller):
     self.ceiling.set_click_callback(lambda: self.save("maximum", 30 if self.cfg["maximum"] >= 130 else self.cfg["maximum"]+5))
     self.info = {k: BigButton(title) for k, title in (("limit", "当前限速"), ("source", "限速来源"), ("car", "原车 CAN"),
                                                     ("map", "地图限速"), ("data", "数据状态"), ("p4", "P4 对照"), ("wheel", "滚轮反馈"),
-                                                    ("sync", "同步条件"), ("margin", "预告距离"))}
+                                                    ("sync", "原车同步状态"), ("ack", "同步反馈"), ("margin", "预告余量"),
+                                                    ("ahead", "前方地图限速"), ("distance", "剩余距离"), ("raw", "原始距离"),
+                                                    ("match", "路径校验"), ("age", "地图消息年龄"), ("gps", "GPS 水平精度"))}
     self._scroller.add_widgets([
-      toggle("enabled", "限速辅助", "全控下实际改变巡航目标，默认关闭。"),
       self.review, self.review_status, self.review_last,
+      toggle("enabled", "限速辅助", "全控下实际改变巡航目标，默认关闭。"),
       self.target, self.action, self.confirm, self.resume,
       choice("mode", "控制模式", road.MODES, "仅显示、仅降速、自动升降或确认提速。"),
       choice("source", "限速来源", road.SOURCES, "比较原车 CAN 与 C4 地图。\nP4 只作对照。"),
@@ -146,12 +148,22 @@ class RoadSpeedLayout(NavScroller):
       button.set_value(f"{value} km/h" if type(value) is int else "--")
     self.info["source"].set_value(road.ORIGINS.get(data.get("source"), "--"))
     self.info["data"].set_value("来源冲突" if data.get("conflict") else "有效" if data.get("limit") else "无有效限速")
-    sync_status = "关闭" if not self.cfg["sync"] else "本次已配置" if data.get("sync_ready") else "等待重启或缺少车辆总线"
-    if data.get("sync_fault") and self.cfg["mode"] != 0:
-      sync_status = "反馈异常·本次仅降速"
+    sync_status = road.SYNC_STATES.get(data.get("sync_state"), "等待数据") if self.cfg["sync"] else "已关闭"
     self.info["sync"].set_value(sync_status)
+    feedback = {"pending": "等待反馈", "manual": "驾驶员接管", "partial": "等待数据一致", "recovered": "反馈已恢复",
+                "ok": "已确认", "timeout": "反馈超时", "interrupted": "同步中断", "mismatch": "反馈不符"}
+    self.info["ack"].set_value(feedback.get(data.get("feedback_status"), "--"))
+    matches = {"gps_stale": "GPS 未更新", "map_stale": "地图未更新", "fix": "定位无效或过期", "accuracy": "定位精度不足",
+               "missing": "缺少限速", "current": "仅当前道路", "passed": "已到限速点", "jump": "距离跳变",
+               "divergent": "方向不符", "heading": "航向不可靠", "aligned": "方向一致", "distance": "距离无效",
+               "unverified": "未验证方向"}
+    self.info["match"].set_value(matches.get(data.get("map_status"), "--"))
+    for key, field, unit in (("age", "map_age_ms", "ms"), ("gps", "gps_accuracy", "m"), ("ahead", "ahead", "km/h"),
+                             ("distance", "distance", "m"), ("raw", "raw_distance", "m")):
+      value = data.get(field)
+      self.info[key].set_value(f"{value:.0f} {unit}" if type(value) in (int, float) else "--")
     margin = data.get("initial_margin_m")
-    self.info["margin"].set_value(("预计不足" if margin < 0 else "预计充足") if type(margin) in (float, int) else "--")
+    self.info["margin"].set_value(f"{margin:+.0f} m" if type(margin) in (float, int) else "--")
     if data.get("wheel_status"):
       labels = {"matched": "方向一致", "opposite": "方向相反", "resume": "已恢复调速",
                 "wheel": "等待反馈", "unconfirmed": "未确认"}

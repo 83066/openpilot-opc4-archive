@@ -208,6 +208,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   events @6 :List(OnroadEventSP.Event);
   e2eAlerts @7 :E2eAlerts;
   zoompilot @8 :LongitudinalPlanZP;
+  roadSpeedCeilingKph @9 :Float32;  # independent SLA/SCC ceiling for wheel commands, zero if unavailable
 
   deprecated :group {
     dec @0 :DynamicExperimentalControlDEPRECATED;
@@ -461,6 +462,7 @@ struct CarStateSP @0xb86e6369214c01c8 {
   zoompilot @1 :CarStateZP;
   roadSpeedCapKph @2 :Float32;
   roadSpeedAheadDistance @3 :Float32;  # m, only for a confirmed lower limit
+  roadSpeedSyncActive @4 :Bool;
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

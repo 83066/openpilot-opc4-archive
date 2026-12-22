@@ -526,8 +526,9 @@ static safety_config tesla_init(uint16_t param) {
   };
 
   safety_config ret;
-  if (safety_setup.tesla_longitudinal && safety_setup.tesla_has_vehicle_bus &&
-      GET_FLAG(safety_setup.current_safety_param_sp, 1024U)) {
+  safety_setup.tesla_wheel_configured = safety_setup.tesla_longitudinal && safety_setup.tesla_has_vehicle_bus &&
+                                         GET_FLAG(safety_setup.current_safety_param_sp, 1024U);
+  if (safety_setup.tesla_wheel_configured) {
     SET_TX_MSGS(TESLA_M3_Y_WHEEL_TX_MSGS, ret);
   } else if (safety_setup.tesla_longitudinal) {
     SET_TX_MSGS(TESLA_M3_Y_LONG_TX_MSGS, ret);

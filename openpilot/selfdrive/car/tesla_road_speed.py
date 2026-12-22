@@ -13,7 +13,8 @@ class RoadSpeed:
     self.gps = get_gps_location_service(params)
     self.maps = messaging.SubMaster(["liveMapDataSP", self.gps])
     cfg = road.config()
-    self.sync = bool(cfg["enabled"] and cfg["sync"] and cp_sp.flags & TeslaFlagsSP.SPEED_WHEEL)
+    self.has_bus = bool(cp_sp.flags & TeslaFlagsSP.SPEED_WHEEL)
+    self.sync = cfg["enabled"] and cfg["sync"] and self.has_bus
     if self.sync:
       cp_sp.safetyParam |= TeslaSafetyFlagsSP.SPEED_WHEEL
     self.settings = cfg, {}, time.monotonic_ns()
@@ -25,7 +26,13 @@ class RoadSpeed:
     self.policy = road.SpeedPolicy()
     self.row = {}
     self.pending = None
-    self.sync_fault = False
+    self.sync_fault = self.automatic_setting = False
+    self.panda_ready = False
+    self.planner_limit = 0.
+    self.blocked_count = None
+    self.feedback_ns = 0
+    self.feedback_status = "idle"
+    self.preview_start = self.preview_limit = None
     self.active = False
     self.cap = 0.
 
@@ -48,6 +55,46 @@ class RoadSpeed:
       except (OSError, ValueError, TypeError):
         pass
 
+  def check_sync(self, sm, now, cfg):
+    self.panda_ready = False
+    self.planner_limit = 0.
+    if not cfg["sync"]:
+      return "disabled"
+    if not self.has_bus:
+      return "bus"
+    if not self.sync:
+      return "restart"
+    if self.sync_fault:
+      return "fault"
+    if not (sm.all_checks(["pandaStates"]) and road.recent(now, sm.logMonoTime["pandaStates"], .35) and sm["pandaStates"]):
+      return "offline"
+    ps = sm["pandaStates"][0]
+    if ps.safetyModel != "tesla" or not (ps.safetyParam & 1):
+      return "mode"
+    if not getattr(ps, "teslaCapabilitiesKnown", False):
+      return "unknown"
+    if not ps.teslaLongConfigured:
+      return "no_long"
+    if not ps.teslaWheelConfigured:
+      return "firmware"
+    if self.blocked_count is not None and ps.safetyTxBlocked != self.blocked_count and self.pending:
+      self.sync_fault = True
+      return "fault"
+    self.blocked_count = ps.safetyTxBlocked
+    if (not ps.controlsAllowedLongitudinal or ps.safetyRxChecksInvalid or ps.heartbeatLost or
+        ps.faultStatus != "none" or ps.powerSaveEnabled or ps.hardfaultReset or ps.nmiReset):
+      return "locked"
+    self.panda_ready = True
+    if (sm.all_checks(["longitudinalPlanSP"]) and road.recent(now, sm.logMonoTime["longitudinalPlanSP"], .15)):
+      ceiling = getattr(sm["longitudinalPlanSP"], "roadSpeedCeilingKph", 0.)
+      if 0. < ceiling <= 130.:
+        self.planner_limit = ceiling
+    if not self.can.metric:
+      return "units"
+    if not road.recent(now, self.can.wheel_ns, .25) or not road.recent(now, self.can.units_ns, .25):
+      return "stale"
+    return "ready"
+
   def update(self, packets, cs, sm, lateral_only):
     now = time.monotonic_ns()
     cfg, confirm, stamp = self.settings
@@ -61,34 +108,49 @@ class RoadSpeed:
     cc = sm["carControl"]
     valid = sm.all_checks(["carControl"]) and road.recent(now, sm.logMonoTime["carControl"], .15)
     engaged = valid and cc.enabled and cc.longActive and not lateral_only and not cc.cruiseControl.cancel
-    if valid and not engaged and self.policy.last_set is not None:
+    # A transient brake, lateral-only control or stale target is not a new session.
+    if valid and not cc.enabled and (self.policy.last_set is not None or self.sync_fault):
       self.reset()
     for ts, frames in packets:
       for addr, data, bus in frames:
         if (addr == 646 and bus == 0) or (addr == 923 and bus == 2) or (addr == 962 and bus == 1):
           frame = SimpleNamespace(address=addr, dat=data, src=bus)
           self.can.observe(SimpleNamespace(can=(frame,), logMonoTime=ts, valid=cs.canValid))
-    return self.resolve(now, cs, cfg, confirm, engaged, valid and road.recent(now, stamp, .5))
+    sync_state = self.check_sync(sm, now, cfg)
+    return self.resolve(now, cs, cfg, confirm, engaged, valid and road.recent(now, stamp, .5), sync_state)
 
-  def resolve(self, now, cs, cfg, confirm, engaged, healthy):
+  def resolve(self, now, cs, cfg, confirm, engaged, healthy, sync_state):
     active = engaged and healthy and cs.canValid and not cs.gasPressed and not cs.brakePressed
+    self.automatic_setting = False
     if self.pending:
       sent, before, direction = self.pending
       if self.can.tick_ns >= sent:
-        # Physical input takes priority, even while waiting for a synthetic tick.
         self.policy.manual = True
+        self.feedback_status = "manual"
         self.pending = None
-      elif not active or not road.recent(now, sent, 1.2):
+      elif not active or not self.panda_ready or not self.can.metric or not road.recent(now, sent, 1.2):
+        self.feedback_status = "timeout" if not road.recent(now, sent, 1.2) else "interrupted"
         self.sync_fault = True
         self.pending = None
-      elif self.can.units_ns > sent and 0 < cs.vCruise <= 200 and round(cs.vCruise) != before:
+      elif self.can.units_ns > sent and road.recent(now, self.can.units_ns, .25):
+        # Raw and processed setpoints may arrive in separate cycles. Never retransmit a pending step.
         expected = before + direction
-        if (round(cs.vCruise) == expected and self.can.stock_setting == expected
-            and abs(cs.cruiseState.speed * 3.6 - expected) < .1):
-          self.policy.last_set = expected
-        else:
+        cruise = cs.cruiseState.speed * 3.6
+        setting = round(cs.vCruise) if 0 < cs.vCruise <= 200 else None
+        stock = self.can.stock_setting
+        if (setting not in (before, expected) or stock not in (before, expected) or
+            not (abs(cruise - expected) < .1 or abs(cruise - before) < .1)):
           self.sync_fault = True
-        self.pending = None
+          self.feedback_status = "mismatch"
+          self.pending = None
+        elif setting == expected and stock == expected and abs(cruise - expected) < .1:
+          self.policy.last_set = expected
+          self.feedback_ns = now
+          self.feedback_status = "recovered" if self.feedback_status == "partial" else "ok"
+          self.pending = None
+        elif setting == expected or stock == expected or abs(cruise - expected) < .1:
+          self.feedback_status = "partial"
+          self.policy.last_set = setting
 
     # A missing or inconsistent acknowledgement is not a driver override.
     # Keep lower caps and accept new reductions until the next engagement.
@@ -102,7 +164,27 @@ class RoadSpeed:
     self.active = active and row["set_kph"] is not None
     if self.active or cfg["mode"] == 0 or (not engaged and healthy):
       self.cap = float(row["target"] or 0.)
-    self.row = dict(row, cfg=cfg, sync_ready=self.sync, sync_fault=self.sync_fault)
+    self.automatic_setting = (self.active and not self.policy.manual and
+                              (self.pending is not None or road.recent(now, self.feedback_ns, .2)))
+    if self.sync_fault:
+      sync_state = "fault"
+    elif self.pending:
+      sync_state = "pending"
+    elif sync_state == "ready":
+      if not self.active or cfg["mode"] == 0:
+        sync_state = "idle"
+      elif self.policy.manual:
+        sync_state = "manual"
+      elif row["target"] > row["set_kph"] and self.planner_limit < row["set_kph"] + 1:
+        sync_state = "limited"
+      elif not self.can.template:
+        sync_state = "neutral"
+    preview = row["ahead"] if self.active and row["source"] == "ahead" and row["state"] in ("ahead", "hold") else None
+    if preview != self.preview_limit or not road.recent(now, self.row.get("ns"), .6):
+      self.preview_start, self.preview_limit = now, preview
+    start = self.policy.since if row["state"] == "stable" else self.preview_start
+    self.row = dict(row, cfg=cfg, sync_state=sync_state, planner_limit=self.planner_limit, feedback_status=self.feedback_status,
+                    warning=road.short_notice(row, self.active, cfg, (now - start) * 1e-9))
     return self.cap
 
   def ahead_distance(self):
@@ -115,7 +197,7 @@ class RoadSpeed:
   def append_tick(self, sends, cs, cc):
     now = time.monotonic_ns()
     row, can = self.row, self.can
-    if not (self.active and self.sync and not self.sync_fault and row["cfg"]["sync"] and self.pending is None and
+    if not (self.active and self.sync and self.panda_ready and row["sync_state"] == "ready" and self.pending is None and
             row["state"] in ("up", "down", "ahead", "hold") and not row["conflict"] and
             road.recent(now, row["ns"], .05) and now - self.last_tx >= 500_000_000 and
             can.metric and can.template and road.recent(now, can.wheel_ns, .25) and road.recent(now, can.units_ns, .25) and
@@ -130,7 +212,7 @@ class RoadSpeed:
     if not abs(cs.cruiseState.speed * 3.6 - current) < .1:
       return
     direction = 1 if target > current else -1
-    if direction > 0 and (row["cfg"]["mode"] < 2 or target > row["cfg"]["maximum"] or
+    if direction > 0 and (self.planner_limit < current + 1 or row["cfg"]["mode"] < 2 or target > row["cfg"]["maximum"] or
                           self.policy.before_raise is None or not cc.actuators.accel >= 0):
       return
     data = bytearray(can.template)
@@ -139,3 +221,4 @@ class RoadSpeed:
     can.template = None
     self.last_tx = now
     self.pending = now, current, direction
+    self.feedback_status = "pending"

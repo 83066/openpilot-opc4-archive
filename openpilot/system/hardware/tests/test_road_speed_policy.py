@@ -258,3 +258,13 @@ class TestSpeedPolicy(unittest.TestCase):
       for i, distance in enumerate([initial, initial-8, 200]):
         row = t.step(self.now+i*200_000_000, self.cfg, 130, 130, 130/3.6, 130, 30, distance)
         self.assertEqual(row["initial_margin_m"] < 0, late)
+
+  def test_one_preview_warns_but_cannot_change_speed(self):
+    for i in range(10):
+      now = self.now + i * 100_000_000
+      row = self.target.step(now, self.cfg, 130, 130, 130 / 3.6, 130, 30, 450 - 3.6 * i, map_ns=self.now)
+      self.assertTrue(r.short_notice(row, True, self.cfg, i * .1))
+      self.assertEqual(row["target"], 130)
+      self.assertEqual(row["state"], "stable")
+    self.assertFalse(r.short_notice(row, False, self.cfg))
+    self.assertFalse(r.short_notice(row | {"conflict": True}, True, self.cfg))
