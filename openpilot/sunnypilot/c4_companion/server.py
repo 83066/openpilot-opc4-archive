@@ -44,7 +44,7 @@ from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
 from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux_hevc_to_mp4
 from openpilot.sunnypilot.models.fetcher import ModelParser
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_is_valid_locally, get_active_model_runner, get_selected_bundle
-from openpilot.sunnypilot.system.opc4_model_choices import forget_file, snapshot_model_choices
+from openpilot.sunnypilot.system.opc4_model_choices import forget_file, record_manual_choice, snapshot_model_choices
 
 PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
 REALDATA_DIR = Path(os.environ.get("C4_REALDATA_DIR", "/data/media/0/realdata"))
@@ -384,16 +384,19 @@ def _list_models(params: Params) -> dict:
     out = []
     for b in reversed(raw.get("bundles", [])):
       models = b.get("models") or []
-      fn = models[0].get("artifact", {}).get("file_name") if models else None
-      full = os.path.join(model_root, fn) if fn else ""
-      dl = bool(fn and os.path.isfile(full))
-      size_mb = round(os.path.getsize(full) / (1024 * 1024), 1) if dl else 0.0
+      fns = [(m.get("artifact") or {}).get("file_name", "") for m in models if (m.get("artifact") or {}).get("file_name")]
+      fn = fns[0] if fns else None
+      present = [os.path.join(model_root, name) for name in fns if os.path.isfile(os.path.join(model_root, name)) and os.path.getsize(os.path.join(model_root, name)) > 0]
+      dl = bool(fns) and len(present) == len(fns)
+      status = "ready" if dl else ("incomplete" if present else "not_downloaded")
+      size_mb = round(sum(os.path.getsize(p) for p in present) / (1024 * 1024), 1) if present else 0.0
       out.append({
         "ref": b.get("ref", ""),
         "display_name": b.get("display_name", ""),
         "generation": b.get("generation"),
         "file_name": fn,
         "downloaded": dl,
+        "status": status,
         "size_mb": size_mb,
       })
     return out
@@ -466,7 +469,7 @@ def _select_model(params: Params, source: str, ref: str) -> dict:
     raise ValueError("model ref not found")
   if _bundle_all_files_valid(target):
     params.put(ACTIVE_BUNDLE_KEYS[source], target.to_dict(), block=True)
-    snapshot_model_choices(params)
+    record_manual_choice(params, source, model_root=Paths.model_root())
     try:
       get_active_model_runner(params, force_check=True)
     except Exception:

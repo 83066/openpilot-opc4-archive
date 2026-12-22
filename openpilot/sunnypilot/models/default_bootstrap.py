@@ -74,7 +74,12 @@ def carry_over_picks(params, source_bundles: dict[str, list["custom.ModelManager
       pending[source] = {"ref": raw.get("ref", ""), "internalName": raw.get("internalName", "")}
       changed = True
 
+  from openpilot.sunnypilot.system.opc4_model_choices import is_default_choice
   for source, pick in list(pending.items()):
+    if is_default_choice(source):
+      del pending[source]
+      changed = True
+      continue
     bundles = source_bundles.get(source) or []
     if get_selected_bundle(params, source) is not None:  # downloaded, or the user picked another
       del pending[source]

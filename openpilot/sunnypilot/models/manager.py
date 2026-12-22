@@ -28,10 +28,11 @@ from openpilot.sunnypilot.models.mirrors import candidate_download_urls, get_via
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, _bundle_is_valid_locally, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF
-from openpilot.sunnypilot.system.opc4_model_choices import is_default_choice, saved_bundle, snapshot_model_choices
+from openpilot.sunnypilot.system.opc4_model_choices import get_choice_seq, is_default_choice, saved_bundle, snapshot_model_choices
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
 DOWNLOAD_TIMEOUT = (30, 30)
+DOWNLOAD_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 300.0)
 # 6 concurrent 4 MB pieces balance mobile/portable-WiFi stability and link saturation with lower retry waste
 MAX_CONCURRENT_PIECES = 6
 PIECE_SIZE = 4 * 1024 * 1024
@@ -167,6 +168,10 @@ class ModelManagerSP:
     self.chestnut_present = False
     self.chestnut_seen = False  # ChestnutSeen: hardwared latches it, as the board may only have power onroad
     self.online = False
+    self._prev_online = False
+    self._fail_counts: dict[str, int] = {}
+    self._retry_after: dict[str, float] = {}
+    self._unresolved_ticks: dict[str, int] = {}
     self.available_models: list[custom.ModelManagerSP.ModelBundle] = []
     self.source_models: dict[str, list[custom.ModelManagerSP.ModelBundle]] = {}
     self.selected_bundle: custom.ModelManagerSP.ModelBundle = None
@@ -377,6 +382,7 @@ class ModelManagerSP:
   async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> None:
     self.selected_bundle = model_bundle
     # the big model's files are only fetched where a chestnut can run them; see _fetch_big_model_files
+    start_seq = get_choice_seq(source)
     models = [] if source == "chestnut" and not self.chestnut_owner else self.selected_bundle.models
     if source == "chestnut" and models:
       self._set_chestnut_alert("Offroad_ChestnutModelMissing", False)
@@ -416,6 +422,9 @@ class ModelManagerSP:
         # jetlink's entry of the chestnut's own model (no files: a Jetson holds them): keep the files the
         # slot already has, or modeld starts on the small model (2026-12-15)
         entry["models"] = held["models"]
+      if get_choice_seq(source) != start_seq:
+        cloudlog.warning(f"Skipping activation of {model_bundle.ref}: newer user model choice recorded for {source}")
+        return
       self.params.put(ACTIVE_BUNDLE_KEYS[source], entry, block=True)
       snapshot_model_choices(self.params)
       self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
@@ -488,6 +497,15 @@ class ModelManagerSP:
         other = self.model_fetcher.big_cache.for_hardware(self.chestnut_present) if big_models else {}
         old_pick = next((b for b in other.get("bundles", []) if b.get("ref") == ref_to_download), None)
         if old_pick is None:
+          catalogs_ready = bool(self.source_models.get("qcom")) and (not self.chestnut_present or bool(big_models))
+          if catalogs_ready:
+            ticks = self._unresolved_ticks.get(ref_to_download, 0) + 1
+            self._unresolved_ticks[ref_to_download] = ticks
+            if ticks >= 3:
+              cloudlog.warning(f"Dropping unresolvable queued model ref {ref_to_download} after {ticks} ticks")
+              self._unresolved_ticks.pop(ref_to_download, None)
+              self._download_ref = ref_to_download
+              self._release_download_ref()
           return
         replacement = max((b for b in big_models if b.internalName == old_pick.get("short_name")
                            or b.displayName == old_pick.get("display_name")), key=lambda b: b.index, default=None)
@@ -497,12 +515,22 @@ class ModelManagerSP:
           self._release_download_ref()
           return
         resolved = (replacement, "chestnut")
+      self._unresolved_ticks.pop(ref_to_download, None)
+      now = time.monotonic()
+      if now < self._retry_after.get(ref_to_download, 0.0):
+        return
       model_to_download, source = resolved
       self._download_ref = ref_to_download
       try:
         self.download(model_to_download, Paths.model_root(), source)
+        self._fail_counts.pop(ref_to_download, None)
+        self._retry_after.pop(ref_to_download, None)
       except Exception as e:
         cloudlog.exception(e)
+        cnt = self._fail_counts.get(ref_to_download, 0) + 1
+        self._fail_counts[ref_to_download] = cnt
+        delay = DOWNLOAD_BACKOFF_S[min(cnt - 1, len(DOWNLOAD_BACKOFF_S) - 1)]
+        self._retry_after[ref_to_download] = time.monotonic() + delay
       finally:
         self._release_download_ref()
         self.selected_bundle = None
@@ -531,6 +559,9 @@ class ModelManagerSP:
         self.chestnut_present = self.sm['deviceState'].chestnutPresent
         self.chestnut_seen = self.chestnut_seen or self.params.get_bool("ChestnutSeen")  # only ever set
         self.online = self.sm['deviceState'].networkType != log.DeviceState.NetworkType.none
+        if self.online and not self._prev_online:
+          self._retry_after.clear()
+        self._prev_online = self.online
         self.source_models = {source: self.model_fetcher.get_bundles_for_source(source) for source in ModelFetcher.MODEL_SOURCES}
         self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]
         snapshot_model_choices(self.params)

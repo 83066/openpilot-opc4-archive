@@ -94,3 +94,75 @@ class TestOpc4ModelChoices(unittest.TestCase):
     self.assertEqual(choices.forget_file("big_meta.pkl", self.path), ["chestnut"])
     self.assertIsNone(choices.saved_bundle("chestnut", self.path))
     self.assertTrue(choices.is_default_choice("qcom", self.path))
+
+  def test_missing_files_do_not_activate_and_queue_carry_over(self):
+    model_root = self.path.parent / "models"
+    model_root.mkdir()
+    (model_root / "good_small.pkl").write_bytes(b"ok")
+    good_bundle = {
+      "ref": "small-good",
+      "internalName": "GOOD",
+      "models": [{"artifact": {"fileName": "good_small.pkl"}}],
+    }
+    missing_bundle = {
+      "ref": "small-missing",
+      "internalName": "MISS",
+      "models": [{"artifact": {"fileName": "missing_small.pkl"}}],
+    }
+    params = FakeParams({QCOM: good_bundle})
+    choices.snapshot_model_choices(params, self.path, model_root=model_root)
+    # Switch to missing_bundle and clear slot (simulates update where model file disappeared).
+    params.put(QCOM, missing_bundle)
+    choices.snapshot_model_choices(params, self.path, model_root=model_root)
+    params.remove(QCOM)
+    restored = choices.restore_model_choices(params, self.path, model_root=model_root)
+    # Must NOT activate the missing-file bundle; falls back to runnable last_good and queues CarryOver.
+    self.assertEqual(restored, ["qcom"])
+    self.assertEqual(params.get(QCOM)["ref"], "small-good")
+    self.assertEqual(params.get(choices.CARRY_OVER_KEY)["qcom"]["ref"], "small-missing")
+
+    # If even last_good file is gone, slot stays empty (builtin stock) and CarryOver is queued.
+    (model_root / "good_small.pkl").unlink()
+    params.remove(QCOM)
+    params.remove(choices.CARRY_OVER_KEY)
+    restored2 = choices.restore_model_choices(params, self.path, model_root=model_root)
+    self.assertEqual(restored2, [])
+    self.assertIsNone(params.get(QCOM))
+    self.assertEqual(params.get(choices.CARRY_OVER_KEY)["qcom"]["ref"], "small-missing")
+
+  def test_corrupt_partial_slot_cannot_overwrite_good_backup(self):
+    model_root = self.path.parent / "models"
+    model_root.mkdir()
+    (model_root / "big.pkl").write_bytes(b"ok")
+    good = {"ref": "big-good", "models": [{"artifact": {"fileName": "big.pkl"}}]}
+    params = FakeParams({CHESTNUT: good})
+    choices.snapshot_model_choices(params, self.path, model_root=model_root)
+    # Corrupt/partial dict without models must NOT overwrite good saved bundle.
+    params.put(CHESTNUT, {"ref": "corrupt-only"})
+    choices.snapshot_model_choices(params, self.path, model_root=model_root)
+    self.assertEqual(choices.saved_bundle("chestnut", self.path)["ref"], "big-good")
+
+  def test_manual_choice_and_default_bump_seq_and_clear_pending(self):
+    model_root = self.path.parent / "models"
+    model_root.mkdir()
+    (model_root / "b.pkl").write_bytes(b"ok")
+    params = FakeParams({
+      CHESTNUT: {"ref": "big-b", "models": [{"artifact": {"fileName": "b.pkl"}}]},
+      choices.CARRY_OVER_KEY: {"chestnut": {"ref": "big-a", "internalName": "A"}},
+      choices.DOWNLOAD_REF_KEY: "big-a",
+      "ModelManager_ModelsCache_Chestnut": {"bundles": [{"ref": "big-a"}, {"ref": "big-b"}]},
+    })
+    seq0 = choices.get_choice_seq("chestnut", self.path)
+    seq1 = choices.record_manual_choice(params, "chestnut", self.path, model_root=model_root)
+    self.assertGreater(seq1, seq0)
+    self.assertIsNone(params.get(choices.CARRY_OVER_KEY))
+    self.assertIsNone(params.get(choices.DOWNLOAD_REF_KEY))
+
+    # Selecting Default also bumps seq and clears pending CarryOver/DownloadRef.
+    params.put(choices.CARRY_OVER_KEY, {"chestnut": {"ref": "big-b", "internalName": "B"}})
+    params.put(choices.DOWNLOAD_REF_KEY, "big-b")
+    choices.remember_default("chestnut", self.path, params=params)
+    self.assertGreater(choices.get_choice_seq("chestnut", self.path), seq1)
+    self.assertTrue(choices.is_default_choice("chestnut", self.path))
+    self.assertIsNone(params.get(choices.CARRY_OVER_KEY))
+    self.assertIsNone(params.get(choices.DOWNLOAD_REF_KEY))

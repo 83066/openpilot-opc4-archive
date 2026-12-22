@@ -257,7 +257,7 @@ class CompanionTest(unittest.TestCase):
          patch.object(s.Paths, "model_root", return_value=str(model_dir)), \
          patch.object(s.ModelParser, "parse_models", return_value=[target]), \
          patch.object(s, "_bundle_is_valid_locally", return_value=True), \
-         patch.object(s, "snapshot_model_choices") as snap, \
+         patch.object(s, "record_manual_choice") as snap, \
          patch.object(s, "get_active_model_runner") as refresh:
       # Missing second artifact -> queues download instead of switching to broken bundle.
       res = s._select_model(params, "chestnut", "big-a")
@@ -266,11 +266,11 @@ class CompanionTest(unittest.TestCase):
       snap.assert_not_called()
       refresh.assert_not_called()
 
-      # Both artifacts present & valid -> switches and refreshes runner cache.
+      # Both artifacts present & valid -> switches, records manual choice, and refreshes runner cache.
       (model_dir / "b.pkl").write_bytes(b"ok")
       res2 = s._select_model(params, "chestnut", "big-a")
       self.assertTrue(res2["switched"])
-      snap.assert_called_once_with(params)
+      snap.assert_called_once_with(params, "chestnut", model_root=str(model_dir))
       refresh.assert_called_once_with(params, force_check=True)
 
   def test_delete_model_protects_secondary_cross_source_and_downloading(self):

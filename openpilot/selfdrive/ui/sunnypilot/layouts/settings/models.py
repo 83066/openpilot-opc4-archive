@@ -324,7 +324,7 @@ class ModelsLayout(Widget):
       if self._selection_source in ACTIVE_BUNDLE_KEYS:
         ui_state.params.remove(ACTIVE_BUNDLE_KEYS[self._selection_source])
         from openpilot.sunnypilot.system.opc4_model_choices import remember_default
-        remember_default(self._selection_source)
+        remember_default(self._selection_source, params=ui_state.params)
       return
     if selected_bundle := self._resolve_selected_bundle(selected_ref):
       ui_state.params.put("ModelManager_DownloadRef", selected_bundle.ref)
