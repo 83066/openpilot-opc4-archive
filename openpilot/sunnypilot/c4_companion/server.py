@@ -43,7 +43,8 @@ from openpilot.sunnypilot.c4_companion.access import Access, byte_range, parked
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
 from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux_hevc_to_mp4
 from openpilot.sunnypilot.models.fetcher import ModelParser
-from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_bundle
+from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle
+from openpilot.sunnypilot.system.opc4_model_choices import snapshot_model_choices
 
 PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
 REALDATA_DIR = Path(os.environ.get("C4_REALDATA_DIR", "/data/media/0/realdata"))
@@ -101,6 +102,14 @@ def _parked():
 def _require_parked():
   if not _parked():
     raise PermissionError("parking required")
+
+
+def _require_offroad_models():
+  # models_manager only runs offroad. Tesla P-gear can unlock companion while
+  # C4 is still started, so model download/switch/delete must wait for ignition off.
+  ts, started = _STATE
+  if started is not False or not (0 <= _now() - ts < 2.) or not CompanionHandler.params.get_bool("IsOffroad"):
+    raise ValueError("请熄火后再管理模型")
 
 
 def _telemetry_loop() -> None:
@@ -254,8 +263,8 @@ def _build_status(params: Params) -> dict:
   except OSError:
     disk_free_gb, disk_free_pct = 0.0, 0.0
 
-  big_b = get_active_bundle(params, chestnut=True)
-  small_b = get_active_bundle(params, chestnut=False)
+  big_b = get_selected_bundle(params, "chestnut")
+  small_b = get_selected_bundle(params, "qcom")
   p4_peer = tcfg.get_p4_peer()
   p4_info = {
     "enabled": tcfg.get_p4_enabled(),
@@ -385,17 +394,21 @@ def _list_models(params: Params) -> dict:
       })
     return out
 
-  big_b = get_active_bundle(params, chestnut=True)
-  small_b = get_active_bundle(params, chestnut=False)
+  big_b = get_selected_bundle(params, "chestnut")
+  small_b = get_selected_bundle(params, "qcom")
+  manager_ready = params.get_bool("IsOffroad")
   return {
     "chestnut": _extract("ModelManager_ModelsCache_Chestnut"),
     "qcom": _extract("ModelManager_ModelsCache"),
     "active_chestnut": big_b.ref if big_b else None,
     "active_qcom": small_b.ref if small_b else None,
+    "manager_ready": manager_ready,
+    "hint": None if manager_ready else "请熄火后再切换、下载或删除模型",
   }
 
 
 def _select_model(params: Params, source: str, ref: str) -> dict:
+  _require_offroad_models()
   if source not in ("chestnut", "qcom") or not ref:
     raise ValueError("invalid source or ref")
   cache_key = "ModelManager_ModelsCache_Chestnut" if source == "chestnut" else "ModelManager_ModelsCache"
@@ -409,15 +422,17 @@ def _select_model(params: Params, source: str, ref: str) -> dict:
   fn = target.models[0].artifact.fileName if target.models else ""
   if fn and os.path.isfile(os.path.join(Paths.model_root(), fn)):
     params.put(ACTIVE_BUNDLE_KEYS[source], target.to_dict(), block=True)
+    snapshot_model_choices(params)
     return {"ok": True, "switched": True, "display_name": target.displayName}
   params.put("ModelManager_DownloadRef", ref, block=True)
   return {"ok": True, "switched": False, "downloading": True, "display_name": target.displayName}
 
 
 def _delete_model(params: Params, source: str, file_name: str) -> dict:
+  _require_offroad_models()
   if source not in ("chestnut", "qcom") or not file_name or "/" in file_name or ".." in file_name:
     raise ValueError("invalid model file")
-  active_b = get_active_bundle(params, chestnut=(source == "chestnut"))
+  active_b = get_selected_bundle(params, source)
   active_fn = active_b.models[0].artifact.fileName if active_b and active_b.models else ""
   if file_name == active_fn:
     raise ValueError("不能删除当前正在使用的模型")
@@ -849,7 +864,7 @@ def _sample_loop():
       else:
         # Keep the flight recorder running without scanning P4/config, disk and thermal zones.
         params = CompanionHandler.params
-        big = get_active_bundle(params, chestnut=True)
+        big = get_selected_bundle(params, "chestnut")
         idle = {"ts": time.time(), "gpu": _read_gpu_telemetry(params, big),
                 "active_big_model": big.displayName if big else None,
                 "chestnut_active_raw": params.get_bool("ChestnutActive")}

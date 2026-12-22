@@ -209,6 +209,8 @@ class ModelsLayoutMici(NavScroller):
 
   def _select_default(self, source):
     ui_state.params.remove(ACTIVE_BUNDLE_KEYS[source])
+    from openpilot.sunnypilot.system.opc4_model_choices import remember_default
+    remember_default(source)
     self._pop_to_main()
 
   def _confirm_clear_cache(self):

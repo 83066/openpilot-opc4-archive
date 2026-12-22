@@ -1,0 +1,77 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from openpilot.sunnypilot.system import opc4_model_choices as choices
+
+ACTIVE_BUNDLE_KEYS = {
+  "qcom": "ModelManager_ActiveBundle",
+  "chestnut": "ModelManager_ActiveBundleChestnut",
+}
+
+
+class FakeParams:
+  def __init__(self, initial=None):
+    self._store = dict(initial or {})
+
+  def get(self, key):
+    return self._store.get(key)
+
+  def put(self, key, val, block=False):
+    self._store[key] = val
+
+  def remove(self, key):
+    self._store.pop(key, None)
+
+
+QCOM = ACTIVE_BUNDLE_KEYS["qcom"]
+CHESTNUT = ACTIVE_BUNDLE_KEYS["chestnut"]
+
+
+class TestOpc4ModelChoices(unittest.TestCase):
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.path = Path(tmp.name) / "opc4_model_choices.json"
+
+  def test_snapshot_then_restore_after_slot_cleared(self):
+    params = FakeParams({
+      QCOM: {"ref": "small-user", "internalName": "USER"},
+      CHESTNUT: {"ref": "big-user", "internalName": "MINE"},
+    })
+    choices.snapshot_model_choices(params, self.path)
+    params.remove(QCOM)
+    params.remove(CHESTNUT)
+    restored = choices.restore_model_choices(params, self.path)
+    self.assertEqual(sorted(restored), ["chestnut", "qcom"])
+    self.assertEqual(params.get(QCOM)["ref"], "small-user")
+    self.assertEqual(params.get(CHESTNUT)["ref"], "big-user")
+
+  def test_existing_pick_is_not_replaced_by_saved_or_branch_default(self):
+    params = FakeParams({CHESTNUT: {"ref": "big-user", "internalName": "MINE"}})
+    choices.snapshot_model_choices(params, self.path)
+    params.put(CHESTNUT, {"ref": "big-other", "internalName": "OTHER"})
+    self.assertEqual(choices.restore_model_choices(params, self.path), [])
+    self.assertEqual(params.get(CHESTNUT)["ref"], "big-other")
+    self.assertEqual(choices.saved_bundle("chestnut", self.path)["ref"], "big-other")
+
+  def test_selecting_default_stops_restore(self):
+    params = FakeParams({CHESTNUT: {"ref": "big-user"}})
+    choices.snapshot_model_choices(params, self.path)
+    params.remove(CHESTNUT)
+    choices.remember_default("chestnut", self.path)
+    self.assertEqual(choices.restore_model_choices(params, self.path), [])
+    self.assertIsNone(params.get(CHESTNUT))
+    self.assertIsNone(choices.saved_bundle("chestnut", self.path))
+
+  def test_missing_file_leaves_empty_slots_for_branch_defaults(self):
+    params = FakeParams()
+    self.assertEqual(choices.restore_model_choices(params, self.path), [])
+    self.assertIsNone(params.get(QCOM))
+    self.assertIsNone(params.get(CHESTNUT))
+
+  def test_corrupt_choice_file_is_ignored(self):
+    self.path.write_text("{not json", encoding="utf-8")
+    params = FakeParams()
+    self.assertEqual(choices.restore_model_choices(params, self.path), [])
+    self.assertIsNone(params.get(CHESTNUT))

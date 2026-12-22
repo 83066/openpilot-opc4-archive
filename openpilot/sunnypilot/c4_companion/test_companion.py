@@ -36,6 +36,7 @@ class CompanionTest(unittest.TestCase):
     self.cookie = "c4key=" + s.ACCESS.pair(s.ACCESS.pin)
     s.CompanionHandler.params.get_bool.return_value = True
     s.CompanionHandler.params.get.return_value = None
+    s.get_selected_bundle.return_value = None
     s._STATE = s._IGNITION = (s._now(), False)
     s._CAR_PARKED = (0., None)
     s._DEMAND = time.monotonic() + 5
@@ -83,6 +84,24 @@ class CompanionTest(unittest.TestCase):
     # Stale Park reading also locks access.
     s._CAR_PARKED = (now - 3.0, True)
     self.assertFalse(s._parked())
+
+  def test_models_require_offroad_even_in_tesla_park(self):
+    s = self.s
+    now = s._now()
+    s._IGNITION = (now, True)
+    s._STATE = (now, True)
+    s._CAR_PARKED = (now, True)
+    s.CompanionHandler.params.get_bool.side_effect = lambda key: key != "IsOffroad"
+    self.assertTrue(s._parked())
+    self.assertEqual(self.request("models", cookie=False)[0], 200)
+    self.assertEqual(self.request("models/select", {"source": "chestnut", "ref": "abc"}, False)[0], 400)
+    self.assertEqual(self.request("models/delete", {"source": "chestnut", "file_name": "a.pkl"}, False)[0], 400)
+    s._STATE = (now, False)
+    s.CompanionHandler.params.get_bool.side_effect = None
+    s.CompanionHandler.params.get_bool.return_value = True
+    with self.assertRaises(ValueError) as raised:
+      s._select_model(s.CompanionHandler.params, "chestnut", "abc")
+    self.assertEqual(str(raised.exception), "model catalog not cached")
 
   def test_lockout(self):
     a = self.s.ACCESS

@@ -335,10 +335,11 @@ final class C4Store: ObservableObject {
       req.httpMethod = "POST"
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       req.httpBody = try JSONSerialization.data(withJSONObject: ["source": source, "ref": ref])
-      let (_, resp) = try await session.data(for: req)
+      let (data, resp) = try await session.data(for: req)
       guard epoch == generation, accept(resp), parked else {
         hapticError()
-        showToast("切换模型失败")
+        let err = ((try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String) ?? "切换模型失败"
+        showToast(err)
         return
       }
       hapticSuccess()
@@ -393,7 +394,8 @@ final class C4Store: ObservableObject {
       let (data, resp) = try await session.data(for: req)
       guard epoch == generation, accept(resp), parked else {
         hapticError()
-        showToast("删除失败（不能删当前模型）")
+        let err = ((try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String) ?? "删除失败（不能删当前模型）"
+        showToast(err)
         return
       }
       let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]

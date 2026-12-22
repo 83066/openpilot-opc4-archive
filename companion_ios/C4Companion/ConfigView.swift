@@ -147,6 +147,9 @@ struct ConfigView: View {
             .font(.system(size: 13))
             .foregroundStyle(Theme.textSecondary)
         }
+        Text("P 档且车辆仍唤醒时可以查看模型。切换、下载或删除需要熄火，等 C4 回到停车主页。本机已选模型会保留，拉取或更新软件不会改成别人的模型。")
+          .font(.system(size: 12))
+          .foregroundStyle(Theme.textSecondary)
       }
     }
   }

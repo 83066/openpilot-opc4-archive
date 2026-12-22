@@ -28,6 +28,7 @@ from openpilot.sunnypilot.models.mirrors import candidate_download_urls, get_via
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, _bundle_is_valid_locally, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF
+from openpilot.sunnypilot.system.opc4_model_choices import saved_bundle, snapshot_model_choices
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
 DOWNLOAD_TIMEOUT = (30, 30)
@@ -416,6 +417,7 @@ class ModelManagerSP:
         # slot already has, or modeld starts on the small model (2026-12-15)
         entry["models"] = held["models"]
       self.params.put(ACTIVE_BUNDLE_KEYS[source], entry, block=True)
+      snapshot_model_choices(self.params)
       self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
 
     except Exception:
@@ -446,6 +448,10 @@ class ModelManagerSP:
     if not self.chestnut_owner or not self.online:
       return
     if self.params.get("ModelManager_DownloadRef") is not None:
+      return
+    pending = self.params.get("ModelManager_CarryOver") or {}
+    catalog_pending = saved_bundle("chestnut") is not None and not self.source_models.get("chestnut")
+    if self.params.get(ACTIVE_BUNDLE_KEYS["chestnut"]) is None and ("chestnut" in pending or catalog_pending):
       return
     raw = self.params.get(ACTIVE_BUNDLE_KEYS["chestnut"])
     ref = raw.get("ref") if isinstance(raw, dict) else DEFAULT_BIG_MODEL_REF
@@ -504,6 +510,20 @@ class ModelManagerSP:
   def main_thread(self) -> None:
     """Main thread for model management"""
     rk = Ratekeeper(1, print_delay_threshold=None)
+    try:
+      from openpilot.sunnypilot.system.opc4_model_choices import restore_model_choices
+      restore_model_choices(self.params)
+      pending = dict(self.params.get("ModelManager_CarryOver") or {})
+      seeded = False
+      for source, key in ACTIVE_BUNDLE_KEYS.items():
+        if self.params.get(key) is None and source not in pending:
+          if (bundle := saved_bundle(source)) is not None:
+            pending[source] = {"ref": bundle.get("ref", ""), "internalName": bundle.get("internalName", "")}
+            seeded = True
+      if seeded:
+        self.params.put("ModelManager_CarryOver", pending, block=True)
+    except Exception:
+      cloudlog.exception("Could not restore opc4 model choices")
 
     while True:
       try:
@@ -513,10 +533,14 @@ class ModelManagerSP:
         self.online = self.sm['deviceState'].networkType != log.DeviceState.NetworkType.none
         self.source_models = {source: self.model_fetcher.get_bundles_for_source(source) for source in ModelFetcher.MODEL_SOURCES}
         self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]
+        snapshot_model_choices(self.params)
         cleared = validate_active_bundles(self.params, self.source_models)
         carry_over_picks(self.params, self.source_models, cleared)
         self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
-        maybe_apply_default_model(self.params, self.source_models["qcom"])
+        pending = self.params.get("ModelManager_CarryOver") or {}
+        if not (("qcom" in pending or (saved_bundle("qcom") and not self.source_models["qcom"]))
+                and get_selected_bundle(self.params, "qcom") is None):
+          maybe_apply_default_model(self.params, self.source_models["qcom"])
 
         if self.chestnut_present and get_selected_bundle(self.params, "chestnut") is not None and get_selected_bundle(self.params, "qcom") is None:
           if self.params.get("ModelManager_DownloadRef") is None:

@@ -115,7 +115,7 @@ select{background:var(--card2);color:var(--text);border:1px solid var(--bd);bord
     <div class="card">
       <h2>模型切换（已下载）</h2>
       <div class="row">
-        <div><div class="label">Chestnut 大模型</div><div class="desc">切换后下次进入驾驶模式生效</div></div>
+        <div><div class="label">Chestnut 大模型</div><div class="desc" id="modelHint">请熄火后再切换、下载或删除模型；本机选择会保留，更新不会改成别人的模型</div></div>
         <select id="selBigModel" onchange="selectModel('chestnut', this.value)"></select>
       </div>
       <div class="row">
@@ -245,9 +245,13 @@ async function togglePreheat(){
 
 async function loadModels(){
   const m = await api('/api/models');
+  const ready = m.manager_ready !== false;
+  const hint = document.getElementById('modelHint');
+  if(hint) hint.textContent = m.hint || '熄火后才能切换、下载或删除；本机选择会保留，更新不会改成别人的模型';
   [['selBigModel', m.chestnut, m.active_chestnut], ['selSmallModel', m.qcom, m.active_qcom]].forEach(([id, list, act])=>{
     const sel = document.getElementById(id);
     sel.innerHTML = '';
+    sel.disabled = !ready;
     list.filter(x=>x.downloaded).forEach(x=>{
       const o = document.createElement('option');
       o.value = x.ref;
@@ -259,9 +263,14 @@ async function loadModels(){
 }
 
 async function selectModel(source, ref){
-  await api('/api/models/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source, ref})});
-  toast('已切换模型');
-  loadStatus();
+  try{
+    await api('/api/models/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source, ref})});
+    toast('已切换模型');
+    loadStatus();
+  }catch(e){
+    toast(String(e.message||e).replace(/^\{|"|\}$/g,''));
+    loadModels();
+  }
 }
 
 async function sysAction(act, confirmText){
