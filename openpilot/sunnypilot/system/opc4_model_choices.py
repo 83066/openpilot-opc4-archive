@@ -112,7 +112,13 @@ def _bundle_entry(raw, *, origin: str = "auto") -> dict | None:
 
 
 def _should_replace(existing, candidate: dict) -> bool:
-  if not isinstance(existing, dict) or existing.get("mode") != "bundle":
+  is_manual = candidate.get("origin") == "manual"
+  if not isinstance(existing, dict) or existing.get("mode") not in ("bundle", "default"):
+    return True
+  if not is_manual:
+    # Auto snapshots / fallback downloads must never overwrite an existing user pick or explicit Default.
+    return False
+  if existing.get("mode") == "default":
     return True
   old_bundle = existing.get("bundle")
   new_bundle = candidate.get("bundle")

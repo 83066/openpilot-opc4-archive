@@ -28,7 +28,7 @@ from openpilot.sunnypilot.models.mirrors import candidate_download_urls, get_via
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, _bundle_is_valid_locally, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF
-from openpilot.sunnypilot.system.opc4_model_choices import get_choice_seq, is_default_choice, saved_bundle, snapshot_model_choices
+from openpilot.sunnypilot.system.opc4_model_choices import get_choice_seq, is_default_choice, record_manual_choice, saved_bundle, snapshot_model_choices
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
 DOWNLOAD_TIMEOUT = (30, 30)
@@ -172,6 +172,7 @@ class ModelManagerSP:
     self._fail_counts: dict[str, int] = {}
     self._retry_after: dict[str, float] = {}
     self._unresolved_ticks: dict[str, int] = {}
+    self._auto_refs: set[str] = set()
     self.available_models: list[custom.ModelManagerSP.ModelBundle] = []
     self.source_models: dict[str, list[custom.ModelManagerSP.ModelBundle]] = {}
     self.selected_bundle: custom.ModelManagerSP.ModelBundle = None
@@ -426,7 +427,11 @@ class ModelManagerSP:
         cloudlog.warning(f"Skipping activation of {model_bundle.ref}: newer user model choice recorded for {source}")
         return
       self.params.put(ACTIVE_BUNDLE_KEYS[source], entry, block=True)
-      snapshot_model_choices(self.params)
+      if model_bundle.ref in self._auto_refs:
+        self._auto_refs.discard(model_bundle.ref)
+        snapshot_model_choices(self.params)
+      else:
+        record_manual_choice(self.params, source)
       self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
 
     except Exception:
@@ -475,6 +480,7 @@ class ModelManagerSP:
     self._big_files_checked.add(ref)
     if bundle is None or not _bundle_is_valid_locally(bundle):
       cloudlog.warning(f"Fetching the files of the big model {bundle.displayName if bundle else 'Default'} for the chestnut")
+      self._auto_refs.add(ref)
       self.params.put("ModelManager_DownloadRef", ref)
 
   def _update_missing_alert(self) -> None:
@@ -581,6 +587,7 @@ class ModelManagerSP:
             and get_selected_bundle(self.params, "qcom") is None and not qcom_protected):
           if self.params.get("ModelManager_DownloadRef") is None:
             from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
+            self._auto_refs.add(DEFAULT_MODEL_REF)
             self.params.put("ModelManager_DownloadRef", DEFAULT_MODEL_REF)
 
         self._fetch_big_model_files()

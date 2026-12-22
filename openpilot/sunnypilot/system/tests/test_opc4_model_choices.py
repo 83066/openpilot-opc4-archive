@@ -50,10 +50,27 @@ class TestOpc4ModelChoices(unittest.TestCase):
   def test_existing_pick_is_not_replaced_by_saved_or_branch_default(self):
     params = FakeParams({CHESTNUT: {"ref": "big-user", "internalName": "MINE"}})
     choices.snapshot_model_choices(params, self.path)
-    params.put(CHESTNUT, {"ref": "big-other", "internalName": "OTHER"})
+    # If another/default bundle lands in the slot without an explicit manual pick,
+    # auto-snapshot must NOT overwrite the user's saved backup.
+    params.put(CHESTNUT, {"ref": "author-big", "internalName": "AUTHOR"})
     self.assertEqual(choices.restore_model_choices(params, self.path), [])
-    self.assertEqual(params.get(CHESTNUT)["ref"], "big-other")
-    self.assertEqual(choices.saved_bundle("chestnut", self.path)["ref"], "big-other")
+    self.assertEqual(params.get(CHESTNUT)["ref"], "author-big")
+    self.assertEqual(choices.saved_bundle("chestnut", self.path)["ref"], "big-user")
+    # An explicit manual pick DOES update the saved backup.
+    choices.record_manual_choice(params, "chestnut", self.path)
+    self.assertEqual(choices.saved_bundle("chestnut", self.path)["ref"], "author-big")
+
+  def test_selecting_default_survives_auto_default_download(self):
+    params = FakeParams({CHESTNUT: {"ref": "big-user"}})
+    choices.snapshot_model_choices(params, self.path)
+    params.remove(CHESTNUT)
+    choices.remember_default("chestnut", self.path, params=params)
+    # Manager downloads branch default into empty slot and runs auto snapshot:
+    # must KEEP mode="default" instead of pinning author-big!
+    params.put(CHESTNUT, {"ref": "author-big", "internalName": "AUTHOR"})
+    choices.snapshot_model_choices(params, self.path)
+    self.assertTrue(choices.is_default_choice("chestnut", self.path))
+    self.assertIsNone(choices.saved_bundle("chestnut", self.path))
 
   def test_selecting_default_stops_restore(self):
     params = FakeParams({CHESTNUT: {"ref": "big-user"}})
@@ -111,9 +128,9 @@ class TestOpc4ModelChoices(unittest.TestCase):
     }
     params = FakeParams({QCOM: good_bundle})
     choices.snapshot_model_choices(params, self.path, model_root=model_root)
-    # Switch to missing_bundle and clear slot (simulates update where model file disappeared).
+    # User manually switches to missing_bundle, then slot is cleared (simulates update where model file disappeared).
     params.put(QCOM, missing_bundle)
-    choices.snapshot_model_choices(params, self.path, model_root=model_root)
+    choices.record_manual_choice(params, "qcom", self.path, model_root=model_root)
     params.remove(QCOM)
     restored = choices.restore_model_choices(params, self.path, model_root=model_root)
     # Must NOT activate the missing-file bundle; falls back to runnable last_good and queues CarryOver.
