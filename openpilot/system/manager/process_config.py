@@ -164,6 +164,7 @@ procs = [
   PythonProcess("lateral_maneuversd", "openpilot.tools.lateral_maneuvers.lateral_maneuversd", lat_maneuver),
   PythonProcess("radard", "openpilot.selfdrive.controls.radard", only_onroad),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
+  PythonProcess("speed_log", "openpilot.system.hardware.road_speed_control", lambda started, params, CP: started and CP.brand == "tesla", enabled=COMMA_HARDWARE),
   PythonProcess("light_shadow", "openpilot.system.hardware.tesla_light_shadow", light_review_logging, enabled=COMMA_HARDWARE),
   PythonProcess("p4_ch_logger", "openpilot.system.hardware.p4_ch_logger", p4_ch_logging, enabled=COMMA_HARDWARE),
   PythonProcess("c4_ap_link", "openpilot.system.hardware.c4_ap_link", always_run, enabled=COMMA_HARDWARE),

@@ -459,6 +459,8 @@ struct BackupManagerSP @0xf98d843bfd7004a3 {
 struct CarStateSP @0xb86e6369214c01c8 {
   speedLimit @0 :Float32;
   zoompilot @1 :CarStateZP;
+  roadSpeedCapKph @2 :Float32;
+  roadSpeedAheadDistance @3 :Float32;  # m, only for a confirmed lower limit
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

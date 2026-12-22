@@ -1,0 +1,123 @@
+"""Tesla road speed control, independent of the existing SLA settings."""
+import time
+
+from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigToggle
+from openpilot.system.hardware import road_speed_control as road
+from openpilot.system.ui.widgets.scroller import NavScroller
+
+
+class RoadSpeedLayout(NavScroller):
+  def __init__(self):
+    super().__init__()
+    self.cfg = road.config()
+    self.next_refresh = 0.
+    self.token = None
+    self.switches = {}
+    self.choices = {}
+
+    def toggle(key, title, description):
+      button = BigToggle(title, initial_state=self.cfg[key], toggle_callback=lambda value: self.save(key, value),
+                         description=description)
+      self.switches[key] = button
+      return button
+
+    def choice(key, title, labels, description):
+      button = BigMultiToggle(title, labels, select_callback=lambda value: self.save(key, labels.index(value)),
+                              description=description)
+      self.choices[key] = (button, labels)
+      return button
+
+    self.target = BigButton("限速目标", "等待数据", description="未同步时受驾驶员设定速度约束。\n原有视觉限速设置仍独立生效。")
+    self.action = BigButton("调速状态")
+    self.confirm = BigButton("确认提速", description="只确认当前限速目标。\n不会操作滚轮或改变巡航。")
+    self.confirm.set_click_callback(self.accept)
+    self.resume = BigButton("恢复调速", description="解除本次手动调速暂停。")
+    self.resume.set_click_callback(self.accept)
+    self.verify = BigToggle("自动增速确认", toggle_callback=lambda on: self.save("mode", 3 if on else 2),
+                            description="开启后，提速需要确认。\n仅在两种升降速模式间切换。")
+    self.sync = toggle("sync", "原车巡航同步", "需要车辆总线和匹配的 Panda 固件。停车开启，下一行程生效。可能上调原车设定速度。")
+    self.ceiling = BigButton("提速上限", description="点击以 5 km/h 递增，130 后回到 30。\n只限制提速。")
+    self.ceiling.set_click_callback(lambda: self.save("maximum", 30 if self.cfg["maximum"] >= 130 else self.cfg["maximum"]+5))
+    self.info = {k: BigButton(title) for k, title in (("limit", "当前限速"), ("source", "限速来源"), ("car", "原车 CAN"),
+                                                    ("map", "地图限速"), ("data", "数据状态"), ("p4", "P4 对照"), ("wheel", "滚轮反馈"),
+                                                    ("sync", "同步条件"), ("margin", "预告距离"))}
+    self._scroller.add_widgets([
+      toggle("enabled", "限速辅助", "全控下实际改变巡航目标，默认关闭。"),
+      self.target, self.action, self.confirm, self.resume,
+      choice("mode", "控制模式", road.MODES, "仅显示、仅降速、自动升降或确认提速。"),
+      choice("source", "限速来源", road.SOURCES, "比较原车 CAN 与 C4 地图。\nP4 只作对照。"),
+      self.verify, self.ceiling,
+      toggle("ahead", "前方提前减速", "原车或地图优先时，计算前方降速距离。"),
+      toggle("manual", "手动调速优先", "调速后暂停调速，可点恢复。\n支持原车滚轮时，1.5 秒内反向滚动并收到双向反馈也可恢复。"),
+      toggle("protect", "限速异常保护", "两来源冲突时禁止提速。\n过期数据始终剔除。"),
+      self.sync, *self.info.values(),
+    ])
+    for key in ("manual", "protect"):
+      self.switches[key].set_enabled(False)
+    self.refresh()
+
+  def refresh(self):
+    for key, button in self.switches.items():
+      button.set_checked(self.cfg[key])
+    for key, (button, labels) in self.choices.items():
+      button.set_value(labels[self.cfg[key]])
+    self.verify.set_enabled(self.cfg["mode"] >= 2)
+    self.verify.set_checked(self.cfg["mode"] == 3)
+    self.ceiling.set_value(f'{self.cfg["maximum"]} km/h')
+    self.next_refresh = 0.
+
+  def save(self, key, value):
+    try:
+      road.write(road.CONFIG, {**self.cfg, key: value})
+    except OSError:
+      self.action.set_value("保存失败")
+    self.cfg = road.config()
+    self.refresh()
+
+  def accept(self):
+    if self.token:
+      try:
+        road.write(road.CONFIRM, {"ns": time.monotonic_ns(), "token": self.token})
+      except OSError:
+        self.action.set_value("确认失败")
+
+  def show_event(self):
+    super().show_event()
+    self.cfg = road.config()
+    self.refresh()
+
+  def _update_state(self):
+    super()._update_state()
+    if time.monotonic() < self.next_refresh:
+      return
+    self.next_refresh = time.monotonic() + .3
+    data = road.status(time.monotonic_ns())
+    if data.get("cfg") != self.cfg or not self.cfg["enabled"]:
+      data = {}
+    state = data.get("state")
+    self.token = data.get("token")
+    proposed = data.get("proposed")
+    self.confirm.set_value(f"{proposed} km/h" if state == "waiting" and type(proposed) is int else "")
+    self.confirm.set_enabled(state == "waiting" and bool(self.token))
+    self.resume.set_enabled(state == "manual" and bool(self.token))
+    self.action.set_value(road.STATES.get(state, "等待数据" if self.cfg["enabled"] else "已关闭"))
+    for key in ("target", "car", "map", "limit"):
+      button = self.target if key == "target" else self.info[key]
+      value = data.get(key)
+      button.set_value(f"{value} km/h" if type(value) is int else "--")
+    self.info["source"].set_value(road.ORIGINS.get(data.get("source"), "--"))
+    self.info["data"].set_value("来源冲突" if data.get("conflict") else "有效" if data.get("limit") else "无有效限速")
+    sync_status = "关闭" if not self.cfg["sync"] else "本次已配置" if data.get("sync_ready") else "等待重启或缺少车辆总线"
+    if data.get("sync_fault") and self.cfg["mode"] != 0:
+      sync_status = "反馈异常·本次仅降速"
+    self.info["sync"].set_value(sync_status)
+    margin = data.get("initial_margin_m")
+    self.info["margin"].set_value(("预计不足" if margin < 0 else "预计充足") if type(margin) in (float, int) else "--")
+    if data.get("wheel_status"):
+      labels = {"matched": "方向一致", "opposite": "方向相反", "resume": "已恢复调速",
+                "wheel": "等待反馈", "unconfirmed": "未确认"}
+      self.info["wheel"].set_value(labels.get(data["wheel_status"], "--"))
+    else:
+      self.info["wheel"].set_value("--")
+    match = data["p4"].get("comparison") if isinstance(data.get("p4"), dict) else None
+    self.info["p4"].set_value({"agree": "一致", "disagree": "不一致", "unknown": "待核对"}.get(match, "无数据·不影响限速"))
