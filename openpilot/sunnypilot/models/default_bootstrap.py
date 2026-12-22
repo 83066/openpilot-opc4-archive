@@ -92,6 +92,9 @@ def carry_over_picks(params, source_bundles: dict[str, list["custom.ModelManager
       max((b for b in bundles if b.ref and b.internalName == pick["internalName"]), key=lambda b: b.index, default=None)
     if match is None:
       cloudlog.warning(f"Model pick {pick} is not in the {source} catalog, leaving the default")
+      if len(bundles) >= 2 and pick.get("ref"):
+        from openpilot.sunnypilot.system.opc4_model_choices import mark_catalog_missing
+        mark_catalog_missing(source, pick["ref"])
       del pending[source]
       changed = True
     elif match.ref not in _carry_over_queued and params.get("ModelManager_DownloadRef") is None:

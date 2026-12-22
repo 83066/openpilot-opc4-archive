@@ -183,3 +183,20 @@ class TestOpc4ModelChoices(unittest.TestCase):
     self.assertTrue(choices.is_default_choice("chestnut", self.path))
     self.assertIsNone(params.get(choices.CARRY_OVER_KEY))
     self.assertIsNone(params.get(choices.DOWNLOAD_REF_KEY))
+
+  def test_retired_model_stops_looping_after_two_catalog_misses(self):
+    model_root = self.path.parent / "models"
+    model_root.mkdir()
+    (model_root / "old.pkl").write_bytes(b"ok")
+    bundle = {"ref": "retired-ref", "models": [{"artifact": {"fileName": "old.pkl"}}]}
+    params = FakeParams({QCOM: bundle})
+    choices.record_manual_choice(params, "qcom", self.path, model_root=model_root)
+    # 1st miss (e.g. flaky/incomplete mirror): keep saved bundle intact.
+    self.assertFalse(choices.mark_catalog_missing("qcom", "retired-ref", self.path))
+    self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "retired-ref")
+    # 2nd miss (truly retired): stop restoring on subsequent boots.
+    self.assertTrue(choices.mark_catalog_missing("qcom", "retired-ref", self.path))
+    self.assertIsNone(choices.saved_bundle("qcom", self.path))
+    params.remove(QCOM)
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=model_root), [])
+    self.assertIsNone(params.get(QCOM))

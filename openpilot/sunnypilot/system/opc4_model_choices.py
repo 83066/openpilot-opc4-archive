@@ -271,6 +271,30 @@ def forget_file(file_name: str, path: Path = CHOICES_PATH) -> list[str]:
   return removed
 
 
+def mark_catalog_missing(source: str, ref: str, path: Path = CHOICES_PATH, threshold: int = 2) -> bool:
+  """Record a catalog miss for a saved pick. Retires it only after repeated misses so a single
+  incomplete mirror response never wipes a user's model, while truly retired models stop looping."""
+  if source not in ACTIVE_BUNDLE_KEYS or not ref:
+    return False
+  retired = False
+  try:
+    with _locked(path):
+      data = _read(path)
+      saved = data.get(source)
+      if (isinstance(saved, dict) and saved.get("mode") == "bundle"
+          and isinstance(saved.get("bundle"), dict) and saved["bundle"].get("ref") == ref):
+        misses = int(saved.get("catalog_misses", 0)) + 1
+        saved["catalog_misses"] = misses
+        if misses >= threshold:
+          saved["retired"] = True
+          retired = True
+        data[source] = saved
+        _write(path, data)
+  except OSError:
+    pass
+  return retired
+
+
 def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | Path | None = None) -> list[str]:
   """Refill empty slots from this device's last pick if its files are runnable; otherwise queue CarryOver."""
   root = model_root or _default_model_root()
@@ -283,7 +307,7 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
     if params.get(key) is not None:
       continue
     saved = data.get(source)
-    if not isinstance(saved, dict) or saved.get("mode") != "bundle":
+    if not isinstance(saved, dict) or saved.get("mode") != "bundle" or saved.get("retired") is True:
       continue
     bundle = saved.get("bundle")
     if not isinstance(bundle, dict) or not bundle.get("ref"):
@@ -310,7 +334,7 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
 
 def saved_bundle(source: str, path: Path = CHOICES_PATH) -> dict | None:
   saved = _read(path).get(source)
-  if isinstance(saved, dict) and saved.get("mode") == "bundle" and isinstance(saved.get("bundle"), dict):
+  if isinstance(saved, dict) and saved.get("mode") == "bundle" and not saved.get("retired") and isinstance(saved.get("bundle"), dict):
     return saved["bundle"]
   return None
 
