@@ -78,7 +78,7 @@ class TestFallback(OpenpilotTestCase):
           if loads_only[self.ref] is None:
             raise RuntimeError("does not run")
           return loads_only[self.ref]
-        return {"plan": np.zeros(3)}
+        return {"plan": np.zeros((1, 33, 15), dtype=np.float32)}
 
     monkeypatch.setattr(modeld_module, "ModelState", Model)
     monkeypatch.setattr(modeld_module, "get_active_bundle", lambda params=None, *, chestnut=None: bundles["active"])
@@ -100,7 +100,11 @@ class TestFallback(OpenpilotTestCase):
 
   def test_a_small_model_that_loads_but_does_not_run_gives_way_too(self, monkeypatch):
     for output in (None, {}, {"meta": np.zeros(3)}, {"plan": None}, {"plan": np.array([])},
-                   {"plan": np.array([1, 2], dtype=np.int32)}, {"plan": np.array([0., np.nan])}, {"plan": np.array([np.inf])}):
+                   {"plan": np.zeros(1, dtype=np.float32)}, {"plan": np.zeros((1, 1, 15), dtype=np.float32)},
+                   {"plan": np.zeros((1, 33, 4), dtype=np.float32)},
+                   {"plan": np.zeros((1, 33, 15), dtype=np.int32)},
+                   {"plan": np.full((1, 33, 15), np.nan, dtype=np.float32)},
+                   {"plan": np.full((1, 33, 15), np.inf, dtype=np.float32)}):
       used, tried, _ = self._small_load(monkeypatch, loads_only={"active": output})
       assert (used, tried) == ("one", ["active", "one"]), output
 

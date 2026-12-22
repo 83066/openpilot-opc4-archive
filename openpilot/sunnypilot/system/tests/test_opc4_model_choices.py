@@ -429,6 +429,11 @@ class TestOpc4ModelChoices(unittest.TestCase):
     choices.record_run("qcom", "good_a", True, self.path)
     self._pick(params, "qcom", self._bundle("broken_b"))
     choices.record_run("qcom", "broken_b", False, self.path)
+    # Even when the active slot still holds broken_b (not cleared), restore switches to good_a
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["qcom"])
+    self.assertEqual(params.get(QCOM)["ref"], "good_a")
+    self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "broken_b")
+    # And when the active slot was cleared, it still restores good_a
     params.remove(QCOM)
     self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["qcom"])
     self.assertEqual(params.get(QCOM)["ref"], "good_a")

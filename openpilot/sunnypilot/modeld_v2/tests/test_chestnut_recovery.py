@@ -97,6 +97,13 @@ class TestProbe(unittest.TestCase):
   def test_non_finite_output_fails(self):
     self.assertFalse(self.probe(FakeModel([GOOD, NAN])))
 
+  def test_incomplete_or_bad_shape_output_fails(self):
+    for bad in (None, {}, {"meta": np.zeros(3, dtype=np.float32)}, {"plan": None},
+                {"plan": np.array([], dtype=np.float32)}, {"plan": np.zeros(1, dtype=np.float32)},
+                {"plan": np.zeros((1, 33, 4), dtype=np.float32)}):
+      with self.subTest(bad=bad):
+        self.assertFalse(self.probe(FakeModel([bad])))
+
   def test_gpu_error_raises_to_the_caller(self):
     with self.assertRaises(RuntimeError):
       self.probe(FakeModel([RuntimeError("AMD failed with -1 [USB output bulk IN transferred=8192/74240]")]))

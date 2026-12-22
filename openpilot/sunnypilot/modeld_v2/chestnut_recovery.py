@@ -33,15 +33,55 @@ def all_finite(outputs) -> bool:
   return True
 
 
+def _is_float_array(arr, *, min_ndim: int = 1) -> bool:
+  return (isinstance(arr, np.ndarray) and arr.ndim >= min_ndim and arr.size > 0
+          and np.issubdtype(arr.dtype, np.floating))
+
+
+def validate_outputs(outputs, model=None) -> bool:
+  """Unified output integrity check shared by startup warmup, backup verification, and GPU recovery probe."""
+  if not all_finite(outputs):
+    return False
+  plan = outputs.get('plan')
+  # get_action_from_model indexes plan[0][:, Plan.VELOCITY][:, 0] and plan[0][:, Plan.ACCELERATION][:, 0]
+  # (Plan width is 15 across all supported model generations: pos/vel/acc/euler/orient_rate).
+  if not _is_float_array(plan, min_ndim=3) or plan.ndim != 3:
+    return False
+  if plan.shape[0] < 1 or plan.shape[1] < 2 or plan.shape[2] < 15:
+    return False
+  constants = getattr(model, "constants", None)
+  t_idxs = getattr(constants, "T_IDXS", None)
+  if t_idxs is not None and plan.shape[1] < len(t_idxs):
+    return False
+  if 'action' in outputs:
+    action = outputs['action']
+    if not _is_float_array(action, min_ndim=2) or action.shape[0] < 1 or action.shape[1] < 2:
+      return False
+  if 'planplus' in outputs:
+    planplus = outputs['planplus']
+    if not _is_float_array(planplus, min_ndim=3) or planplus.shape != plan.shape:
+      return False
+  if 'desired_curvature' in outputs:
+    dc = outputs['desired_curvature']
+    if not _is_float_array(dc, min_ndim=2) or dc.shape[0] < 1 or dc.shape[1] < 1:
+      return False
+  for key in ('lane_lines', 'road_edges'):
+    if key in outputs:
+      arr = outputs[key]
+      if not _is_float_array(arr, min_ndim=2) or arr.shape[0] < 1:
+        return False
+  return True
+
+
 def probe(model, clear_error: Callable[[], None], clock: Callable[[], float]) -> bool:
-  """Run the big model on dummy inputs a few times; healthy only if every run is clean, finite and quick.
+  """Run the big model on dummy inputs a few times; healthy only if every run is clean, complete, finite and quick.
   Leaves the model's recurrent buffers reset, as after its first warmup."""
   clear_error()
   for _ in range(PROBE_RUNS):
     st = clock()
     frames, transforms, inputs = model.adapter.get_dummy_inputs()
     outputs = model.run(frames, transforms, inputs)  # raises on a GPU error or (supercombo) a non-finite output
-    if not all_finite(outputs) or clock() - st > PROBE_MAX_S:
+    if not validate_outputs(outputs, model) or clock() - st > PROBE_MAX_S:
       return False
   model.adapter.reset_warmup_buffers()
   model.prev_desire[:] = 0

@@ -273,22 +273,13 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
-def validate_outputs(outputs) -> bool:
-  """Check that a model run returned a usable dict with a non-empty floating-point 'plan' and all finite arrays."""
-  if not chestnut_recovery.all_finite(outputs):
-    return False
-  plan = outputs.get('plan')
-  if not isinstance(plan, np.ndarray) or plan.ndim < 1 or plan.size == 0 or plan.shape[0] < 1:
-    return False
-  if not np.issubdtype(plan.dtype, np.floating):
-    return False
-  return True
+validate_outputs = chestnut_recovery.validate_outputs
 
 
 def verify_runs(model: ModelState, label: str = "small") -> None:
   """A model can load and still fail its first run (memory, graph, executor), which must not wait for the road."""
   outputs = model.warmup()  # ~1.3 s, which the first frame would take otherwise
-  if not validate_outputs(outputs):
+  if not validate_outputs(outputs, model):
     raise RuntimeError(f"the {label} model's test run gave no usable output")
 
 

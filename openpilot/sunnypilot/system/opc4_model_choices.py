@@ -461,7 +461,14 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
     if held is not None:
       # asked for the big one too: its files are hashed here once if they changed, and not in the manager's loop
       intact = isinstance(held, dict) and _bundle_files_ready(held, root)
-      if intact or source == "chestnut":
+      if source == "chestnut":
+        continue
+      if intact:
+        if _has_failed_run(lg, source, held):
+          fallback = next(iter(_runnable_fallbacks(lg, source, root, exclude_ref=held.get("ref"))), None)
+          if fallback is not None:
+            params.put(key, fallback, block=True)
+            restored.append(source)
         continue
     saved = data.get(source)
     saved = saved if isinstance(saved, dict) else {}
