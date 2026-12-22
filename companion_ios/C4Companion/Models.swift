@@ -158,11 +158,14 @@ struct C4ModelsResponse: Codable, Equatable {
   let qcom: [C4ModelEntry]
   let activeChestnut: String?
   let activeQcom: String?
+  let managerReady: Bool?
+  let hint: String?
 
   enum CodingKeys: String, CodingKey {
-    case chestnut, qcom
+    case chestnut, qcom, hint
     case activeChestnut = "active_chestnut"
     case activeQcom = "active_qcom"
+    case managerReady = "manager_ready"
   }
 }
 

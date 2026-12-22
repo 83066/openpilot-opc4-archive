@@ -165,7 +165,7 @@ async function loadStatus(){
     document.getElementById('connPill').textContent = '已连接';
     document.getElementById('connPill').className = 'pill ok';
     const ds = document.getElementById('driveState');
-    ds.textContent = s.is_offroad ? '停车待机' : '驾驶中';
+    ds.textContent = s.in_park_awake ? 'P 挡停车' : (s.is_offroad ? '停车待机' : '驾驶中');
     ds.className = 'pill ' + (s.is_offroad ? '' : 'ok');
     document.getElementById('mTemp').textContent = `${s.cpu_temp_c ?? '--'}° / ${s.gpu_temp_c ?? '--'}°`;
     document.getElementById('mMem').textContent = `${s.mem_used_pct}% / ${s.disk_free_gb}G`;
@@ -262,13 +262,19 @@ async function loadModels(){
   });
 }
 
+function parseErr(e){
+  const raw = String(e && e.message ? e.message : e);
+  try{ const obj = JSON.parse(raw); if(obj && obj.error) return String(obj.error); }catch(_){}
+  return raw;
+}
+
 async function selectModel(source, ref){
   try{
     await api('/api/models/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source, ref})});
     toast('已切换模型');
     loadStatus();
   }catch(e){
-    toast(String(e.message||e).replace(/^\{|"|\}$/g,''));
+    toast(parseErr(e));
     loadModels();
   }
 }

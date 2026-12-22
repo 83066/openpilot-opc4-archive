@@ -7,6 +7,8 @@ author's current default.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -41,39 +43,92 @@ def _write(path: Path, data: dict) -> None:
       temp.unlink(missing_ok=True)
 
 
+@contextmanager
+def _locked(path: Path):
+  path.parent.mkdir(parents=True, exist_ok=True)
+  lock_path = path.with_name(f".{path.name}.lock")
+  fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    yield
+  finally:
+    try:
+      fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+      os.close(fd)
+
+
 def _bundle_entry(raw) -> dict | None:
   if isinstance(raw, dict) and raw.get("ref"):
     return {"mode": "bundle", "bundle": raw}
   return None
 
 
+def _bundle_filenames(bundle: dict) -> set[str]:
+  names: set[str] = set()
+  for model in bundle.get("models") or ():
+    if not isinstance(model, dict):
+      continue
+    artifact = model.get("artifact")
+    if isinstance(artifact, dict) and isinstance(artifact.get("fileName"), str) and artifact["fileName"]:
+      names.add(artifact["fileName"])
+    elif isinstance(model.get("file_name"), str) and model["file_name"]:
+      names.add(model["file_name"])
+  return names
+
+
 def snapshot_model_choices(params, path: Path = CHOICES_PATH) -> dict:
   """Record whatever is currently selected. Empty slots keep the previous record."""
-  data = _read(path)
-  changed = False
-  for source, key in ACTIVE_BUNDLE_KEYS.items():
-    entry = _bundle_entry(params.get(key))
-    if entry is not None and data.get(source) != entry:
-      data[source] = entry
-      changed = True
-  if changed:
-    try:
-      _write(path, data)
-    except OSError:
-      pass
-  return data
+  try:
+    with _locked(path):
+      data = _read(path)
+      changed = False
+      for source, key in ACTIVE_BUNDLE_KEYS.items():
+        entry = _bundle_entry(params.get(key))
+        if entry is not None and data.get(source) != entry:
+          data[source] = entry
+          changed = True
+      if changed:
+        _write(path, data)
+      return data
+  except OSError:
+    return _read(path)
 
 
 def remember_default(source: str, path: Path = CHOICES_PATH) -> None:
   if source not in ACTIVE_BUNDLE_KEYS:
     raise ValueError("invalid model source")
-  data = _read(path)
-  if data.get(source) != _DEFAULT:
-    data[source] = dict(_DEFAULT)
-    try:
-      _write(path, data)
-    except OSError:
-      pass
+  try:
+    with _locked(path):
+      data = _read(path)
+      if data.get(source) != _DEFAULT:
+        data[source] = dict(_DEFAULT)
+        _write(path, data)
+  except OSError:
+    pass
+
+
+def forget_file(file_name: str, path: Path = CHOICES_PATH) -> list[str]:
+  """Drop any saved bundle referencing a deleted artifact so reboot will not restore a missing file."""
+  if not file_name:
+    return []
+  removed: list[str] = []
+  try:
+    with _locked(path):
+      data = _read(path)
+      changed = False
+      for source in list(ACTIVE_BUNDLE_KEYS):
+        saved = data.get(source)
+        if isinstance(saved, dict) and saved.get("mode") == "bundle" and isinstance(saved.get("bundle"), dict):
+          if file_name in _bundle_filenames(saved["bundle"]):
+            data.pop(source, None)
+            removed.append(source)
+            changed = True
+      if changed:
+        _write(path, data)
+  except OSError:
+    pass
+  return removed
 
 
 def restore_model_choices(params, path: Path = CHOICES_PATH) -> list[str]:
@@ -98,3 +153,8 @@ def saved_bundle(source: str, path: Path = CHOICES_PATH) -> dict | None:
   if isinstance(saved, dict) and saved.get("mode") == "bundle" and isinstance(saved.get("bundle"), dict):
     return saved["bundle"]
   return None
+
+
+def is_default_choice(source: str, path: Path = CHOICES_PATH) -> bool:
+  saved = _read(path).get(source)
+  return isinstance(saved, dict) and saved.get("mode") == "default"

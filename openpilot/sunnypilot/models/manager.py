@@ -28,7 +28,7 @@ from openpilot.sunnypilot.models.mirrors import candidate_download_urls, get_via
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, _bundle_is_valid_locally, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF
-from openpilot.sunnypilot.system.opc4_model_choices import saved_bundle, snapshot_model_choices
+from openpilot.sunnypilot.system.opc4_model_choices import is_default_choice, saved_bundle, snapshot_model_choices
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
 DOWNLOAD_TIMEOUT = (30, 30)
@@ -538,11 +538,16 @@ class ModelManagerSP:
         carry_over_picks(self.params, self.source_models, cleared)
         self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
         pending = self.params.get("ModelManager_CarryOver") or {}
-        if not (("qcom" in pending or (saved_bundle("qcom") and not self.source_models["qcom"]))
-                and get_selected_bundle(self.params, "qcom") is None):
+        qcom_protected = (
+          "qcom" in pending
+          or (saved_bundle("qcom") is not None and not self.source_models["qcom"])
+          or is_default_choice("qcom")
+        )
+        if not (qcom_protected and get_selected_bundle(self.params, "qcom") is None):
           maybe_apply_default_model(self.params, self.source_models["qcom"])
 
-        if self.chestnut_present and get_selected_bundle(self.params, "chestnut") is not None and get_selected_bundle(self.params, "qcom") is None:
+        if (self.chestnut_present and get_selected_bundle(self.params, "chestnut") is not None
+            and get_selected_bundle(self.params, "qcom") is None and not qcom_protected):
           if self.params.get("ModelManager_DownloadRef") is None:
             from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
             self.params.put("ModelManager_DownloadRef", DEFAULT_MODEL_REF)

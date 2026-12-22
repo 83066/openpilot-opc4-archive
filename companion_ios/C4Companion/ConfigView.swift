@@ -119,15 +119,22 @@ struct ConfigView: View {
           .foregroundStyle(Theme.textPrimary)
 
         if let m = store.models {
+          let canManage = m.managerReady ?? true
           let bigs = m.chestnut.filter { $0.downloaded }
           let smalls = m.qcom.filter { $0.downloaded }
+
+          if let hint = m.hint, !hint.isEmpty, !canManage {
+            Text(hint)
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(Theme.amber)
+          }
 
           VStack(alignment: .leading, spacing: 8) {
             Text("Chestnut GPU 大模型")
               .font(.system(size: 12, weight: .semibold))
               .foregroundStyle(Theme.textSecondary)
             ForEach(bigs) { item in
-              modelRow(item: item, active: item.ref == m.activeChestnut, source: "chestnut")
+              modelRow(item: item, active: item.ref == m.activeChestnut, source: "chestnut", canManage: canManage)
             }
           }
 
@@ -138,7 +145,7 @@ struct ConfigView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.textSecondary)
               ForEach(smalls) { item in
-                modelRow(item: item, active: item.ref == m.activeQcom, source: "qcom")
+                modelRow(item: item, active: item.ref == m.activeQcom, source: "qcom", canManage: canManage)
               }
             }
           }
@@ -154,10 +161,10 @@ struct ConfigView: View {
     }
   }
 
-  private func modelRow(item: C4ModelEntry, active: Bool, source: String) -> some View {
+  private func modelRow(item: C4ModelEntry, active: Bool, source: String, canManage: Bool = true) -> some View {
     HStack(spacing: 10) {
       Button {
-        if !active {
+        if !active && canManage {
           Task { await store.selectModel(source: source, ref: item.ref, name: item.displayName) }
         }
       } label: {
@@ -178,8 +185,10 @@ struct ConfigView: View {
         }
       }
       .buttonStyle(.plain)
+      .disabled(!canManage && !active)
+      .opacity(canManage || active ? 1.0 : 0.55)
 
-      if !active, item.fileName != nil {
+      if !active, canManage, item.fileName != nil {
         Button {
           store.hapticLight()
           modelToDelete = (source, item)

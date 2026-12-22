@@ -234,6 +234,95 @@ class CompanionTest(unittest.TestCase):
     self.assertEqual(d.counts["disconnect"], 1)
     self.assertEqual(len(json.loads(next(self.root.glob("gpu-*.json")).read_text())["samples"]), 3)
 
+  def test_select_model_validates_all_artifacts_and_refreshes_runner(self):
+    from types import SimpleNamespace
+    s = self.s
+    model_dir = self.root / "models"
+    model_dir.mkdir()
+    (model_dir / "a.pkl").write_bytes(b"ok")
+    target = SimpleNamespace(
+      ref="big-a",
+      displayName="Big A",
+      models=[
+        SimpleNamespace(artifact=SimpleNamespace(fileName="a.pkl")),
+        SimpleNamespace(artifact=SimpleNamespace(fileName="b.pkl")),
+      ],
+      to_dict=lambda: {"ref": "big-a"},
+    )
+    params = Mock()
+    params.get.side_effect = lambda k: {"bundles": []} if "ModelsCache" in k else None
+    params.get_bool.return_value = True
+    s.CompanionHandler.params = params
+    with patch.object(s, "ACTIVE_BUNDLE_KEYS", {"chestnut": "ModelManager_ActiveBundleChestnut", "qcom": "ModelManager_ActiveBundle"}), \
+         patch.object(s.Paths, "model_root", return_value=str(model_dir)), \
+         patch.object(s.ModelParser, "parse_models", return_value=[target]), \
+         patch.object(s, "_bundle_is_valid_locally", return_value=True), \
+         patch.object(s, "snapshot_model_choices") as snap, \
+         patch.object(s, "get_active_model_runner") as refresh:
+      # Missing second artifact -> queues download instead of switching to broken bundle.
+      res = s._select_model(params, "chestnut", "big-a")
+      self.assertFalse(res["switched"])
+      self.assertTrue(res["downloading"])
+      snap.assert_not_called()
+      refresh.assert_not_called()
+
+      # Both artifacts present & valid -> switches and refreshes runner cache.
+      (model_dir / "b.pkl").write_bytes(b"ok")
+      res2 = s._select_model(params, "chestnut", "big-a")
+      self.assertTrue(res2["switched"])
+      snap.assert_called_once_with(params)
+      refresh.assert_called_once_with(params, force_check=True)
+
+  def test_delete_model_protects_secondary_cross_source_and_downloading(self):
+    from types import SimpleNamespace
+    s = self.s
+    model_dir = self.root / "models"
+    model_dir.mkdir()
+    for name in ("big_main.pkl", "big_aux.pkl", "small_dl.onnx", "unused.pkl"):
+      (model_dir / name).write_bytes(b"1234")
+    big_active = SimpleNamespace(models=[
+      SimpleNamespace(artifact=SimpleNamespace(fileName="big_main.pkl")),
+      SimpleNamespace(artifact=SimpleNamespace(fileName="big_aux.pkl")),
+    ])
+    params = Mock()
+    params.get_bool.return_value = True
+    params.get.side_effect = lambda k: (
+      "dl-ref" if k == "ModelManager_DownloadRef" else
+      {"bundles": [{"ref": "dl-ref", "models": [{"artifact": {"file_name": "small_dl.onnx"}}]}]}
+      if k == "ModelManager_ModelsCache" else None
+    )
+    s.CompanionHandler.params = params
+    with patch.object(s.Paths, "model_root", return_value=str(model_dir)), \
+         patch.object(s, "get_selected_bundle", side_effect=lambda _p, src: big_active if src == "chestnut" else None), \
+         patch.object(s, "forget_file") as forget:
+      for protected in ("big_aux.pkl", "big_main.pkl", "small_dl.onnx"):
+        with self.assertRaises(ValueError):
+          s._delete_model(params, "qcom", protected)
+      res = s._delete_model(params, "chestnut", "unused.pkl")
+      self.assertTrue(res["ok"])
+      self.assertFalse((model_dir / "unused.pkl").exists())
+      forget.assert_called_once_with("unused.pkl")
+
+  def test_manager_ready_and_in_park_awake_consistency(self):
+    s = self.s
+    now = s._now()
+    s._IGNITION = (now, True)
+    s._STATE = (now, True)
+    s._CAR_PARKED = (now, True)
+    s.CompanionHandler.params.get_bool.return_value = True
+    # Even if IsOffroad param lags True, started=True must report manager_ready=False and in_park_awake=True.
+    self.assertFalse(s._offroad_models_ready())
+    code, resp = self.request("status", cookie=False)
+    self.assertEqual(code, 200)
+    body = json.loads(resp.split(b"\r\n\r\n", 1)[1])
+    self.assertTrue(body["is_offroad"])
+    self.assertFalse(body["models_ready"])
+    self.assertTrue(body["in_park_awake"])
+    code_m, resp_m = self.request("models", cookie=False)
+    self.assertEqual(code_m, 200)
+    body_m = json.loads(resp_m.split(b"\r\n\r\n", 1)[1])
+    self.assertFalse(body_m["manager_ready"])
+
 
 if __name__ == "__main__":
   unittest.main()

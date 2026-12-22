@@ -75,3 +75,22 @@ class TestOpc4ModelChoices(unittest.TestCase):
     params = FakeParams()
     self.assertEqual(choices.restore_model_choices(params, self.path), [])
     self.assertIsNone(params.get(CHESTNUT))
+
+  def test_is_default_choice_and_forget_file(self):
+    params = FakeParams({
+      CHESTNUT: {
+        "ref": "big-user",
+        "models": [{"artifact": {"fileName": "big_user.pkl"}}, {"artifact": {"fileName": "big_meta.pkl"}}],
+      },
+      QCOM: {
+        "ref": "small-user",
+        "models": [{"artifact": {"fileName": "small_user.onnx"}}],
+      },
+    })
+    choices.snapshot_model_choices(params, self.path)
+    self.assertFalse(choices.is_default_choice("qcom", self.path))
+    choices.remember_default("qcom", self.path)
+    self.assertTrue(choices.is_default_choice("qcom", self.path))
+    self.assertEqual(choices.forget_file("big_meta.pkl", self.path), ["chestnut"])
+    self.assertIsNone(choices.saved_bundle("chestnut", self.path))
+    self.assertTrue(choices.is_default_choice("qcom", self.path))

@@ -43,8 +43,8 @@ from openpilot.sunnypilot.c4_companion.access import Access, byte_range, parked
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
 from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux_hevc_to_mp4
 from openpilot.sunnypilot.models.fetcher import ModelParser
-from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle
-from openpilot.sunnypilot.system.opc4_model_choices import snapshot_model_choices
+from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_is_valid_locally, get_active_model_runner, get_selected_bundle
+from openpilot.sunnypilot.system.opc4_model_choices import forget_file, snapshot_model_choices
 
 PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
 REALDATA_DIR = Path(os.environ.get("C4_REALDATA_DIR", "/data/media/0/realdata"))
@@ -104,18 +104,22 @@ def _require_parked():
     raise PermissionError("parking required")
 
 
-def _require_offroad_models():
+def _offroad_models_ready() -> bool:
   # models_manager only runs offroad. Tesla P-gear can unlock companion while
   # C4 is still started, so model download/switch/delete must wait for ignition off.
   ts, started = _STATE
-  if started is not False or not (0 <= _now() - ts < 2.) or not CompanionHandler.params.get_bool("IsOffroad"):
+  return started is False and 0 <= _now() - ts < 2. and bool(CompanionHandler.params.get_bool("IsOffroad"))
+
+
+def _require_offroad_models():
+  if not _offroad_models_ready():
     raise ValueError("请熄火后再管理模型")
 
 
 def _telemetry_loop() -> None:
   global _STATE, _USB, _IGNITION, _CAR_PARKED
   try:
-    sm = messaging.SubMaster(["deviceState", "pandaStates", "peripheralState", "drivingModelData", "carState"])
+    sm = messaging.SubMaster(["deviceState", "pandaStates", "peripheralState", "drivingModelData", "carState"], poll="deviceState")
   except Exception:
     cloudlog.exception("companion telemetry unavailable")
     return
@@ -396,7 +400,7 @@ def _list_models(params: Params) -> dict:
 
   big_b = get_selected_bundle(params, "chestnut")
   small_b = get_selected_bundle(params, "qcom")
-  manager_ready = params.get_bool("IsOffroad")
+  manager_ready = _offroad_models_ready()
   return {
     "chestnut": _extract("ModelManager_ModelsCache_Chestnut"),
     "qcom": _extract("ModelManager_ModelsCache"),
@@ -405,6 +409,47 @@ def _list_models(params: Params) -> dict:
     "manager_ready": manager_ready,
     "hint": None if manager_ready else "请熄火后再切换、下载或删除模型",
   }
+
+
+def _bundle_all_files_valid(bundle) -> bool:
+  models = getattr(bundle, "models", None) or []
+  if not models:
+    return False
+  model_root = Paths.model_root()
+  if not all(m.artifact.fileName and os.path.isfile(os.path.join(model_root, m.artifact.fileName)) for m in models):
+    return False
+  try:
+    res = _bundle_is_valid_locally(bundle)
+    if isinstance(res, bool):
+      return res
+  except Exception:
+    pass
+  return True
+
+
+def _protected_model_files(params: Params) -> set[str]:
+  protected: set[str] = set()
+  for src in ("chestnut", "qcom"):
+    bundle = get_selected_bundle(params, src)
+    if bundle and getattr(bundle, "models", None):
+      for m in bundle.models:
+        fn = getattr(getattr(m, "artifact", None), "fileName", "")
+        if fn:
+          protected.add(fn)
+  dl_ref = params.get("ModelManager_DownloadRef")
+  if isinstance(dl_ref, bytes):
+    dl_ref = dl_ref.decode(errors="ignore")
+  if isinstance(dl_ref, str) and dl_ref:
+    for cache_key in ("ModelManager_ModelsCache_Chestnut", "ModelManager_ModelsCache"):
+      raw = params.get(cache_key)
+      if isinstance(raw, dict):
+        for b in raw.get("bundles") or []:
+          if b.get("ref") == dl_ref:
+            for m in b.get("models") or []:
+              fn = (m.get("artifact") or {}).get("file_name", "")
+              if fn:
+                protected.add(fn)
+  return protected
 
 
 def _select_model(params: Params, source: str, ref: str) -> dict:
@@ -419,10 +464,13 @@ def _select_model(params: Params, source: str, ref: str) -> dict:
   target = next((b for b in parsed if b.ref == ref), None)
   if target is None:
     raise ValueError("model ref not found")
-  fn = target.models[0].artifact.fileName if target.models else ""
-  if fn and os.path.isfile(os.path.join(Paths.model_root(), fn)):
+  if _bundle_all_files_valid(target):
     params.put(ACTIVE_BUNDLE_KEYS[source], target.to_dict(), block=True)
     snapshot_model_choices(params)
+    try:
+      get_active_model_runner(params, force_check=True)
+    except Exception:
+      pass
     return {"ok": True, "switched": True, "display_name": target.displayName}
   params.put("ModelManager_DownloadRef", ref, block=True)
   return {"ok": True, "switched": False, "downloading": True, "display_name": target.displayName}
@@ -432,10 +480,8 @@ def _delete_model(params: Params, source: str, file_name: str) -> dict:
   _require_offroad_models()
   if source not in ("chestnut", "qcom") or not file_name or "/" in file_name or ".." in file_name:
     raise ValueError("invalid model file")
-  active_b = get_selected_bundle(params, source)
-  active_fn = active_b.models[0].artifact.fileName if active_b and active_b.models else ""
-  if file_name == active_fn:
-    raise ValueError("不能删除当前正在使用的模型")
+  if file_name in _protected_model_files(params):
+    raise ValueError("不能删除当前正在使用或下载中的模型")
   model_root = Paths.model_root()
   target = os.path.join(model_root, file_name)
   if not os.path.isfile(target):
@@ -446,6 +492,7 @@ def _delete_model(params: Params, source: str, file_name: str) -> dict:
   if os.path.isfile(cache_file):
     freed += os.path.getsize(cache_file)
     os.unlink(cache_file)
+  forget_file(file_name)
   return {"ok": True, "freed_mb": round(freed / (1024 * 1024), 1)}
 
 
@@ -797,9 +844,6 @@ class CompanionHandler(BaseHTTPRequestHandler):
   def _write(self, path, body):
     if path == "/api/drive_sync" and isinstance(body.get("enabled"), bool):
       ACCESS.save(ACCESS.devices, body["enabled"])
-    elif path == "/api/unpair":
-      ACCESS.cancel()
-      ACCESS.save([], False)
     elif path == "/api/config":
       return _apply_config(body)
     elif path == "/api/models/select":
@@ -823,7 +867,8 @@ def _snapshot(path, query):
   ts, started = _STATE
   if not off and not (ACCESS.sync and started is True and 0 <= _now() - ts < 2):
     raise PermissionError("parking required")
-  base = {"is_offroad": off, "drive_sync": ACCESS.sync}
+  models_ready = _offroad_models_ready()
+  base = {"is_offroad": off, "models_ready": models_ready, "in_park_awake": off and not models_ready, "drive_sync": ACCESS.sync}
   if query.get("fields") == ["access"]:
     return base
   if time.monotonic() >= _DEMAND:
