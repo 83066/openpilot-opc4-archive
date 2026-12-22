@@ -6,7 +6,7 @@ from opendbc.car.structs import car
 from openpilot.cereal import custom
 from openpilot.common.params import Params
 from openpilot.common.hardware import PC, COMMA_HARDWARE
-from openpilot.system.hardware.road_speed_control import shadow_enabled
+from openpilot.system.hardware.road_speed_control import TeslaLogRoute, shadow_enabled
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
 from openpilot.common.hardware.hw import Paths
 
@@ -32,8 +32,10 @@ def logging(started: bool, params: Params, CP: car.CarParams) -> bool:
   run = (not CP.notCar) or not params.get_bool("DisableLogging")
   return started and run
 
+tesla_log_route = TeslaLogRoute()
+
 def light_review_logging(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return started and CP.brand == "tesla" and not params.get_bool("DisableLogging")
+  return tesla_log_route(started, params, CP) and not params.get_bool("DisableLogging")
 
 def speed_shadow_logging(started: bool, params: Params, CP: car.CarParams) -> bool:
   return light_review_logging(started, params, CP) and shadow_enabled()
@@ -169,8 +171,7 @@ procs = [
   PythonProcess("radard", "openpilot.selfdrive.controls.radard", only_onroad),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
   PythonProcess("speed_shadow", "openpilot.system.hardware.road_speed_shadow", speed_shadow_logging, enabled=COMMA_HARDWARE),
-  PythonProcess("speed_log", "openpilot.system.hardware.road_speed_control",
-                lambda started, params, CP: started and CP.brand == "tesla", enabled=COMMA_HARDWARE),
+  PythonProcess("speed_log", "openpilot.system.hardware.road_speed_control", tesla_log_route, enabled=COMMA_HARDWARE),
   PythonProcess("light_shadow", "openpilot.system.hardware.tesla_light_shadow", light_review_logging, enabled=COMMA_HARDWARE),
   PythonProcess("p4_ch_logger", "openpilot.system.hardware.p4_ch_logger", p4_ch_logging, enabled=COMMA_HARDWARE),
   PythonProcess("c4_ap_link", "openpilot.system.hardware.c4_ap_link", always_run, enabled=COMMA_HARDWARE),

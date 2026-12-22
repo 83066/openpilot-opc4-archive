@@ -21,6 +21,36 @@ STATES = {"off": "已关闭", "display": "仅显示", "idle": "等待巡航", "m
           "hold": "维持目标", "ahead": "提前减速", "blocked": "禁止提速"}
 
 
+class TeslaLogRoute:
+  """Select only the diagnostic processes, never control or CAN publishers."""
+
+  def __init__(self):
+    self.tesla = None
+
+  def __call__(self, started, params, CP):
+    if not started:
+      self.tesla = None
+      return False
+    # manager clears CarParams on every onroad transition. card writes it
+    # synchronously before the first carState. The next bus copy may be 50 s away.
+    # CP from SubMaster can still describe the previous route.
+    if self.tesla is None:
+      from opendbc.car.structs import CarParams
+      from capnp import KjException
+
+      try:
+        raw = params.get("CarParams")
+        if not raw:
+          return False
+        with CarParams.from_bytes(raw) as current:
+          if not current.brand:
+            return False
+          self.tesla = current.brand == "tesla" and not current.notCar
+      except (OSError, KjException, ValueError, TypeError, RuntimeError):
+        return False
+    return self.tesla
+
+
 def shadow_enabled():
   # The previous opt-in marker is no longer required. Only an explicit opt-out persists.
   try:

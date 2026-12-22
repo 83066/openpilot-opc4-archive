@@ -144,6 +144,25 @@ class TestRoadShadow(unittest.TestCase):
       panel.refresh()
       panel.status.set_value.assert_called_with("未收到记录状态")
 
+  def test_route_before_second_carparams_message(self):
+    from opendbc.car.structs import CarParams
+
+    gate = shadow.road.TeslaLogRoute()
+    stale = NS(brand="tesla")
+    params = Mock()
+    for raw in (None, b"bad", CarParams.new_message().to_bytes()):
+      params.get.return_value = raw
+      self.assertFalse(gate(True, params, stale))
+    params.get.return_value = CarParams.new_message(brand="tesla").to_bytes()
+    params.get.reset_mock()
+    for _ in range(100):
+      self.assertTrue(gate(True, params, NS(brand="")))
+    params.get.assert_called_once_with("CarParams")
+    for brand, not_car in (("toyota", False), ("tesla", True)):
+      self.assertFalse(gate(False, params, stale))
+      params.get.return_value = CarParams.new_message(brand=brand, notCar=not_car).to_bytes()
+      self.assertFalse(gate(True, params, stale))
+
   def test_default_on_and_persistent_opt_out(self):
     self.assertTrue(shadow.road.shadow_enabled())
     shadow.road.set_shadow_enabled(False)
