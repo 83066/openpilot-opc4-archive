@@ -21,6 +21,8 @@ from openpilot.sunnypilot.models.model_files import file_matches
 CHOICES_PATH = Path("/data/opc4_model_choices.json")
 SCHEMA_VERSION = 2
 SAME_CATALOG_MISS_S = 24 * 3600  # the same incomplete list read again is no new evidence that a model is gone
+MAX_FAILED_STARTS = 2  # in a row, with nothing better on disk, before a small model is set aside
+FAILED_RETRY_S = 24 * 3600  # then it gets one more try; picking it again gives it one at once
 _MISS_KEYS = ("missing", "catalog_misses", "miss_catalog", "miss_at", "retired")
 ACTIVE_BUNDLE_KEYS = {
   "qcom": "ModelManager_ActiveBundle",
@@ -169,25 +171,43 @@ def _set_last_good(lg: dict, source: str, entry: dict) -> None:
     previous = lg.get(PREVIOUS_KEY)
     previous = previous if isinstance(previous, dict) else {}
     if old["bundle"].get("ref") == entry["bundle"]["ref"]:
-      if "ran" in old and _bundle_files(old["bundle"]) == _bundle_files(entry["bundle"]):
-        entry = {**entry, "ran": old["ran"]}
+      # a failure is not kept: picking the model again is how the user asks for another try
+      if old.get("ran") is True and _bundle_files(old["bundle"]) == _bundle_files(entry["bundle"]):
+        entry = {**entry, "ran": True}
     elif old.get("ran") is not False or source not in previous:  # one that failed to run is no backup
       lg[PREVIOUS_KEY] = {**previous, source: old}
   lg[source] = entry
 
 
-def _has_failed_run(lg: dict, source: str, bundle: dict) -> bool:
-  """True when this exact bundle (same ref and artifact hashes) was already recorded as ran=False."""
+def _failed_run(lg: dict, source: str, bundle: dict) -> dict | None:
+  """The record of this exact bundle (same ref and artifact hashes) when its last run failed."""
   ref = bundle.get("ref")
   if not ref:
-    return False
+    return None
   files = _bundle_files(bundle)
   previous = lg.get(PREVIOUS_KEY)
   for entry in (lg.get(source), previous.get(source) if isinstance(previous, dict) else None):
     if (isinstance(entry, dict) and entry.get("ran") is False and isinstance(entry.get("bundle"), dict)
         and entry["bundle"].get("ref") == ref and _bundle_files(entry["bundle"]) == files):
-      return True
-  return False
+      return entry
+  return None
+
+
+def _is_set_aside(lg: dict, source: str, bundle: dict) -> bool:
+  entry = _failed_run(lg, source, bundle)
+  # a clock that went back says nothing about the time since: still too early
+  return entry is not None and entry.get("fails", 1) >= MAX_FAILED_STARTS and time.time() - entry.get("failed_at", 0) < FAILED_RETRY_S
+
+
+def is_set_aside(source: str, bundle: dict, path: Path = CHOICES_PATH) -> bool:
+  """This model failed to run several starts in a row and is not to be started or fetched again yet."""
+  return _is_set_aside(_read(last_good_path(path)), source, bundle)
+
+
+def failed_pick(source: str, path: Path = CHOICES_PATH) -> dict | None:
+  """The user's saved pick, when its last test run failed: another model stands in, or none could."""
+  pick = saved_bundle(source, path)
+  return pick if pick is not None and _failed_run(_read(last_good_path(path)), source, pick) is not None else None
 
 
 def _runnable_fallbacks(lg: dict, source: str, root: str | Path, exclude_ref: str | None = None) -> list[dict]:
@@ -206,13 +226,15 @@ def runnable_fallbacks(source: str, path: Path = CHOICES_PATH, model_root: str |
 
 
 def record_run(source: str, ref: str, ok: bool, path: Path = CHOICES_PATH) -> None:
-  """Whether modeld could load and run the model: only a run proves one a dependable backup."""
+  """Whether modeld could load and run the model: only a run proves one a dependable backup.
+  Failures are counted, a run that works clears them."""
   lg_path = last_good_path(path)
 
   def outdated(lg: dict) -> list[dict]:
     previous = lg.get(PREVIOUS_KEY)
     return [e for e in (lg.get(source), previous.get(source) if isinstance(previous, dict) else None)
-            if isinstance(e, dict) and isinstance(e.get("bundle"), dict) and e["bundle"].get("ref") == ref and e.get("ran") is not ok]
+            if isinstance(e, dict) and isinstance(e.get("bundle"), dict) and e["bundle"].get("ref") == ref
+            and (e.get("ran") is not True or not ok)]
 
   if not outdated(_read(lg_path)):  # every start of modeld but the first: no lock, no write
     return
@@ -221,6 +243,12 @@ def record_run(source: str, ref: str, ok: bool, path: Path = CHOICES_PATH) -> No
       lg = _read(lg_path)
       for entry in outdated(lg):
         entry["ran"] = ok
+        if ok:
+          entry.pop("fails", None)
+          entry.pop("failed_at", None)
+        else:
+          entry["fails"] = int(entry.get("fails", 0)) + 1
+          entry["failed_at"] = round(time.time(), 1)
       _write(lg_path, lg)
   except OSError:
     pass
@@ -464,11 +492,15 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
       if source == "chestnut":
         continue
       if intact:
-        if _has_failed_run(lg, source, held):
+        if _failed_run(lg, source, held) is not None:
           fallback = next(iter(_runnable_fallbacks(lg, source, root, exclude_ref=held.get("ref"))), None)
           if fallback is not None:
             params.put(key, fallback, block=True)
             restored.append(source)
+          elif _is_set_aside(lg, source, held):
+            # empty, the slot runs the built-in Default, or with a big model gets another one (_ensure_backup_small_model)
+            params.remove(key)
+            carry_changed |= carry_over.pop(source, None) is not None
         continue
     saved = data.get(source)
     saved = saved if isinstance(saved, dict) else {}
@@ -476,13 +508,16 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
     if not isinstance(pick, dict) or not pick.get("ref"):
       pick = None
     if pick is not None and _bundle_files_ready(pick, root):
-      if source == "qcom" and _has_failed_run(lg, source, pick):
+      if source == "qcom" and _failed_run(lg, source, pick) is not None:
         # Keep the user's desired pick in opc4_model_choices.json, but prefer a verified backup over
         # repeatedly booting onto a model whose exact files already failed runtime verification.
         fallback = next(iter(_runnable_fallbacks(lg, source, root, exclude_ref=pick["ref"])), None)
         if fallback is not None:
           params.put(key, fallback, block=True)
           restored.append(source)
+          continue
+        if _is_set_aside(lg, source, pick):
+          carry_changed |= carry_over.pop(source, None) is not None
           continue
       params.put(key, pick, block=True)
       restored.append(source)
@@ -511,7 +546,10 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
       carry_over[source] = pending
       carry_changed = True
   if carry_changed:
-    params.put(CARRY_OVER_KEY, carry_over, block=True)
+    if carry_over:
+      params.put(CARRY_OVER_KEY, carry_over, block=True)
+    else:
+      params.remove(CARRY_OVER_KEY)
   return restored
 
 

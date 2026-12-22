@@ -1,6 +1,7 @@
 import hashlib
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -438,3 +439,45 @@ class TestOpc4ModelChoices(unittest.TestCase):
     self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["qcom"])
     self.assertEqual(params.get(QCOM)["ref"], "good_a")
     self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "broken_b")
+
+  def test_a_failing_model_without_a_backup_is_set_aside(self):
+    root = self.path.parent / "models"
+    params = FakeParams()
+    restore = lambda: (choices.restore_model_choices(params, self.path, model_root=root), (params.get(QCOM) or {}).get("ref"))[1]
+    self._pick(params, "qcom", self._bundle("only"))
+    choices.record_run("qcom", "only", False, self.path)
+    self.assertEqual(restore(), "only", "one failure can be a passing one")
+    self.assertEqual(choices.failed_pick("qcom", self.path)["ref"], "only")
+    params.put(choices.CARRY_OVER_KEY, {"qcom": {"ref": "only"}})
+    choices.record_run("qcom", "only", False, self.path)
+    for _ in range(3):  # and stays out at the next starts, with nothing queued to bring it back
+      self.assertIsNone(restore())
+      self.assertIsNone(params.get(choices.CARRY_OVER_KEY))
+    self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "only", "the user's pick is kept")
+    # another build under the same name is another model
+    self.assertTrue(choices.is_set_aside("qcom", self._bundle("only"), self.path))
+    self.assertFalse(choices.is_set_aside("qcom", self._bundle("only") | {"models": [{"artifact": {"fileName": "new.pkl"}}]}, self.path))
+    now = time.time()
+    with mock.patch.object(choices.time, "time", return_value=now - 1e6):
+      self.assertIsNone(restore(), "a clock that went back is no time passed")
+    with mock.patch.object(choices.time, "time", return_value=now + choices.FAILED_RETRY_S + 5):
+      self.assertEqual(restore(), "only", "one more try a day later")
+      choices.record_run("qcom", "only", False, self.path)
+      self.assertIsNone(restore(), "which failed")
+    choices.record_run("qcom", "only", True, self.path)
+    self.assertEqual(restore(), "only")
+    choices.record_run("qcom", "only", False, self.path)
+    self.assertEqual(restore(), "only", "a run that worked starts the count again")
+
+  def test_picking_a_failed_model_again_gives_it_another_try(self):
+    root = self.path.parent / "models"
+    params = FakeParams()
+    self._pick(params, "qcom", self._bundle("only"))
+    for _ in range(2):
+      choices.record_run("qcom", "only", False, self.path)
+    choices.restore_model_choices(params, self.path, model_root=root)
+    self.assertIsNone(params.get(QCOM))
+    self._pick(params, "qcom", self._bundle("only"))
+    choices.restore_model_choices(params, self.path, model_root=root)
+    self.assertEqual(params.get(QCOM)["ref"], "only")
+    self.assertIsNone(choices.failed_pick("qcom", self.path))

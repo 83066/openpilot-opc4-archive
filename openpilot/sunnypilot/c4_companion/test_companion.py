@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import time
@@ -366,17 +367,42 @@ class CompanionTest(unittest.TestCase):
       values["ModelManager_CarryOver"] = {"qcom": {"ref": "mine", "fallback": "slot"}}
       self.assertEqual(states()[0]["slot"], "fallback")
       s._STATE = (s._now(), True)
+      self.assertEqual(states()[0]["slot"], "fallback", "no model messages: nothing drives")
+      s._TELEM_CACHE["exec_ts"] = s._now()
+      self.addCleanup(s._TELEM_CACHE.pop, "exec_ts", None)
       self.assertEqual(states()[0]["slot"], "active")
       params.get_bool.side_effect = lambda k: k == "ChestnutActive"
       self.assertEqual(states()[0]["slot"], "fallback", "the big model is driving")
       # when modeld falls back to an earlier verified model 'ok', 'ok' must show as active and 'slot' not
       runtime_file = self.root / "opc4_active_model.json"
-      runtime_file.write_text(json.dumps({"source": "qcom", "ref": "ok", "display_name": "OK",
-                                          "fallback": True, "fallback_reason": "small_verify_failed", "ts": time.time()}))
+      live = {"source": "qcom", "ref": "ok", "display_name": "OK", "fallback": True, "fallback_reason": "small_verify_failed",
+              "ts": time.time(), "mono": time.monotonic(), "pid": os.getpid()}
+      runtime_file.write_text(json.dumps(live))
       with patch.object(s, "ACTIVE_MODEL_STATE_PATH", runtime_file):
         st, _ = states()
         self.assertEqual(st["ok"], "active")
         self.assertEqual(st["slot"], "fallback")
+        # what a dead or replaced modeld, or one from before this format, left behind says nothing
+        for stale in ({"mono": time.monotonic() - 10}, {"mono": time.monotonic() + 60}, {"mono": None}, {"pid": 2 ** 22 + 1}, {"pid": None}):
+          runtime_file.write_text(json.dumps({**live, "source": "chestnut", **stale}))
+          self.assertIsNone(s._read_running_model(True), stale)
+        s._TELEM_CACHE["exec_ts"] = s._now() - 10
+        params.get_bool.side_effect = lambda k: False
+        self.assertNotIn("active", states()[0].values())
+
+  def test_the_list_says_when_the_small_pick_failed(self):
+    s = self.s
+    params = Mock()
+    params.get.return_value = None
+    params.get_bool.return_value = False
+    for ready, failed, words in ((True, None, ()), (False, None, ("熄火",)), (True, {"ref": "a", "displayName": "Alpha"}, ("Alpha", "重新选择")),
+                                 (False, {"ref": "a"}, ("熄火", "小模型 a "))):
+      with patch.object(s, "_offroad_models_ready", return_value=ready), patch.object(s, "get_selected_bundle", return_value=None), \
+           patch.object(s, "failed_pick", return_value=failed):
+        hint = s._list_models(params)["hint"]
+      self.assertEqual(hint is None, not words)
+      for word in words:
+        self.assertIn(word, hint)
 
   def test_the_file_check_stops_when_the_car_starts(self):
     s = self.s

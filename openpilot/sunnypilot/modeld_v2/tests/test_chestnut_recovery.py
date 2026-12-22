@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from openpilot.sunnypilot.modeld_v2 import chestnut_recovery as cr
+from openpilot.sunnypilot.modeld_v2.tests.outputs import model_outputs
 
 
 class FakeModel:
@@ -25,8 +26,8 @@ class FakeModel:
     return out
 
 
-GOOD = {"plan": np.zeros((1, 33, 15), dtype=np.float32)}
-NAN = {"plan": np.full((1, 33, 15), np.nan, dtype=np.float32)}
+GOOD = model_outputs()
+NAN = {**GOOD, "plan": np.full((1, 33, 15), np.nan, dtype=np.float32)}
 
 
 class TestRecovery(unittest.TestCase):
@@ -54,6 +55,19 @@ class TestRecovery(unittest.TestCase):
 
   def test_first_retry_within_a_second(self):
     self.assertLessEqual(cr.BACKOFF_S[0], 1.0)
+
+  def test_failing_again_right_after_a_recovery_waits_longer(self):
+    rec, sleeps, _ = self.make([True] * 4)
+    big = object()
+    for _ in range(3):
+      rec.failed(big)
+      rec.run(big)
+      self.assertIs(rec.take_ready(), big)
+    self.assertEqual(sleeps, list(cr.BACKOFF_S[:3]))
+    rec._recovered_at -= cr.RELAPSE_S  # it held: the next failure is a new one
+    rec.failed(big)
+    rec.run(big)
+    self.assertEqual(sleeps[-1], cr.BACKOFF_S[0])
 
   def test_gives_up_after_the_cap(self):
     rec, sleeps, logs = self.make([False] * cr.MAX_ATTEMPTS)

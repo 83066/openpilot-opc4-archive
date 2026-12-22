@@ -17,6 +17,7 @@ from openpilot.sunnypilot.modeld_v2.constants import Meta
 from openpilot.sunnypilot.modeld_v2.meta_20hz import Meta20hz
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants, meta_constants_of
 from openpilot.sunnypilot.modeld_v2.tests import helpers as tests_helpers
+from openpilot.sunnypilot.modeld_v2.tests.outputs import model_outputs
 from openpilot.sunnypilot.modeld_v2.tests.helpers import DummyModel, DummyBundle, CAM_W, CAM_H
 from openpilot.sunnypilot.models.split_model_constants import SplitModelConstants
 
@@ -78,7 +79,7 @@ class TestFallback(OpenpilotTestCase):
           if loads_only[self.ref] is None:
             raise RuntimeError("does not run")
           return loads_only[self.ref]
-        return {"plan": np.zeros((1, 33, 15), dtype=np.float32)}
+        return model_outputs()
 
     monkeypatch.setattr(modeld_module, "ModelState", Model)
     monkeypatch.setattr(modeld_module, "get_active_bundle", lambda params=None, *, chestnut=None: bundles["active"])
@@ -100,6 +101,7 @@ class TestFallback(OpenpilotTestCase):
 
   def test_a_small_model_that_loads_but_does_not_run_gives_way_too(self, monkeypatch):
     for output in (None, {}, {"meta": np.zeros(3)}, {"plan": None}, {"plan": np.array([])},
+                   {"plan": np.zeros((1, 33, 15), dtype=np.float32)},
                    {"plan": np.zeros(1, dtype=np.float32)}, {"plan": np.zeros((1, 1, 15), dtype=np.float32)},
                    {"plan": np.zeros((1, 33, 4), dtype=np.float32)},
                    {"plan": np.zeros((1, 33, 15), dtype=np.int32)},

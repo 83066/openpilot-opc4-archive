@@ -30,8 +30,8 @@ from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, _bundle_art
                                                   get_active_bundle, get_selected_bundle, resolve_bundle_by_ref, validate_active_bundles, verify_file)
 from openpilot.sunnypilot.models.model_files import file_matches
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF, DEFAULT_MODEL_REF
-from openpilot.sunnypilot.system.opc4_model_choices import (get_choice_seq, is_default_choice, kept_files, record_manual_choice, runnable_fallbacks,
-                                                             saved_bundle, snapshot_model_choices)
+from openpilot.sunnypilot.system.opc4_model_choices import (get_choice_seq, is_default_choice, is_set_aside, kept_files, record_manual_choice,
+                                                             runnable_fallbacks, saved_bundle, snapshot_model_choices)
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
 DOWNLOAD_TIMEOUT = (30, 30)
@@ -532,7 +532,8 @@ class ModelManagerSP:
     if get_selected_bundle(self.params, "chestnut") is None or get_selected_bundle(self.params, "qcom") is not None:
       return
     small_models = self.source_models.get("qcom") or []
-    runnable = [b for b in small_models if b.runner == custom.ModelManagerSP.Runner.tinygrad and _bundle_artifacts(b)]  # by modeld_v2
+    runnable = [b for b in small_models if b.runner == custom.ModelManagerSP.Runner.tinygrad and _bundle_artifacts(b)  # by modeld_v2
+                and not is_set_aside("qcom", b.to_dict())]
     defaults = [b for b in (next((b for b in runnable if b.ref == DEFAULT_MODEL_REF), None), find_default_bundle(runnable)) if b is not None]
     # last, any other small model still on disk: the ones most like the pick first, then the newest
     like = _parse_active_bundle(saved_bundle("qcom")) or next(iter(defaults), None)
@@ -647,7 +648,7 @@ class ModelManagerSP:
       seeded = False
       for source, key in ACTIVE_BUNDLE_KEYS.items():
         if self.params.get(key) is None and source not in pending:
-          if (bundle := saved_bundle(source)) is not None:
+          if (bundle := saved_bundle(source)) is not None and not is_set_aside(source, bundle):
             pending[source] = {"ref": bundle.get("ref", ""), "internalName": bundle.get("internalName", "")}
             seeded = True
       if seeded:

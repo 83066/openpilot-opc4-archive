@@ -59,6 +59,7 @@ from openpilot.sunnypilot.models.helpers import _parse_active_bundle, get_active
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.modeld_v2 import chestnut_recovery
+from openpilot.sunnypilot.modeld_v2.chestnut_recovery import BadModelOutput
 from openpilot.sunnypilot.system.opc4_model_choices import record_run, runnable_fallbacks
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
@@ -273,39 +274,75 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
-validate_outputs = chestnut_recovery.validate_outputs
-
-
 def verify_runs(model: ModelState, label: str = "small") -> None:
   """A model can load and still fail its first run (memory, graph, executor), which must not wait for the road."""
   outputs = model.warmup()  # ~1.3 s, which the first frame would take otherwise
-  if not validate_outputs(outputs, model):
-    raise RuntimeError(f"the {label} model's test run gave no usable output")
+  if (problem := chestnut_recovery.output_problem(outputs)) is not None:
+    raise BadModelOutput(f"the {label} model's test run gave no usable output: {problem}")
 
 
-def _publish_running_model(model: ModelState | None, *, fallback_reason: str | None = None,
-                           small_backup_ready: bool | None = None,
-                           path: Path = ACTIVE_MODEL_STATE_PATH) -> None:
-  """Write the model actually driving right now to /dev/shm so Companion/IPA never misreports a fallback."""
-  try:
-    if model is None:
-      path.unlink(missing_ok=True)
-      return
-    source = "chestnut" if getattr(model, "chestnut", False) else "qcom"
-    payload = {
-      "source": source,
+class RunningModel:
+  """Tells the companion apps which model is driving. Rewritten every second as long as model messages go out, so
+  a reader can tell a live state from the one a dead modeld left behind."""
+  BEAT_S = 1.0
+
+  def __init__(self, path: Path = ACTIVE_MODEL_STATE_PATH):
+    self._path = path
+    self._state: dict | None = None
+    self._written = 0.0
+
+  def set(self, model: ModelState, *, fallback_reason: str | None = None, small_backup_ready: bool | None = None) -> None:
+    self._state = {
+      "source": "chestnut" if getattr(model, "chestnut", False) else "qcom",
       "ref": getattr(model, "model_ref", None) or None,
       "display_name": getattr(model, "display_name", None) or None,
       "fallback": bool(getattr(model, "is_fallback", False) or fallback_reason is not None),
       "fallback_reason": fallback_reason,
       "small_backup_ready": small_backup_ready,
-      "ts": round(time.time(), 2),
+      "pid": os.getpid(),
     }
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    tmp.replace(path)
-  except OSError:
-    pass
+    self._write()
+
+  def beat(self) -> None:
+    """Call after the model messages were sent."""
+    if self._state is not None and time.monotonic() - self._written >= self.BEAT_S:
+      self._write()
+
+  def _write(self) -> None:
+    self._written = time.monotonic()
+    payload = {**self._state, "mono": round(self._written, 2), "ts": round(time.time(), 2)}
+    try:
+      tmp = self._path.with_name(f".{self._path.name}.tmp")
+      tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+      tmp.replace(self._path)
+    except OSError:
+      pass
+
+  def clear(self) -> None:
+    self._state = None
+    try:
+      self._path.unlink(missing_ok=True)
+    except OSError:
+      pass
+
+
+def messages_from_output(model_output: dict[str, np.ndarray], get_action: Callable[[dict[str, np.ndarray]], log.ModelDataV2.Action],
+                         publish_state: PublishState, main_id: int, extra_id: int, frame_id: int, frame_drop_ratio: float,
+                         timestamp_eof: int, execution_time: float, calib_seen: bool, dropped_frames: int, meta_layout) -> tuple:
+  """All that is read from a model's output, in one place, so that the caller can catch a bad one before anything
+  of it is published. Returns the action and the modelV2, drivingModelData and cameraOdometry messages."""
+  if (problem := chestnut_recovery.output_problem(model_output)) is not None:
+    raise BadModelOutput(f"unusable model output: {problem}")
+  action = get_action(model_output)
+  if not (np.isfinite(action.desiredAcceleration) and np.isfinite(action.desiredCurvature)):
+    raise BadModelOutput("unusable model output: action not finite")
+  modelv2_send = messaging.new_message('modelV2')
+  drivingdata_send = messaging.new_message('drivingModelData')
+  posenet_send = messaging.new_message('cameraOdometry')
+  fill_model_msg(drivingdata_send, modelv2_send, model_output, action, publish_state, main_id, extra_id, frame_id,
+                 frame_drop_ratio, timestamp_eof, execution_time, calib_seen, meta_layout)
+  fill_pose_msg(posenet_send, model_output, main_id, dropped_frames, timestamp_eof, calib_seen)
+  return action, modelv2_send, drivingdata_send, posenet_send
 
 
 def load_small_model(cam_w: int, cam_h: int, *, big_in_charge: bool = False) -> ModelState | None:
@@ -447,7 +484,8 @@ def main(demo=False):
   model = jetlink_adapter.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
   params.put_bool("ChestnutLoading", False)
   assert model is not None
-  _publish_running_model(
+  running_model = RunningModel()
+  running_model.set(
     model,
     fallback_reason=("small_verify_failed" if not getattr(model, "chestnut", False) and getattr(model, "is_fallback", False) else None),
     small_backup_ready=small_model is not None,
@@ -509,6 +547,7 @@ def main(demo=False):
       Device[big.DEV].error_state.host.view(fmt='q')[0] = 0
     return chestnut_recovery.probe(big, clear_error, time.perf_counter)
   recovery = chestnut_recovery.ChestnutRecovery(probe_big, log=cloudlog.warning)
+  bad_frames = 0  # in a row, with no other model to switch to
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -549,7 +588,7 @@ def main(demo=False):
       if chestnut_state is not None:
         chestnut_state.big = True
       run_count = 0
-      _publish_running_model(model, fallback_reason=None, small_backup_ready=small_model is not None)
+      running_model.set(model, small_backup_ready=small_model is not None)
       cloudlog.warning(f"chestnut recovered, back on the big model (recovery {recovery.recoveries})")
 
     sm.update(0)
@@ -613,44 +652,53 @@ def main(demo=False):
       send_chestnut = (chestnut_state is not None and
                        run_count % round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None)
-    except Exception:
+      model_execution_time = time.perf_counter() - mt1
+      if jetlink_adapter.handed_over(model):
+        run_count, frame_drop_ratio = 0, 0.
+      messages = None
+      if model_output is not None:
+        if not sm['carControl'].latActive:
+          prev_action.desiredCurvature = sm['controlsState'].curvature
+
+        def get_action(output):
+          action = model.get_action_from_model(output, prev_action, lat_action_t, long_action_t, v_ego,
+                                               settings.blendful_callback(output, v_ego, desire, DH.lane_change_state))
+          settings.smooth_curvature(action, prev_action, big_lat_smooth)
+          return action
+        messages = messages_from_output(model_output, get_action, publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
+                                        frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen,
+                                        vipc_dropped_frames, meta_constants_of(model, meta_constants))
+      bad_frames = 0
+    except Exception as e:
+      messages = None
+      if isinstance(e, BadModelOutput) and (not model.chestnut or small_model is None):
+        # nothing to switch to: publish nothing, which selfdrived reports as a missing model, and keep trying.
+        # Exiting would end the drive's model for good, and with it a big model on its way back
+        if bad_frames % model.constants.MODEL_FREQ == 0:
+          cloudlog.error(f"model frame dropped ({bad_frames + 1} in a row): {e}")
+        bad_frames += 1
+        last_vipc_frame_id = meta_main.frame_id
+        continue
       if not model.chestnut:
         raise
       cloudlog.exception("big model failed, fall back to small")
       params.put_bool("ChestnutActive", False)
       if small_model is None:
-        _publish_running_model(None)
+        running_model.clear()
         cloudlog.error("big model failed and no verified small backup is available")
         raise
       recovery.failed(model)  # re-tested in the background; back on the big model as soon as it is healthy
       model = small_model
       if chestnut_state is not None:
         chestnut_state.big = False
-      _publish_running_model(model, fallback_reason="chestnut_failed", small_backup_ready=True)
+      running_model.set(model, fallback_reason="chestnut_failed", small_backup_ready=True)
       run_count = 0
-      model_output = None
-    mt2 = time.perf_counter()
-    model_execution_time = mt2 - mt1
-    if jetlink_adapter.handed_over(model):
-      run_count, frame_drop_ratio = 0, 0.
 
-    if model_output is not None:
-      modelv2_send = messaging.new_message('modelV2')
-      drivingdata_send = messaging.new_message('drivingModelData')
-      posenet_send = messaging.new_message('cameraOdometry')
+    if messages is not None:
+      prev_action, modelv2_send, drivingdata_send, posenet_send = messages
       mdv2sp_send = messaging.new_message('modelDataV2SP')
       mdv2sp_send.modelDataV2SP.zoompilot.acceleratorState = jetlink_adapter.state(model)
 
-      if not sm['carControl'].latActive:
-        prev_action.desiredCurvature = sm['controlsState'].curvature
-      action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
-                                           settings.blendful_callback(model_output, v_ego, desire, DH.lane_change_state))
-      settings.smooth_curvature(action, prev_action, big_lat_smooth)
-      prev_action = action
-      fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
-                     publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
-                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen,
-                     meta_constants_of(model, meta_constants))
       modelv2_send.modelV2.big = model.chestnut
       # as stock modeld's fill_driving_model_data: the qlog's only model message
       drivingdata_send.drivingModelData.big = model.chestnut
@@ -669,11 +717,11 @@ def main(demo=False):
       drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 
-      fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, live_calib_seen)
       pm.send('modelV2', modelv2_send)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
       pm.send('modelDataV2SP', mdv2sp_send)
+      running_model.beat()
     last_vipc_frame_id = meta_main.frame_id
 
 
@@ -690,4 +738,4 @@ if __name__ == "__main__":
     cloudlog.exception("modeld exception")
     raise
   finally:
-    _publish_running_model(None)
+    RunningModel().clear()

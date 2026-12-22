@@ -123,7 +123,7 @@ struct ConfigView: View {
           let bigs = m.chestnut.filter { $0.isListed || $0.ref == m.activeChestnut }
           let smalls = m.qcom.filter { $0.isListed || $0.ref == m.activeQcom }
 
-          if let hint = m.hint, !hint.isEmpty, !canManage {
+          if let hint = m.hint, !hint.isEmpty {
             Text(hint)
               .font(.system(size: 12, weight: .medium))
               .foregroundStyle(Theme.amber)

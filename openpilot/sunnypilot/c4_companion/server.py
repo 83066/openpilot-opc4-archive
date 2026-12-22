@@ -45,12 +45,13 @@ from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux
 from openpilot.sunnypilot.models.fetcher import ModelParser
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_artifacts, get_active_model_runner, get_selected_bundle
 from openpilot.sunnypilot.models.model_files import file_matches, known_match
-from openpilot.sunnypilot.system.opc4_model_choices import forget_file, record_manual_choice, snapshot_model_choices
+from openpilot.sunnypilot.system.opc4_model_choices import failed_pick, forget_file, record_manual_choice, snapshot_model_choices
 
 PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
 REALDATA_DIR = Path(os.environ.get("C4_REALDATA_DIR", "/data/media/0/realdata"))
 MP4_CACHE_DIR = Path("/data/tmp/c4_companion_mp4")
 ACTIVE_MODEL_STATE_PATH = Path("/dev/shm/opc4_active_model.json")
+ACTIVE_MODEL_MAX_AGE_S = 4.  # modeld rewrites it every second while it publishes model messages
 MP4_CACHE_MAX_FILES = 3
 UI_HTML_PATH = Path(__file__).with_name("ui.html")
 _LOCAL_TZ = datetime.timezone(datetime.timedelta(hours=8))
@@ -397,7 +398,8 @@ def _verify_files(files: list[tuple[str, str]]) -> None:
 
 
 def _read_running_model(started: bool) -> dict | None:
-  """Read the actual driving model published by modeld_v2 (accurate even during backup fallback)."""
+  """The model driving now, as modeld_v2 publishes it (accurate even during backup fallback). None once modeld
+  stopped sending model messages, or was replaced: the file can outlive it."""
   if not started:
     return None
   try:
@@ -409,7 +411,27 @@ def _read_running_model(started: bool) -> dict | None:
   src, ref = data.get("source"), data.get("ref")
   if src not in ("chestnut", "qcom") or not isinstance(ref, str) or not ref:
     return None
+  mono, pid = data.get("mono"), data.get("pid")
+  if not isinstance(mono, (int, float)) or not 0 <= time.monotonic() - mono <= ACTIVE_MODEL_MAX_AGE_S:
+    return None
+  if not isinstance(pid, int) or pid <= 0 or not _process_alive(pid):
+    return None
   return data
+
+
+def _process_alive(pid: int) -> bool:
+  try:
+    os.kill(pid, 0)
+  except ProcessLookupError:
+    return False
+  except OSError:  # someone else's process: alive
+    pass
+  return True
+
+
+def _model_messages_fresh() -> bool:
+  with _TELEM_LOCK:
+    return 0 <= _now() - _TELEM_CACHE.get("exec_ts", -10) < 2
 
 
 def _model_state(ref: str, files: list[tuple[str, str]], present: int, slot: dict) -> str:
@@ -441,7 +463,10 @@ def _list_models(params: Params) -> dict:
   small_b = get_selected_bundle(params, "qcom")
   started = _STATE[1] is True
   running_model = _read_running_model(started)
-  big_drives = (running_model["source"] == "chestnut") if running_model else (started and params.get_bool("ChestnutActive"))
+  # a modeld that does not say which model it runs (stock, Jetlink): the slot's, as long as model messages arrive
+  driving = running_model is not None or (started and _model_messages_fresh())
+  big_drives = (running_model["source"] == "chestnut") if running_model else (driving and params.get_bool("ChestnutActive"))
+  failed = failed_pick("qcom")
 
   def _slot(source: str, bundle, running: bool) -> dict:
     waiting = pending.get(source)
@@ -484,7 +509,7 @@ def _list_models(params: Params) -> dict:
 
   manager_ready = _offroad_models_ready()
   chestnut = _extract("ModelManager_ModelsCache_Chestnut", _slot("chestnut", big_b, big_drives))
-  qcom = _extract("ModelManager_ModelsCache", _slot("qcom", small_b, started and not big_drives))
+  qcom = _extract("ModelManager_ModelsCache", _slot("qcom", small_b, driving and not big_drives))
   if unchecked and manager_ready and _VERIFY_LOCK.acquire(blocking=False):
     threading.Thread(target=_verify_files, args=(unchecked,), daemon=True).start()
   return {
@@ -494,7 +519,9 @@ def _list_models(params: Params) -> dict:
     "active_qcom": small_b.ref if small_b else None,
     "running_model": running_model,
     "manager_ready": manager_ready,
-    "hint": None if manager_ready else "请熄火后再切换、下载或删除模型",
+    "hint": " ".join(filter(None, (
+      None if manager_ready else "请熄火后再切换、下载或删除模型",
+      f"小模型 {failed.get('displayName') or failed['ref']} 启动测试失败，已停用或改用其他模型；重新选择它可再试一次" if failed else None))) or None,
   }
 
 

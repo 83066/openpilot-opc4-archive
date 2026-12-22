@@ -1045,6 +1045,16 @@ class TestDownloadQueue(ManagerDownloadTestBase):
       self.manager._ensure_backup_small_model()
       assert ACTIVE_BUNDLE_KEYS["qcom"] not in self.store
 
+  def test_a_small_model_that_keeps_failing_is_no_backup(self):
+    self.manager.chestnut_present = True
+    self.store[ACTIVE_BUNDLE_KEYS["chestnut"]] = raw_bundle("big")
+    self._on_disk(self.manager.source_models["qcom"][2])
+    with mock.patch.object(manager_module, "runnable_fallbacks", return_value=[]), \
+         mock.patch.object(manager_module, "is_set_aside", side_effect=lambda source, b: b["ref"] == manager_module.DEFAULT_MODEL_REF):
+      self.manager._ensure_backup_small_model()
+    assert ACTIVE_BUNDLE_KEYS["qcom"] not in self.store
+    assert self.store.get(self.KEY) != manager_module.DEFAULT_MODEL_REF
+
   def test_any_other_intact_small_model_is_the_last_backup(self):
     self.manager.chestnut_present = True
     self.store[ACTIVE_BUNDLE_KEYS["chestnut"]] = raw_bundle("big")

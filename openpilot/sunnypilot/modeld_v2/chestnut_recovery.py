@@ -16,10 +16,13 @@ from collections.abc import Callable
 
 import numpy as np
 
+from openpilot.sunnypilot.modeld_v2.constants import Meta, ModelConstants
+
 BACKOFF_S = (1.0, 3.0, 10.0, 30.0, 60.0)
 MAX_ATTEMPTS = 30       # per failure; the last ones a minute apart
 PROBE_RUNS = 3
 PROBE_MAX_S = 0.25      # a healthy run is 26 ms (max 29.5 ms over 2300 runs, drive 000000d4)
+RELAPSE_S = 30.0        # failing again this soon after a recovery carries on the backoff, so the models do not swap every second
 RUN_TIMEOUT_MS = 250    # GPU wait limit once loaded: a hung GPU falls back in a quarter second, not 3 s
 
 
@@ -33,44 +36,62 @@ def all_finite(outputs) -> bool:
   return True
 
 
-def _is_float_array(arr, *, min_ndim: int = 1) -> bool:
-  return (isinstance(arr, np.ndarray) and arr.ndim >= min_ndim and arr.size > 0
-          and np.issubdtype(arr.dtype, np.floating))
+_N = ModelConstants.IDX_N
+_WITH_STDS = {  # each comes with a <name>_stds of the same shape
+  'plan': (1, _N, ModelConstants.PLAN_WIDTH),
+  'lane_lines': (1, ModelConstants.NUM_LANE_LINES, _N, ModelConstants.LANE_LINES_WIDTH),
+  'road_edges': (1, ModelConstants.NUM_ROAD_EDGES, _N, ModelConstants.ROAD_EDGES_WIDTH),
+  'lead': (1, ModelConstants.LEAD_MHP_SELECTION, ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH),
+  'pose': (1, ModelConstants.POSE_WIDTH),
+  'wide_from_device_euler': (1, ModelConstants.WIDE_FROM_DEVICE_WIDTH),
+  'road_transform': (1, ModelConstants.POSE_WIDTH),
+}
+# What get_action_from_model, fill_model_msg and fill_pose_msg read from every model, in the shape they index it.
+REQUIRED_SHAPES = _WITH_STDS | {f'{name}_stds': shape for name, shape in _WITH_STDS.items()} | {
+  'lane_lines_prob': (1, 2 * ModelConstants.NUM_LANE_LINES),
+  'lead_prob': (1, ModelConstants.LEAD_MHP_SELECTION),
+  'desire_state': (1, ModelConstants.DESIRE_PRED_WIDTH),
+  'desire_pred': (1, ModelConstants.DESIRE_PRED_LEN, ModelConstants.DESIRE_PRED_WIDTH),
+}
+# Read only where the model has them.
+OPTIONAL_SHAPES = {
+  'action': (1, ModelConstants.ACTION_WIDTH),
+  'planplus': _WITH_STDS['plan'],
+  'desired_curvature': (1, ModelConstants.DESIRED_CURV_WIDTH),
+  'sim_pose': (1, ModelConstants.POSE_WIDTH),
+}
+META_MIN_WIDTH = Meta.HARD_BRAKE_5.stop  # the fields after it are optional: a shorter meta leaves them empty
 
 
-def validate_outputs(outputs, model=None) -> bool:
-  """Unified output integrity check shared by startup warmup, backup verification, and GPU recovery probe."""
-  if not all_finite(outputs):
-    return False
-  plan = outputs.get('plan')
-  # get_action_from_model indexes plan[0][:, Plan.VELOCITY][:, 0] and plan[0][:, Plan.ACCELERATION][:, 0]
-  # (Plan width is 15 across all supported model generations: pos/vel/acc/euler/orient_rate).
-  if not _is_float_array(plan, min_ndim=3) or plan.ndim != 3:
-    return False
-  if plan.shape[0] < 1 or plan.shape[1] < 2 or plan.shape[2] < 15:
-    return False
-  constants = getattr(model, "constants", None)
-  t_idxs = getattr(constants, "T_IDXS", None)
-  if t_idxs is not None and plan.shape[1] < len(t_idxs):
-    return False
-  if 'action' in outputs:
-    action = outputs['action']
-    if not _is_float_array(action, min_ndim=2) or action.shape[0] < 1 or action.shape[1] < 2:
-      return False
-  if 'planplus' in outputs:
-    planplus = outputs['planplus']
-    if not _is_float_array(planplus, min_ndim=3) or planplus.shape != plan.shape:
-      return False
-  if 'desired_curvature' in outputs:
-    dc = outputs['desired_curvature']
-    if not _is_float_array(dc, min_ndim=2) or dc.shape[0] < 1 or dc.shape[1] < 1:
-      return False
-  for key in ('lane_lines', 'road_edges'):
-    if key in outputs:
-      arr = outputs[key]
-      if not _is_float_array(arr, min_ndim=2) or arr.shape[0] < 1:
-        return False
-  return True
+class BadModelOutput(RuntimeError):
+  """The model ran, but its output cannot be driven on or published."""
+
+
+def output_problem(outputs) -> str | None:
+  """Why this output cannot be used, or None. Cheap enough for every frame."""
+  if not isinstance(outputs, dict) or not outputs:
+    return "no output"
+  expected = REQUIRED_SHAPES | {k: v for k, v in OPTIONAL_SHAPES.items() if k in outputs}
+  if 'sim_pose' in outputs:
+    expected['sim_pose_stds'] = OPTIONAL_SHAPES['sim_pose']
+  for name in (*expected, 'meta'):
+    arr = outputs.get(name)
+    if not isinstance(arr, np.ndarray):
+      return f"{name} is missing"
+    if not np.issubdtype(arr.dtype, np.floating):
+      return f"{name} is {arr.dtype}"
+    if name == 'meta':
+      if arr.ndim != 2 or arr.shape[0] != 1 or arr.shape[1] < META_MIN_WIDTH:
+        return f"meta has shape {arr.shape}"
+    elif arr.shape != expected[name]:
+      return f"{name} has shape {arr.shape}, not {expected[name]}"
+  return None if all_finite(outputs) else "not finite"
+
+
+def validate_outputs(outputs) -> bool:
+  """The one output check: startup test runs, backup verification, GPU recovery probes and, as output_problem,
+  every frame before it is used."""
+  return output_problem(outputs) is None
 
 
 def probe(model, clear_error: Callable[[], None], clock: Callable[[], float]) -> bool:
@@ -81,7 +102,7 @@ def probe(model, clear_error: Callable[[], None], clock: Callable[[], float]) ->
     st = clock()
     frames, transforms, inputs = model.adapter.get_dummy_inputs()
     outputs = model.run(frames, transforms, inputs)  # raises on a GPU error or (supercombo) a non-finite output
-    if not validate_outputs(outputs, model) or clock() - st > PROBE_MAX_S:
+    if not validate_outputs(outputs) or clock() - st > PROBE_MAX_S:
       return False
   model.adapter.reset_warmup_buffers()
   model.prev_desire[:] = 0
@@ -108,6 +129,8 @@ class ChestnutRecovery:
     self._thread: threading.Thread | None = None
     self.attempts = 0
     self.recoveries = 0
+    self._relapses = 0
+    self._recovered_at: float | None = None
 
   @property
   def busy(self) -> bool:
@@ -120,6 +143,8 @@ class ChestnutRecovery:
     with self._lock:
       self._ready = None
     self.attempts = 0
+    relapsed = self._recovered_at is not None and time.monotonic() - self._recovered_at < RELAPSE_S
+    self._relapses = self._relapses + 1 if relapsed else 0
     if self._start_thread:
       self._thread = threading.Thread(target=self.run, args=(big_model,), name="chestnut_recovery", daemon=True)
       self._thread.start()
@@ -127,7 +152,7 @@ class ChestnutRecovery:
   def run(self, big_model) -> None:
     _background_priority()
     for i in range(MAX_ATTEMPTS):
-      self._sleep(BACKOFF_S[min(i, len(BACKOFF_S) - 1)])
+      self._sleep(BACKOFF_S[min(i + self._relapses, len(BACKOFF_S) - 1)])
       self.attempts = i + 1
       st = time.monotonic()
       try:
@@ -150,4 +175,5 @@ class ChestnutRecovery:
       big, self._ready = self._ready, None
     if big is not None:
       self.recoveries += 1
+      self._recovered_at = time.monotonic()
     return big
