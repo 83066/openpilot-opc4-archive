@@ -1,7 +1,11 @@
+import hashlib
+import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
+from openpilot.sunnypilot.models import model_files
 from openpilot.sunnypilot.system import opc4_model_choices as choices
 
 ACTIVE_BUNDLE_KEYS = {
@@ -33,6 +37,10 @@ class TestOpc4ModelChoices(unittest.TestCase):
     tmp = tempfile.TemporaryDirectory()
     self.addCleanup(tmp.cleanup)
     self.path = Path(tmp.name) / "opc4_model_choices.json"
+    for name, value in (("HASHES_PATH", Path(tmp.name) / "hashes.json"), ("_hashes", None)):
+      patcher = mock.patch.object(model_files, name, value)
+      patcher.start()
+      self.addCleanup(patcher.stop)
 
   def test_snapshot_then_restore_after_slot_cleared(self):
     params = FakeParams({
@@ -255,3 +263,122 @@ class TestOpc4ModelChoices(unittest.TestCase):
     params.remove(QCOM)
     self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), [])
     self.assertEqual(params.get(choices.CARRY_OVER_KEY)["qcom"], {"ref": "second", "internalName": "SECOND"})
+
+  def _hashed(self, ref):
+    bundle = self._bundle(ref)
+    bundle["models"][0]["artifact"]["downloadUri"] = {"uri": "", "sha256": hashlib.sha256(b"ok").hexdigest()}
+    return bundle
+
+  def _pick(self, params, source, bundle):
+    params.put(ACTIVE_BUNDLE_KEYS[source], bundle)
+    choices.record_manual_choice(params, source, self.path, model_root=self.path.parent / "models")
+
+  def test_a_damaged_small_model_is_not_started(self):
+    root = self.path.parent / "models"
+    for emptied in (True, False):  # also one still in its slot
+      for with_backup in (True, False):
+        with self.subTest(emptied=emptied, with_backup=with_backup):
+          for name in (self.path, choices.last_good_path(self.path)):
+            name.unlink(missing_ok=True)
+          params = FakeParams()
+          if with_backup:
+            self._pick(params, "qcom", self._hashed("first"))
+          self._pick(params, "qcom", self._hashed("second"))
+          (root / "second.pkl").write_bytes(b"KO")  # same size
+          if emptied:
+            params.remove(QCOM)
+          choices.restore_model_choices(params, self.path, model_root=root)
+          self.assertEqual((params.get(QCOM) or {}).get("ref"), "first" if with_backup else None)
+          self.assertEqual(params.get(choices.CARRY_OVER_KEY)["qcom"]["ref"], "second")
+          self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "second")
+
+  def test_a_damaged_backup_is_not_used(self):
+    root = self.path.parent / "models"
+    params = FakeParams()
+    self._pick(params, "qcom", self._hashed("first"))
+    self._pick(params, "qcom", self._hashed("second"))
+    for name in ("first", "second"):
+      (root / f"{name}.pkl").write_bytes(b"KO")
+    params.remove(QCOM)
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), [])
+    self.assertIsNone(params.get(QCOM))
+
+  def test_a_big_pick_gets_an_intact_small_backup_at_boot_with_default_chosen(self):
+    root = self.path.parent / "models"
+    params = FakeParams()
+    self._pick(params, "chestnut", self._hashed("big"))
+    self._pick(params, "qcom", self._hashed("small"))
+    params.remove(QCOM)
+    choices.remember_default("qcom", self.path, params=params)
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["qcom"])
+    self.assertEqual(params.get(QCOM)["ref"], "small")
+    self.assertTrue(choices.is_default_choice("qcom", self.path))
+    self.assertIsNone(params.get(choices.CARRY_OVER_KEY))
+
+  def test_files_are_hashed_again_only_when_they_change(self):
+    path = self.path.parent / "m.pkl"
+    path.write_bytes(b"ok")
+    sha = hashlib.sha256(b"ok").hexdigest()
+    with mock.patch.object(model_files.hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+      self.assertTrue(model_files.file_matches(path, sha))
+      self.assertTrue(model_files.file_matches(path, sha.upper()))
+      model_files._hashes = None  # another process
+      self.assertTrue(model_files.file_matches(path, sha))
+      self.assertEqual(digest.call_count, 1)
+      stat = path.stat()
+      path.write_bytes(b"KO")
+      os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # even with its old size and mtime
+      self.assertFalse(model_files.file_matches(path, sha))
+      self.assertFalse(model_files.file_matches(path, sha))
+      self.assertEqual(digest.call_count, 2)
+    path.write_bytes(b"")
+    self.assertFalse(model_files.file_matches(path, hashlib.sha256(b"").hexdigest()))
+    path.unlink()
+    self.assertFalse(model_files.file_matches(path, sha))
+    with mock.patch.object(model_files.os, "stat", side_effect=PermissionError):
+      with self.assertRaises(PermissionError):
+        model_files.file_matches(path, sha)
+
+  def test_the_same_catalog_read_again_is_not_a_second_miss(self):
+    params = FakeParams({QCOM: self._bundle("mine")})
+    choices.record_manual_choice(params, "qcom", self.path, model_root=self.path.parent / "models")
+    def miss(**kw):
+      return choices.mark_catalog_missing("qcom", "mine", self.path, **kw)
+    self.assertFalse(miss(catalog_id="old", count=False))  # a list left by an earlier process
+    self.assertFalse(miss(catalog_id="x"))
+    for _ in range(3):
+      self.assertFalse(miss(catalog_id="x"))
+    now = choices.time.time()
+    with mock.patch.object(choices.time, "time", return_value=now + choices.SAME_CATALOG_MISS_S + 1):
+      self.assertFalse(miss(catalog_id="x", count=False))
+      self.assertTrue(miss(catalog_id="x"))
+    # and another list is new evidence at once
+    choices.relist_saved_pick("qcom", {"mine"}, self.path)
+    self.assertFalse(miss(catalog_id="x"))
+    self.assertTrue(miss(catalog_id="y"))
+
+  def test_an_uncounted_miss_still_brings_the_pick_back(self):
+    params = FakeParams({QCOM: self._bundle("mine")})
+    choices.record_manual_choice(params, "qcom", self.path, model_root=self.path.parent / "models")
+    choices.mark_catalog_missing("qcom", "mine", self.path, count=False)
+    self.assertEqual(choices.relist_saved_pick("qcom", {"mine"}, self.path)["ref"], "mine")
+
+  def test_picking_a_retired_model_again_revives_it(self):
+    params = FakeParams({QCOM: self._bundle("mine")})
+    root = self.path.parent / "models"
+    choices.record_manual_choice(params, "qcom", self.path, model_root=root)
+    for _ in range(2):
+      choices.mark_catalog_missing("qcom", "mine", self.path)
+    self.assertIsNone(choices.saved_bundle("qcom", self.path))
+    choices.record_manual_choice(params, "qcom", self.path, model_root=root)
+    self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "mine")
+    self.assertFalse(choices.mark_catalog_missing("qcom", "mine", self.path))  # counted from zero
+
+  def test_deep_clear_forgets_only_the_backups(self):
+    params = FakeParams()
+    self._pick(params, "qcom", self._hashed("first"))
+    self._pick(params, "qcom", self._hashed("second"))
+    self.assertEqual(choices.kept_files(self.path), {"first.pkl", "second.pkl"})
+    choices.forget_fallbacks(self.path)
+    self.assertEqual(choices.kept_files(self.path), {"second.pkl"})
+    self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "second")

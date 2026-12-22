@@ -43,7 +43,8 @@ from openpilot.sunnypilot.c4_companion.access import Access, byte_range, parked
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
 from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux_hevc_to_mp4
 from openpilot.sunnypilot.models.fetcher import ModelParser
-from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_is_valid_locally, get_active_model_runner, get_selected_bundle
+from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_artifacts, get_active_model_runner, get_selected_bundle
+from openpilot.sunnypilot.models.model_files import file_matches
 from openpilot.sunnypilot.system.opc4_model_choices import forget_file, record_manual_choice, snapshot_model_choices
 
 PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
@@ -107,8 +108,10 @@ def _require_parked():
 def _offroad_models_ready() -> bool:
   # models_manager only runs offroad. Tesla P-gear can unlock companion while
   # C4 is still started, so model download/switch/delete must wait for ignition off.
-  ts, started = _STATE
-  return started is False and 0 <= _now() - ts < 2. and bool(CompanionHandler.params.get_bool("IsOffroad"))
+  # The panda reports ignition before deviceState and IsOffroad follow it, so all three have to agree.
+  now = _now()
+  ts, ignition = _IGNITION
+  return ignition is False and 0 <= now - ts < 1. and bool(parked(CompanionHandler.params, _STATE, now))
 
 
 def _require_offroad_models():
@@ -422,12 +425,10 @@ def _bundle_all_files_valid(bundle) -> bool:
   if not all(m.artifact.fileName and os.path.isfile(os.path.join(model_root, m.artifact.fileName)) for m in models):
     return False
   try:
-    res = _bundle_is_valid_locally(bundle)
-    if isinstance(res, bool):
-      return res
-  except Exception:
-    pass
-  return True
+    return all(file_matches(os.path.join(model_root, name), sha256) for name, sha256 in _bundle_artifacts(bundle))
+  except OSError as e:
+    cloudlog.exception("companion could not read a model file")
+    raise ValueError(f"读取模型文件失败，未切换，仍使用原来的模型（{e.strerror or type(e).__name__}）") from e
 
 
 def _protected_model_files(params: Params) -> set[str]:
@@ -467,7 +468,9 @@ def _select_model(params: Params, source: str, ref: str) -> dict:
   target = next((b for b in parsed if b.ref == ref), None)
   if target is None:
     raise ValueError("model ref not found")
-  if _bundle_all_files_valid(target):
+  valid = _bundle_all_files_valid(target)
+  _require_offroad_models()  # checking the files can take seconds: the car may have been started since
+  if valid:
     params.put(ACTIVE_BUNDLE_KEYS[source], target.to_dict(), block=True)
     record_manual_choice(params, source, model_root=Paths.model_root())
     try:
@@ -490,6 +493,7 @@ def _delete_model(params: Params, source: str, file_name: str) -> dict:
   if not os.path.isfile(target):
     raise FileNotFoundError("model file not found")
   freed = os.path.getsize(target)
+  _require_offroad_models()
   os.unlink(target)
   cache_file = target + ".cache"
   if os.path.isfile(cache_file):

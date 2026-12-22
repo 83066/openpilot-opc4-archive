@@ -53,10 +53,11 @@ from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.helpers import load_model, prefetch_model_file
 from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
 from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
-from openpilot.sunnypilot.models.helpers import get_active_bundle
+from openpilot.sunnypilot.models.helpers import _parse_active_bundle, get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.modeld_v2 import chestnut_recovery
+from openpilot.sunnypilot.system.opc4_model_choices import runnable_fallback
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
@@ -95,14 +96,14 @@ class ModelState(ModelStateBase):
   inputs: dict[str, np.ndarray]
   prev_desire: np.ndarray
 
-  def __init__(self, cam_w: int, cam_h: int, chestnut: bool = False):
+  def __init__(self, cam_w: int, cam_h: int, chestnut: bool = False, bundle=None):
     ModelStateBase.__init__(self)
 
     env_pkl = os.environ.get('COMBINED_MODEL_PKL')
     if env_pkl and os.path.exists(env_pkl):
       model_bundle = None
     else:
-      model_bundle = get_active_bundle(chestnut=chestnut)
+      model_bundle = bundle if bundle is not None else get_active_bundle(chestnut=chestnut)
     self.generation = model_bundle.generation if model_bundle is not None else None
     overrides = {override.key: override.value for override in model_bundle.overrides} if model_bundle else {}
 
@@ -264,6 +265,23 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
+def load_small_model(cam_w: int, cam_h: int, big_in_charge: bool) -> ModelState:
+  """The small model, or if it does not load the last working one before it: without either modeld cannot run.
+  For this drive only, the slot is left as it is."""
+  try:
+    return ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
+  except Exception:
+    active = get_active_bundle(chestnut=False)
+    backup = _parse_active_bundle(runnable_fallback("qcom", exclude_ref=active.ref if active is not None else None))
+    if backup is None:
+      raise
+    # the planner and meta constants go by the bundle in the slot, so without a chestnut's in charge it has to be alike
+    if not big_in_charge and active is not None and (backup.generation, backup.is20hz) != (active.generation, active.is20hz):
+      raise
+    cloudlog.exception(f"small model failed to load, using {backup.displayName}")
+    return ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False, bundle=backup)
+
+
 def main(demo=False):
   cloudlog.warning("modeld init")
 
@@ -354,7 +372,7 @@ def main(demo=False):
       params.put_bool("ChestnutActive", model is not None)
 
   t_s0 = time.monotonic()
-  small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
+  small_model = load_small_model(cam_w, cam_h, big_in_charge=model is not None) if model is None or CHESTNUT else None
   t_s1 = time.monotonic()
   if small_model is not None:
     t_small_load = t_s1 - t_s0

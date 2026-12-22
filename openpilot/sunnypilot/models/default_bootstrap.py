@@ -18,6 +18,8 @@ it, and a user who later reverts to the stock model is never overridden again.
 catalog that rebuilt the model, which would otherwise drop every device back to the stock model.
 """
 
+import hashlib
+
 from openpilot.common.swaglog import cloudlog
 from openpilot.cereal import custom
 from openpilot.sunnypilot import jetlink_adapter
@@ -35,38 +37,41 @@ def find_default_bundle(available_bundles: list["custom.ModelManagerSP.ModelBund
   return max(matches, key=lambda b: b.index) if matches else None
 
 
-def maybe_apply_default_model(params, available_bundles: list["custom.ModelManagerSP.ModelBundle"]) -> None:
+def maybe_apply_default_model(params, available_bundles: list["custom.ModelManagerSP.ModelBundle"]) -> str | None:
+  """Returns the ref it queued: an automatic download, not to be recorded as the user's pick."""
   if params.get_bool("DefaultModelApplied"):
-    return
+    return None
 
   # a model is already selected (migrated in, or picked by the user): keep it and never touch the default again
   if params.get(ACTIVE_BUNDLE_KEYS["qcom"]) is not None:
     params.put_bool("DefaultModelApplied", True)
-    return
+    return None
 
   # a download the user already queued wins; try again next loop
   if params.get("ModelManager_DownloadRef") is not None:
-    return
+    return None
 
   # offline or manifest not fetched yet: retry next loop
   bundle = find_default_bundle(available_bundles)
   if bundle is None:
-    return
+    return None
 
   params.put("ModelManager_DownloadRef", bundle.ref)
   params.put_bool("DefaultModelApplied", True)
   cloudlog.warning(f"Applying {bundle.displayName} as the default model (queued ref {bundle.ref})")
+  return bundle.ref
 
 
 def carry_over_picks(params, source_bundles: dict[str, list["custom.ModelManagerSP.ModelBundle"]],
-                     cleared: dict[str, dict]) -> None:
+                     cleared: dict[str, dict], stale: frozenset[str] = frozenset()) -> None:
   """Run after validate_active_bundles, with the picks it cleared: one stored under an older selector
   version no longer parses, and one whose catalog entry changed (a new catalog, or the big-model list
   changing hands between sunnypilot's and jetlink's) no longer matches. Once the catalog lists the
   same model (by ref, else for a big model by its ONNX, which jetlink lists once under its newest ref,
   else by short name) queue that download, which fills the slot again.
   Kept until the slot is filled, so an offline first boot or a download cleared by going onroad tries
-  again; queued once per model per process, so a download that keeps failing does not spin."""
+  again; queued once per model per process, so a download that keeps failing does not spin.
+  stale: sources whose list was not fetched by this process, which says nothing new about a missing model."""
   pending = params.get(CARRY_OVER_KEY) or {}
   changed = False
   for source, raw in cleared.items():
@@ -108,8 +113,8 @@ def carry_over_picks(params, source_bundles: dict[str, list["custom.ModelManager
       max((b for b in bundles if b.ref and b.internalName == pick["internalName"]), key=lambda b: b.index, default=None)
     if match is None:
       cloudlog.warning(f"Model pick {pick} is not in the {source} catalog, leaving the default")
-      if len(bundles) >= 2 and pick.get("ref"):
-        mark_catalog_missing(source, pick["ref"])
+      catalog_id = hashlib.sha256("\n".join(sorted(b.ref for b in bundles if b.ref)).encode()).hexdigest()
+      mark_catalog_missing(source, pick["ref"], catalog_id=catalog_id, count=len(bundles) >= 2 and source not in stale)
       del pending[source]
       changed = True
     elif match.ref not in _carry_over_queued and params.get("ModelManager_DownloadRef") is None:

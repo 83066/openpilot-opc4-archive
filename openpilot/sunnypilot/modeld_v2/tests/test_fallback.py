@@ -6,6 +6,9 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 import pickle
+from types import SimpleNamespace
+
+import pytest
 
 from openpilot.common.hardware import hw
 from openpilot.common.test import OpenpilotTestCase
@@ -53,3 +56,36 @@ class TestFallback(OpenpilotTestCase):
       assert modeld_module.ModelState(CAM_W, CAM_H, chestnut=True).chestnut is True
     except Exception as e:
       assert "AMD" in str(e) or "device" in str(e).lower()
+
+  def _small_load(self, monkeypatch, *, backup_generation=12, backup=True):
+    """Runs load_small_model with a slot model that does not load; returns the bundles tried."""
+    active = SimpleNamespace(ref="active", displayName="Active", generation=12, is20hz=True)
+    earlier = SimpleNamespace(ref="earlier", displayName="Earlier", generation=backup_generation, is20hz=True)
+    tried = []
+    def model_state(cam_w, cam_h, chestnut, bundle=None):
+      tried.append(bundle)
+      if bundle is None:
+        raise RuntimeError("does not load")
+      return bundle
+    def fallback(source, *, exclude_ref):
+      assert (source, exclude_ref) == ("qcom", "active")
+      return {"ref": "earlier"} if backup else None
+    monkeypatch.setattr(modeld_module, "ModelState", model_state)
+    monkeypatch.setattr(modeld_module, "get_active_bundle", lambda params=None, *, chestnut=None: active)
+    monkeypatch.setattr(modeld_module, "runnable_fallback", fallback)
+    monkeypatch.setattr(modeld_module, "_parse_active_bundle", lambda raw: earlier if raw else None)
+    return earlier, tried
+
+  def test_a_small_model_that_does_not_load_gives_way_to_the_earlier_one(self, monkeypatch):
+    for big_in_charge, generation in ((True, 12), (True, 9), (False, 12)):
+      earlier, tried = self._small_load(monkeypatch, backup_generation=generation)
+      assert modeld_module.load_small_model(CAM_W, CAM_H, big_in_charge) is earlier
+      assert tried == [None, earlier]
+
+  def test_the_load_error_stands_without_a_usable_earlier_one(self, monkeypatch):
+    # the rest of the stack goes by the slot's bundle, so alone in charge it has to be of the same kind
+    for big_in_charge, kwargs in ((True, {"backup": False}), (False, {"backup_generation": 9})):
+      _, tried = self._small_load(monkeypatch, **kwargs)
+      with pytest.raises(RuntimeError, match="does not load"):
+        modeld_module.load_small_model(CAM_W, CAM_H, big_in_charge)
+      assert tried == [None]

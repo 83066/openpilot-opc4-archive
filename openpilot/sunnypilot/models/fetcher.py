@@ -83,6 +83,7 @@ class ModelCache:
     self.cache_timeout = cache_timeout
     self._LAST_SYNC_KEY = f"ModelManager_LastSyncTime{suffix}"
     self._CACHE_KEY = f"ModelManager_ModelsCache{suffix}"
+    self.fetched = False  # by this process: until then the list is whatever an earlier one left
 
   def _is_expired(self) -> bool:
     """Checks if the cache has expired"""
@@ -108,6 +109,7 @@ class ModelCache:
 
   def set(self, data: dict) -> None:
     """Updates the cache with new model data"""
+    self.fetched = True
     self.params.put(self._CACHE_KEY, data, block=True)
     self.params.put(self._LAST_SYNC_KEY, int(time.monotonic() * 1e9), block=True)
 

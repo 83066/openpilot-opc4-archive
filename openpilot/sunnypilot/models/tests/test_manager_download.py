@@ -13,6 +13,7 @@ import hashlib
 import http.server
 import math
 import os
+import pathlib
 import random
 import re
 import requests
@@ -579,6 +580,17 @@ class TestActiveBundle(OpenpilotTestCase):
       validate_active_bundles(params, {"qcom": [], "chestnut": []})
     params.remove.assert_not_called()
 
+  def test_a_small_file_lost_after_validation_is_noticed(self):
+    raw = ModelParser.parse_models({"bundles": [manifest_bundle("small", "small")]})[0].to_dict()
+    params = slot_params(qcom=raw)
+    catalog = {"qcom": [custom.ModelManagerSP.ModelBundle(**raw)], "chestnut": []}
+    with mock.patch("openpilot.sunnypilot.models.helpers.chestnut_present", return_value=False), \
+         mock.patch.object(helpers, "file_matches", return_value=True) as matches:
+      assert validate_active_bundles(params, catalog) == {}
+      assert validate_active_bundles(params, catalog) == {}
+      matches.return_value = False
+      assert validate_active_bundles(params, catalog) == {"qcom": raw}
+
   def test_a_big_slot_whose_files_are_missing_is_kept(self):
     # the files are the manager's to fetch (_fetch_big_model_files); the small slot keeps upstream's reset
     big, small = raw_bundle("big"), raw_bundle("small")
@@ -909,7 +921,7 @@ class TestDownloadQueue(ManagerDownloadTestBase):
       self.store.clear()
       self.store[ACTIVE_BUNDLE_KEYS["chestnut"]] = big
       self.manager.chestnut_present, self.manager.chestnut_seen = present, seen
-      self.manager._queue_backup_small_model()
+      self.manager._ensure_backup_small_model()
       assert self.store[self.KEY] == manager_module.DEFAULT_MODEL_REF
       assert manager_module.DEFAULT_MODEL_REF in self.manager._auto_refs
 
@@ -919,12 +931,12 @@ class TestDownloadQueue(ManagerDownloadTestBase):
     for store in ({}, {big: raw_bundle("big"), small: raw_bundle("small")}, {big: raw_bundle("big"), self.KEY: "a"}):
       self.store.clear()
       self.store.update(store)
-      self.manager._queue_backup_small_model()
+      self.manager._ensure_backup_small_model()
       assert self.store == store
     self.store.clear()
     self.store[big] = raw_bundle("big")
     self.manager.chestnut_present = False  # never had one
-    self.manager._queue_backup_small_model()
+    self.manager._ensure_backup_small_model()
     assert self.KEY not in self.store
 
   def test_a_cancelled_backup_does_not_restart_every_tick(self):
@@ -932,15 +944,72 @@ class TestDownloadQueue(ManagerDownloadTestBase):
     self.store[ACTIVE_BUNDLE_KEYS["chestnut"]] = raw_bundle("big")
     self.outcome = self.cancel
     for _ in range(3):
-      self.manager._queue_backup_small_model()
+      self.manager._ensure_backup_small_model()
       self.manager._process_download_requests()
     assert len(self.attempts) == 1
+
+  def _on_disk(self, bundle):
+    """Serve the bundle's file from a model root that holds it, intact."""
+    root = self.enterContext(tempfile.TemporaryDirectory())
+    self.enterContext(mock.patch.object(manager_module.Paths, "model_root", return_value=root))
+    self.enterContext(mock.patch.object(helpers, "file_matches", side_effect=lambda path, sha: os.path.isfile(path)))
+    for model in bundle.models:
+      pathlib.Path(root, model.artifact.fileName).write_bytes(b"x")
+    return root
+
+  def test_a_backup_on_disk_is_used_at_once_while_the_pick_fails(self):
+    self.manager.chestnut_present = True
+    self.store.update({ACTIVE_BUNDLE_KEYS["chestnut"]: raw_bundle("big"), self.KEY: "a",
+                       "ModelManager_CarryOver": {"qcom": {"ref": "a", "internalName": "A"}}})
+    self._on_disk(self.manager.source_models["qcom"][2])
+    self.outcome = self.fail
+    self.manager._ensure_backup_small_model()  # the first tick, before any attempt
+    assert self.store[ACTIVE_BUNDLE_KEYS["qcom"]]["ref"] == manager_module.DEFAULT_MODEL_REF
+    assert self.store["ModelManager_CarryOver"]["qcom"]["fallback"] == manager_module.DEFAULT_MODEL_REF
+    self.manager._process_download_requests()
+    assert self.attempts == ["a"] and self.store[self.KEY] == "a", "the pick is still being retried"
+
+  def test_an_earlier_pick_on_disk_is_the_first_backup(self):
+    self.manager.chestnut_present = True
+    self.store[ACTIVE_BUNDLE_KEYS["chestnut"]] = raw_bundle("big")
+    earlier = self.manager.source_models["qcom"][1]
+    self._on_disk(earlier)
+    with mock.patch.object(manager_module, "runnable_fallback", return_value=earlier.to_dict()):
+      self.manager._ensure_backup_small_model()
+      assert self.store[ACTIVE_BUNDLE_KEYS["qcom"]]["ref"] == earlier.ref
+      # one the catalog dropped would be cleared again every tick
+      del self.store[ACTIVE_BUNDLE_KEYS["qcom"]]
+      self.manager.source_models["qcom"] = [b for b in self.manager.source_models["qcom"] if b.ref != earlier.ref]
+      self.manager._ensure_backup_small_model()
+      assert ACTIVE_BUNDLE_KEYS["qcom"] not in self.store
+
+  def test_a_missing_backup_is_fetched_between_the_attempts_of_a_failing_pick(self):
+    self.manager.chestnut_present = True
+    self.store.update({ACTIVE_BUNDLE_KEYS["chestnut"]: raw_bundle("big"), self.KEY: "a"})
+    self.outcome = self.fail
+    self.manager._ensure_backup_small_model()
+    assert self.attempts == [], "a pick not tried yet goes first"
+    self.manager._process_download_requests()
+    for _ in range(3):
+      self.manager._ensure_backup_small_model()
+    assert self.attempts == ["a", manager_module.DEFAULT_MODEL_REF], "a failing backup waits too"
+    assert self.store[self.KEY] == "a"
+
+  def test_clearing_the_cache_keeps_the_fallback_files(self):
+    root = self._on_disk(self.manager.source_models["qcom"][0])
+    for name in ("backup.pkl", "unused.pkl"):
+      pathlib.Path(root, name).write_bytes(b"x")
+    self.store[ACTIVE_BUNDLE_KEYS["qcom"]] = self.manager.source_models["qcom"][0].to_dict()
+    active = self.manager.source_models["qcom"][0].models[0].artifact.fileName
+    with mock.patch.object(manager_module, "kept_files", return_value={"backup.pkl"}):
+      self.manager.clear_model_cache()
+    assert set(os.listdir(root)) == {active, "backup.pkl"}
 
   def test_the_backup_is_a_stand_in_for_a_pick_still_waiting(self):
     self.manager.chestnut_present = True
     self.store[ACTIVE_BUNDLE_KEYS["chestnut"]] = raw_bundle("big")
     self.store["ModelManager_CarryOver"] = {"qcom": {"ref": "a", "internalName": "A"}}
-    self.manager._queue_backup_small_model()
+    self.manager._ensure_backup_small_model()
     assert self.store["ModelManager_CarryOver"]["qcom"] == {"ref": "a", "internalName": "A", "fallback": manager_module.DEFAULT_MODEL_REF}
 
 

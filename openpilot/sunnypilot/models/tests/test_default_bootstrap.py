@@ -213,3 +213,19 @@ class TestCarryOverPicks:
       carry_over_picks(params, {"qcom": _available_with_fm(), "chestnut": []}, {})
       assert params.get("ModelManager_DownloadRef") == FM_REF
       assert params.get(CARRY_OVER_KEY) == {"qcom": {"ref": FM_REF, "internalName": "FM", **pending}}
+
+  def test_a_miss_names_its_list_and_whether_it_is_new(self, monkeypatch):
+    calls = []
+    monkeypatch.setattr(opc4_model_choices, "mark_catalog_missing", lambda source, ref, **kw: calls.append(kw))
+    two, one = [FakeBundle(1, "A", "a"), FakeBundle(2, "B", "b")], [FakeBundle(1, "A", "a")]
+    for bundles, stale in ((two, ()), (two[::-1], ("qcom",)), (one, ())):
+      params = FakeParams({QCOM: stored("gone", "GONE")})
+      carry_over_picks(params, {"qcom": bundles, "chestnut": []}, cleared_by_validation(params), frozenset(stale))
+    assert [c["count"] for c in calls] == [True, False, False]
+    assert calls[0]["catalog_id"] == calls[1]["catalog_id"] != calls[2]["catalog_id"]
+
+
+def test_the_queued_default_is_reported_as_automatic():
+  params = FakeParams()
+  assert maybe_apply_default_model(params, _available_with_fm()) == FM_REF
+  assert maybe_apply_default_model(params, _available_with_fm()) is None

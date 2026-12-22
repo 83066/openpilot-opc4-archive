@@ -14,6 +14,7 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.modeld.helpers import chestnut_present
+from openpilot.sunnypilot.models.model_files import file_matches
 
 # SET ME TO THE EXACT JSON VERSION WE SET IN SUNNYPILOT_MODELS REPO
 REQUIRED_JSON_VERSION = 21
@@ -42,8 +43,11 @@ async def verify_file(file_path: str, expected_hash: str) -> bool:
 
 
 def _verify_file(file_path: str, expected_hash: str) -> bool:
-  file_hash = _compute_hash(file_path)
-  return file_hash == expected_hash.lower() if file_hash else False
+  try:
+    return file_matches(file_path, expected_hash)
+  except OSError:  # modeld could not read it either
+    cloudlog.exception(f"Cannot read model file {file_path}")
+    return False
 
 
 def is_bundle_version_compatible(bundle: dict) -> bool:
@@ -176,10 +180,11 @@ def _validate_active_bundle(params: Params, source: str, available_bundles: list
   if not raw_bundle:
     return None
 
-  if source != "chestnut" and _LAST_VALIDATED_RAW.get(key) == raw_bundle:
+  active_bundle = _parse_active_bundle(raw_bundle)
+  # the bundle was checked, but its files can still go missing or change: a stat each, while they have not
+  if check_files and _LAST_VALIDATED_RAW.get(key) == raw_bundle and active_bundle is not None and _bundle_is_valid_locally(active_bundle):
     return None
 
-  active_bundle = _parse_active_bundle(raw_bundle)
   if source == "chestnut" and active_bundle is not None and available_bundles and _bundle_needs_reset(active_bundle, available_bundles, False) \
      and (listed := _matching_bundle(active_bundle, available_bundles)) is not None:
     # the catalog lists the big pick under another entry (jetlink's list in place of sunnypilot's, or
