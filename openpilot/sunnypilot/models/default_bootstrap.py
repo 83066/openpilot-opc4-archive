@@ -71,17 +71,33 @@ def carry_over_picks(params, source_bundles: dict[str, list["custom.ModelManager
   changed = False
   for source, raw in cleared.items():
     if isinstance(raw, dict) and raw:
+      if source in pending and pending[source].get("fallback") == raw.get("ref"):
+        pending[source] = {k: v for k, v in pending[source].items() if k != "fallback"}  # the pick stays the one waited for
+        changed = True
+        continue
       pending[source] = {"ref": raw.get("ref", ""), "internalName": raw.get("internalName", "")}
       changed = True
 
-  from openpilot.sunnypilot.system.opc4_model_choices import is_default_choice
+  from openpilot.sunnypilot.system.opc4_model_choices import is_default_choice, mark_catalog_missing, relist_saved_pick
+  for source, bundles in source_bundles.items():
+    pick = relist_saved_pick(source, {b.ref for b in bundles if b.ref})
+    if pick is None or source in pending:
+      continue
+    selected = get_selected_bundle(params, source)
+    if selected is None or selected.ref != pick["ref"]:
+      # an incomplete catalog had dropped it: whatever fills the slot since is a stand-in, not a pick
+      pending[source] = pick if selected is None else {**pick, "fallback": selected.ref}
+      changed = True
+
   for source, pick in list(pending.items()):
     if is_default_choice(source):
       del pending[source]
       changed = True
       continue
     bundles = source_bundles.get(source) or []
-    if get_selected_bundle(params, source) is not None:  # downloaded, or the user picked another
+    selected = get_selected_bundle(params, source)
+    # downloaded, or the user picked another; a stand-in for the missing files of the pick is neither
+    if selected is not None and (selected.ref == pick["ref"] or selected.ref != pick.get("fallback")):
       del pending[source]
       changed = True
       continue
@@ -93,7 +109,6 @@ def carry_over_picks(params, source_bundles: dict[str, list["custom.ModelManager
     if match is None:
       cloudlog.warning(f"Model pick {pick} is not in the {source} catalog, leaving the default")
       if len(bundles) >= 2 and pick.get("ref"):
-        from openpilot.sunnypilot.system.opc4_model_choices import mark_catalog_missing
         mark_catalog_missing(source, pick["ref"])
       del pending[source]
       changed = True

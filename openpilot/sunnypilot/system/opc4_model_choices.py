@@ -24,6 +24,7 @@ ACTIVE_BUNDLE_KEYS = {
 }
 CARRY_OVER_KEY = "ModelManager_CarryOver"
 DOWNLOAD_REF_KEY = "ModelManager_DownloadRef"
+PREVIOUS_KEY = "previous"  # in the last-good file: the runnable pick each source had before its current one
 _DEFAULT = {"mode": "default"}
 
 
@@ -148,8 +149,29 @@ def _bump_seq(data: dict, source: str) -> int:
   return seqs[source]
 
 
-def record_manual_choice(params, source: str, path: Path = CHOICES_PATH, model_root: str | Path | None = None) -> int:
-  """Persist a user's explicit model selection, bump choice_seq, and clear stale carry-over/download state."""
+def _set_last_good(lg: dict, source: str, entry: dict) -> None:
+  """Make entry the last-good pick, keeping the different model it replaces: the newest pick is usually
+  also the last good one, so on its own it is no fallback when that pick's files go missing."""
+  old = lg.get(source)
+  if isinstance(old, dict) and isinstance(old.get("bundle"), dict) and old["bundle"].get("ref") != entry["bundle"]["ref"]:
+    previous = lg.get(PREVIOUS_KEY)
+    lg[PREVIOUS_KEY] = {**(previous if isinstance(previous, dict) else {}), source: old}
+  lg[source] = entry
+
+
+def _runnable_fallback(lg: dict, source: str, root: str | Path) -> dict | None:
+  previous = lg.get(PREVIOUS_KEY)
+  for entry in (lg.get(source), previous.get(source) if isinstance(previous, dict) else None):
+    bundle = entry.get("bundle") if isinstance(entry, dict) and entry.get("mode") == "bundle" else None
+    if isinstance(bundle, dict) and bundle.get("ref") and _bundle_files_exist(bundle, root):
+      return bundle
+  return None
+
+
+def record_manual_choice(params, source: str, path: Path = CHOICES_PATH, model_root: str | Path | None = None,
+                         *, clear_download: bool = True) -> int:
+  """Persist a user's explicit model selection, bump choice_seq, and clear stale carry-over/download state.
+  clear_download=False is for the manager finishing a download: a ref queued meanwhile is a newer pick."""
   if source not in ACTIVE_BUNDLE_KEYS:
     raise ValueError("invalid model source")
   seq = 0
@@ -164,15 +186,15 @@ def record_manual_choice(params, source: str, path: Path = CHOICES_PATH, model_r
       _write(path, data)
       if entry is not None and _bundle_files_exist(entry["bundle"], model_root or _default_model_root()):
         lg = _read(last_good_path(path))
-        lg[source] = entry
+        _set_last_good(lg, source, entry)
         _write(last_good_path(path), lg)
   except OSError:
     pass
-  _clear_pending_for_source(params, source, keep_ref=None)
+  _clear_pending_for_source(params, source, clear_download=clear_download)
   return seq
 
 
-def _clear_pending_for_source(params, source: str, *, keep_ref: str | None = None) -> None:
+def _clear_pending_for_source(params, source: str, *, clear_download: bool = True) -> None:
   if params is None:
     return
   try:
@@ -185,11 +207,13 @@ def _clear_pending_for_source(params, source: str, *, keep_ref: str | None = Non
         params.remove(CARRY_OVER_KEY)
   except Exception:
     pass
+  if not clear_download:
+    return
   try:
     dl_ref = params.get(DOWNLOAD_REF_KEY)
     if isinstance(dl_ref, bytes):
       dl_ref = dl_ref.decode(errors="ignore")
-    if isinstance(dl_ref, str) and dl_ref and dl_ref != keep_ref:
+    if isinstance(dl_ref, str) and dl_ref:
       cache_key = "ModelManager_ModelsCache_Chestnut" if source == "chestnut" else "ModelManager_ModelsCache"
       raw = params.get(cache_key)
       in_source = isinstance(raw, dict) and any(b.get("ref") == dl_ref for b in (raw.get("bundles") or []))
@@ -256,14 +280,16 @@ def forget_file(file_name: str, path: Path = CHOICES_PATH) -> list[str]:
       for target_path in (path, last_good_path(path)):
         data = _read(target_path)
         changed = False
-        for source in list(ACTIVE_BUNDLE_KEYS):
-          saved = data.get(source)
-          if isinstance(saved, dict) and saved.get("mode") == "bundle" and isinstance(saved.get("bundle"), dict):
-            if file_name in _bundle_filenames(saved["bundle"]):
-              data.pop(source, None)
-              if target_path == path and source not in removed:
-                removed.append(source)
-              changed = True
+        previous = data.get(PREVIOUS_KEY)
+        for entries in (data, previous if isinstance(previous, dict) else {}):
+          for source in list(ACTIVE_BUNDLE_KEYS):
+            saved = entries.get(source)
+            if isinstance(saved, dict) and saved.get("mode") == "bundle" and isinstance(saved.get("bundle"), dict):
+              if file_name in _bundle_filenames(saved["bundle"]):
+                entries.pop(source, None)
+                if target_path == path and source not in removed:
+                  removed.append(source)
+                changed = True
         if changed:
           _write(target_path, data)
   except OSError:
@@ -295,8 +321,35 @@ def mark_catalog_missing(source: str, ref: str, path: Path = CHOICES_PATH, thres
   return retired
 
 
+def relist_saved_pick(source: str, refs: set[str], path: Path = CHOICES_PATH) -> dict | None:
+  """The catalog lists the saved pick (again): forget its misses, so only consecutive ones retire it, and
+  un-retire it. Returns the pick when there was something to forget, for the caller to queue it again."""
+  def missed(data: dict) -> dict | None:
+    saved = data.get(source)
+    if (isinstance(saved, dict) and saved.get("mode") == "bundle" and isinstance(saved.get("bundle"), dict)
+        and saved["bundle"].get("ref") in refs and (saved.get("catalog_misses") or saved.get("retired"))):
+      return saved
+    return None
+
+  if source not in ACTIVE_BUNDLE_KEYS or missed(_read(path)) is None:  # asked every manager tick: no lock, no write
+    return None
+  try:
+    with _locked(path):
+      data = _read(path)
+      if (saved := missed(data)) is None:
+        return None
+      saved.pop("catalog_misses", None)
+      saved.pop("retired", None)
+      _write(path, data)
+  except OSError:
+    return None
+  return {"ref": saved["bundle"]["ref"], "internalName": saved["bundle"].get("internalName", "")}
+
+
 def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | Path | None = None) -> list[str]:
-  """Refill empty slots from this device's last pick if its files are runnable; otherwise queue CarryOver."""
+  """Refill empty slots from this device's last pick if its files are runnable; otherwise queue CarryOver.
+  The big slot is refilled either way: nothing runs a big pick without its files, the manager fetches them,
+  and left empty the slot is seeded with the small model (params_migration._migrate_model_bundle_slots)."""
   root = model_root or _default_model_root()
   data = snapshot_model_choices(params, path, model_root=root)
   lg = _read(last_good_path(path))
@@ -318,15 +371,20 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
       continue
     # Desired pick's files are missing on disk: never activate a broken bundle (would crash modeld).
     # Keep the user's pick in CarryOver to re-download once online, and fall back to last_good if runnable.
-    if source not in carry_over:
-      carry_over[source] = {"ref": bundle.get("ref", ""), "internalName": bundle.get("internalName", "")}
-      carry_changed = True
-    fallback = lg.get(source)
-    if (isinstance(fallback, dict) and fallback.get("mode") == "bundle"
-        and isinstance(fallback.get("bundle"), dict) and fallback["bundle"].get("ref")
-        and _bundle_files_exist(fallback["bundle"], root)):
-      params.put(key, fallback["bundle"], block=True)
+    fallback = _runnable_fallback(lg, source, root)
+    if fallback is None and source == "chestnut":
+      params.put(key, bundle, block=True)
       restored.append(source)
+      continue
+    pending = carry_over.get(source) or {"ref": bundle.get("ref", ""), "internalName": bundle.get("internalName", "")}
+    pending = {k: v for k, v in pending.items() if k != "fallback"}
+    if fallback is not None:
+      pending["fallback"] = fallback["ref"]  # a slot holding this is still waiting for the pick (carry_over_picks)
+      params.put(key, fallback, block=True)
+      restored.append(source)
+    if carry_over.get(source) != pending:
+      carry_over[source] = pending
+      carry_changed = True
   if carry_changed:
     params.put(CARRY_OVER_KEY, carry_over, block=True)
   return restored

@@ -180,6 +180,9 @@ class ManagerDownloadTestBase(OpenpilotTestCase):
     self.manager._block_size = 256
     self.manager._download_start_times = {}
     self.manager._big_files_checked = set()
+    self.manager._auto_refs = set()
+    self.manager._fail_counts, self.manager._retry_after, self.manager._unresolved_ticks = {}, {}, {}
+    self.manager._retry_ref = None
     self.manager.chestnut_seen = False
     self.manager.online = True
     self.manager._chestnut_alerts = dict.fromkeys(manager_module.CHESTNUT_ALERTS, False)
@@ -802,6 +805,143 @@ def _jetlink_params(values: dict):
   finally:
     for key in values:
       params.remove(key)
+
+
+class TestDownloadQueue(ManagerDownloadTestBase):
+  """Which queued downloads start, wait or are dropped (ModelManagerSP._process_download_requests)."""
+  KEY = "ModelManager_DownloadRef"
+
+  def setUp(self):
+    super().setUp()
+    self.store: dict = {}
+    self.manager.params.get.side_effect = lambda key, *a, **k: self.store.get(key)
+    self.manager.params.put.side_effect = lambda key, value, *a, **k: self.store.__setitem__(key, value)
+    self.manager.params.remove.side_effect = lambda key: self.store.pop(key, None)
+    self.manager.source_models = {
+      "qcom": ModelParser.parse_models({"bundles": [manifest_bundle("a", "a"), manifest_bundle("b", "b"),
+                                                    manifest_bundle("d", manager_module.DEFAULT_MODEL_REF)]}),
+      "chestnut": []}
+    self.clock = 1000.
+    self.enterContext(mock.patch.object(manager_module.time, 'monotonic', lambda: self.clock))
+    self.attempts: list = []
+    self.outcome = lambda ref: None
+    self.manager.download = self.fake_download
+
+  def fake_download(self, bundle, path, source):
+    self.attempts.append(bundle.ref)
+    self.outcome(bundle.ref)
+
+  def cancel(self, ref):
+    self.store.pop(self.KEY)
+    raise DownloadCancelled("cancelled")
+
+  def fail(self, ref):
+    raise requests.exceptions.ConnectionError("net")
+
+  def test_a_cancelled_pick_starts_at_once_when_picked_again(self):
+    self.outcome = self.cancel
+    for n in range(1, 5):
+      self.store[self.KEY] = "a"
+      self.manager._process_download_requests()
+      assert self.attempts == ["a"] * n
+      assert self.KEY not in self.store
+
+  def test_a_failed_download_is_retried_and_finally_dropped(self):
+    self.outcome = self.fail
+    self.store[self.KEY] = "a"
+    self.manager._process_download_requests()
+    for n, delay in enumerate(manager_module.DOWNLOAD_BACKOFF_S, start=1):
+      assert self.store[self.KEY] == "a"
+      self.clock += delay - 1
+      self.manager._process_download_requests()
+      assert len(self.attempts) == n, "started before its wait was over"
+      self.clock += 1
+      self.manager._process_download_requests()
+      assert len(self.attempts) == n + 1
+    assert self.KEY not in self.store
+
+  def test_a_failed_download_can_succeed_on_its_retry(self):
+    self.outcome = self.fail
+    self.store[self.KEY] = "a"
+    self.manager._process_download_requests()
+    self.outcome = lambda ref: None
+    self.clock += manager_module.DOWNLOAD_BACKOFF_S[0]
+    self.manager._process_download_requests()
+    assert self.attempts == ["a", "a"]
+    assert self.KEY not in self.store and self.manager._fail_counts == {}
+
+  def test_a_waiting_retry_yields_to_a_new_pick_and_to_a_cancel(self):
+    self.outcome = self.fail
+    self.store[self.KEY] = "a"
+    self.manager._process_download_requests()
+    self.store[self.KEY] = "b"
+    self.manager._process_download_requests()
+    assert self.attempts == ["a", "b"]
+    self.store.pop(self.KEY)  # cancelled while it waits
+    self.manager._process_download_requests()
+    self.store[self.KEY] = "b"
+    self.manager._process_download_requests()
+    assert self.attempts == ["a", "b", "b"]
+
+  def test_a_pick_made_during_a_failing_download_starts_next(self):
+    def outcome(ref):
+      if ref == "a":
+        self.store[self.KEY] = "b"
+        self.fail(ref)
+    self.outcome = outcome
+    self.store[self.KEY] = "a"
+    self.manager._process_download_requests()
+    assert self.attempts == ["a", "b"]
+
+  def test_a_pick_made_during_a_download_survives_its_activation(self):
+    self.store["ModelManager_ModelsCache"] = {"bundles": [{"ref": "a"}, {"ref": "b"}]}
+    self.store[self.KEY] = "b"  # picked while a was being fetched
+    bundle = self.manager.source_models["qcom"][0]
+    with mock.patch.object(self.manager, '_process_artifact', new=mock.AsyncMock()):
+      asyncio.run(self.manager._download_bundle(bundle, self.dest, "qcom"))
+    assert self.store[ACTIVE_BUNDLE_KEYS["qcom"]]["ref"] == bundle.ref
+    assert self.store[self.KEY] == "b"
+
+  def test_the_big_pick_always_gets_a_small_backup(self):
+    # also with the small Default chosen: modeld_v2 cannot start without a small bundle
+    big = raw_bundle("big")
+    for present, seen in ((True, False), (False, True)):
+      self.store.clear()
+      self.store[ACTIVE_BUNDLE_KEYS["chestnut"]] = big
+      self.manager.chestnut_present, self.manager.chestnut_seen = present, seen
+      self.manager._queue_backup_small_model()
+      assert self.store[self.KEY] == manager_module.DEFAULT_MODEL_REF
+      assert manager_module.DEFAULT_MODEL_REF in self.manager._auto_refs
+
+  def test_no_small_backup_is_queued_when_none_is_needed(self):
+    self.manager.chestnut_present = True
+    big, small = ACTIVE_BUNDLE_KEYS["chestnut"], ACTIVE_BUNDLE_KEYS["qcom"]
+    for store in ({}, {big: raw_bundle("big"), small: raw_bundle("small")}, {big: raw_bundle("big"), self.KEY: "a"}):
+      self.store.clear()
+      self.store.update(store)
+      self.manager._queue_backup_small_model()
+      assert self.store == store
+    self.store.clear()
+    self.store[big] = raw_bundle("big")
+    self.manager.chestnut_present = False  # never had one
+    self.manager._queue_backup_small_model()
+    assert self.KEY not in self.store
+
+  def test_a_cancelled_backup_does_not_restart_every_tick(self):
+    self.manager.chestnut_present = True
+    self.store[ACTIVE_BUNDLE_KEYS["chestnut"]] = raw_bundle("big")
+    self.outcome = self.cancel
+    for _ in range(3):
+      self.manager._queue_backup_small_model()
+      self.manager._process_download_requests()
+    assert len(self.attempts) == 1
+
+  def test_the_backup_is_a_stand_in_for_a_pick_still_waiting(self):
+    self.manager.chestnut_present = True
+    self.store[ACTIVE_BUNDLE_KEYS["chestnut"]] = raw_bundle("big")
+    self.store["ModelManager_CarryOver"] = {"qcom": {"ref": "a", "internalName": "A"}}
+    self.manager._queue_backup_small_model()
+    assert self.store["ModelManager_CarryOver"]["qcom"] == {"ref": "a", "internalName": "A", "fallback": manager_module.DEFAULT_MODEL_REF}
 
 
 class TestSmallSlotUnderTheLink(OpenpilotTestCase):

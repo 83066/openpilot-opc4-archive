@@ -21,18 +21,18 @@ from openpilot.common.hardware.hw import Paths
 
 from openpilot.cereal import messaging, custom, log
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
-from openpilot.sunnypilot.models.default_bootstrap import carry_over_picks, maybe_apply_default_model
+from openpilot.sunnypilot.models.default_bootstrap import CARRY_OVER_KEY, carry_over_picks, find_default_bundle, maybe_apply_default_model
 from openpilot.sunnypilot.models.fetcher import ModelFetcher
 from openpilot.sunnypilot.models.fetcher_zp import ModelFetcherZP
 from openpilot.sunnypilot.models.mirrors import candidate_download_urls, get_via_doh, is_html_hijack, mark_preferred
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, _bundle_is_valid_locally, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
-from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF
+from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF, DEFAULT_MODEL_REF
 from openpilot.sunnypilot.system.opc4_model_choices import get_choice_seq, is_default_choice, record_manual_choice, saved_bundle, snapshot_model_choices
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
 DOWNLOAD_TIMEOUT = (30, 30)
-DOWNLOAD_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 300.0)
+DOWNLOAD_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 300.0)  # waits between attempts of a failing download, then it is dropped
 # 6 concurrent 4 MB pieces balance mobile/portable-WiFi stability and link saturation with lower retry waste
 MAX_CONCURRENT_PIECES = 6
 PIECE_SIZE = 4 * 1024 * 1024
@@ -173,6 +173,7 @@ class ModelManagerSP:
     self._retry_after: dict[str, float] = {}
     self._unresolved_ticks: dict[str, int] = {}
     self._auto_refs: set[str] = set()
+    self._retry_ref: str | None = None  # left queued by a failed attempt, waiting for _retry_after
     self.available_models: list[custom.ModelManagerSP.ModelBundle] = []
     self.source_models: dict[str, list[custom.ModelManagerSP.ModelBundle]] = {}
     self.selected_bundle: custom.ModelManagerSP.ModelBundle = None
@@ -431,7 +432,8 @@ class ModelManagerSP:
         self._auto_refs.discard(model_bundle.ref)
         snapshot_model_choices(self.params)
       else:
-        record_manual_choice(self.params, source)
+        # a ref queued during this download is the user's newer pick, and starts next
+        record_manual_choice(self.params, source, clear_download=False)
       self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
 
     except Exception:
@@ -488,10 +490,48 @@ class ModelManagerSP:
     missing = self.chestnut_owner and get_active_bundle(self.params, chestnut=True) is None
     self._set_chestnut_alert("Offroad_ChestnutModelMissing", missing)
 
+  def _download_failed(self, ref: str, error: Exception) -> None:
+    """Leaves a failed download queued for its next attempt; a cancelled, replaced or hopeless one is dropped."""
+    count = self._fail_counts.get(ref, 0) + 1
+    dropped = (isinstance(error, DownloadCancelled) or self.params.get("ModelManager_DownloadRef") != ref
+               or count > len(DOWNLOAD_BACKOFF_S))
+    if dropped:
+      self._fail_counts.pop(ref, None)
+      self._auto_refs.discard(ref)
+      delay = DOWNLOAD_BACKOFF_S[-1]  # for _queue_backup_small_model, which would queue it again next tick
+    else:
+      self._fail_counts[ref] = count
+      self._retry_ref = ref
+      delay = DOWNLOAD_BACKOFF_S[count - 1]
+    self._retry_after[ref] = time.monotonic() + delay
+
+  def _queue_backup_small_model(self) -> None:
+    """modeld_v2 always loads the small slot's model as the big one's fallback and cannot start without it,
+    so a chestnut's big pick needs a small bundle even where the user chose the small Default (which only
+    stock modeld runs) or their pick cannot be downloaded. It is fetched as an automatic download and
+    marked as a stand-in, so the saved choice stays what the user made it."""
+    if not self.chestnut_owner or self.params.get("ModelManager_DownloadRef") is not None:
+      return
+    if get_selected_bundle(self.params, "chestnut") is None or get_selected_bundle(self.params, "qcom") is not None:
+      return
+    small_models = self.source_models.get("qcom", [])
+    backup = next((b for b in small_models if b.ref == DEFAULT_MODEL_REF), None) or find_default_bundle(small_models)
+    if backup is None or time.monotonic() < self._retry_after.get(backup.ref, 0.0):
+      return
+    pending = self.params.get(CARRY_OVER_KEY) or {}
+    if "qcom" in pending:
+      self.params.put(CARRY_OVER_KEY, {**pending, "qcom": {**pending["qcom"], "fallback": backup.ref}}, block=True)
+    self._auto_refs.add(backup.ref)
+    self.params.put("ModelManager_DownloadRef", backup.ref)
+
   def _process_download_requests(self) -> None:
     # loops so a ref queued during a download starts in the same tick, without
     # the bar dropping to idle for a tick between the two transfers
     last_ref = None
+    if self._retry_ref is not None and self.params.get("ModelManager_DownloadRef") != self._retry_ref:
+      self._fail_counts.pop(self._retry_ref, None)  # cancelled or replaced while it waited
+      self._auto_refs.discard(self._retry_ref)
+      self._retry_ref = None
     while (ref_to_download := self.params.get("ModelManager_DownloadRef")) is not None:
       if ref_to_download == last_ref:  # a repeating ref falls back to the next tick instead of spinning
         return
@@ -522,23 +562,24 @@ class ModelManagerSP:
           return
         resolved = (replacement, "chestnut")
       self._unresolved_ticks.pop(ref_to_download, None)
-      now = time.monotonic()
-      if now < self._retry_after.get(ref_to_download, 0.0):
+      # only a failed attempt still in the queue waits: a new pick, or one picked again, starts at once
+      if ref_to_download == self._retry_ref and time.monotonic() < self._retry_after.get(ref_to_download, 0.0):
         return
+      self._retry_ref = None
       model_to_download, source = resolved
       self._download_ref = ref_to_download
       try:
         self.download(model_to_download, Paths.model_root(), source)
         self._fail_counts.pop(ref_to_download, None)
         self._retry_after.pop(ref_to_download, None)
+        self._auto_refs.discard(ref_to_download)
       except Exception as e:
         cloudlog.exception(e)
-        cnt = self._fail_counts.get(ref_to_download, 0) + 1
-        self._fail_counts[ref_to_download] = cnt
-        delay = DOWNLOAD_BACKOFF_S[min(cnt - 1, len(DOWNLOAD_BACKOFF_S) - 1)]
-        self._retry_after[ref_to_download] = time.monotonic() + delay
+        self._download_failed(ref_to_download, e)
       finally:
-        self._release_download_ref()
+        if self._retry_ref is None:
+          self._release_download_ref()
+        self._download_ref = None
         self.selected_bundle = None
 
   def main_thread(self) -> None:
@@ -575,20 +616,11 @@ class ModelManagerSP:
         carry_over_picks(self.params, self.source_models, cleared)
         self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
         pending = self.params.get("ModelManager_CarryOver") or {}
-        qcom_protected = (
-          "qcom" in pending
-          or (saved_bundle("qcom") is not None and not self.source_models["qcom"])
-          or is_default_choice("qcom")
-        )
-        if not (qcom_protected and get_selected_bundle(self.params, "qcom") is None):
+        qcom_waiting = "qcom" in pending or (saved_bundle("qcom") is not None and not self.source_models["qcom"])
+        if not ((qcom_waiting or is_default_choice("qcom")) and get_selected_bundle(self.params, "qcom") is None):
           maybe_apply_default_model(self.params, self.source_models["qcom"])
 
-        if (self.chestnut_present and get_selected_bundle(self.params, "chestnut") is not None
-            and get_selected_bundle(self.params, "qcom") is None and not qcom_protected):
-          if self.params.get("ModelManager_DownloadRef") is None:
-            from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
-            self._auto_refs.add(DEFAULT_MODEL_REF)
-            self.params.put("ModelManager_DownloadRef", DEFAULT_MODEL_REF)
+        self._queue_backup_small_model()  # after carry_over_picks, so a pick waiting for its files goes first
 
         self._fetch_big_model_files()
         self._process_download_requests()

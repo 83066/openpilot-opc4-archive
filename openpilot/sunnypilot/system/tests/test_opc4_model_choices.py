@@ -200,3 +200,58 @@ class TestOpc4ModelChoices(unittest.TestCase):
     params.remove(QCOM)
     self.assertEqual(choices.restore_model_choices(params, self.path, model_root=model_root), [])
     self.assertIsNone(params.get(QCOM))
+
+  def _bundle(self, ref, on_disk=True):
+    root = self.path.parent / "models"
+    root.mkdir(exist_ok=True)
+    if on_disk:
+      (root / f"{ref}.pkl").write_bytes(b"ok")
+    return {"ref": ref, "internalName": ref.upper(), "models": [{"artifact": {"fileName": f"{ref}.pkl"}}]}
+
+  def test_only_consecutive_catalog_misses_retire_a_pick(self):
+    params = FakeParams({QCOM: self._bundle("mine")})
+    choices.record_manual_choice(params, "qcom", self.path, model_root=self.path.parent / "models")
+    for _ in range(4):
+      self.assertFalse(choices.mark_catalog_missing("qcom", "mine", self.path))
+      self.assertIsNone(choices.relist_saved_pick("qcom", {"other"}, self.path))
+      self.assertEqual(choices.relist_saved_pick("qcom", {"mine", "other"}, self.path), {"ref": "mine", "internalName": "MINE"})
+      self.assertIsNone(choices.relist_saved_pick("qcom", {"mine"}, self.path))  # nothing left to forget
+    self.assertEqual(choices.saved_bundle("qcom", self.path)["ref"], "mine")
+
+  def test_a_retired_pick_listed_again_is_restored(self):
+    root = self.path.parent / "models"
+    params = FakeParams({QCOM: self._bundle("mine")})
+    choices.record_manual_choice(params, "qcom", self.path, model_root=root)
+    for _ in range(2):
+      choices.mark_catalog_missing("qcom", "mine", self.path)
+    self.assertIsNone(choices.saved_bundle("qcom", self.path))
+    self.assertIsNotNone(choices.relist_saved_pick("qcom", {"mine"}, self.path))
+    params.remove(QCOM)
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["qcom"])
+
+  def test_a_big_pick_without_files_keeps_its_slot(self):
+    # left empty, params migration would put the small model there; the manager fetches the files instead
+    root = self.path.parent / "models"
+    params = FakeParams({CHESTNUT: self._bundle("big", on_disk=False)})
+    choices.record_manual_choice(params, "chestnut", self.path, model_root=root)
+    params.remove(CHESTNUT)
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["chestnut"])
+    self.assertEqual(params.get(CHESTNUT)["ref"], "big")
+    self.assertIsNone(params.get(choices.CARRY_OVER_KEY))
+
+  def test_the_pick_before_a_lost_one_stands_in_for_it(self):
+    root = self.path.parent / "models"
+    params = FakeParams()
+    for ref in ("first", "second"):
+      params.put(QCOM, self._bundle(ref))
+      choices.record_manual_choice(params, "qcom", self.path, model_root=root)
+    params.remove(QCOM)
+    (root / "second.pkl").unlink()
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["qcom"])
+    self.assertEqual(params.get(QCOM)["ref"], "first")
+    self.assertEqual(params.get(choices.CARRY_OVER_KEY)["qcom"], {"ref": "second", "internalName": "SECOND", "fallback": "first"})
+    # deleting the stand-in's file forgets it too
+    choices.forget_file("first.pkl", self.path)
+    params.remove(QCOM)
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), [])
+    self.assertEqual(params.get(choices.CARRY_OVER_KEY)["qcom"], {"ref": "second", "internalName": "SECOND"})

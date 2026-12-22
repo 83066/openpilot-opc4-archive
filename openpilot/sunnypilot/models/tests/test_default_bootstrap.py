@@ -11,6 +11,7 @@ from openpilot.sunnypilot.models import default_bootstrap
 from openpilot.sunnypilot.models.default_bootstrap import (CARRY_OVER_KEY, DEFAULT_MODEL_SHORT_NAME, carry_over_picks,
                                                             find_default_bundle, maybe_apply_default_model)
 from openpilot.sunnypilot.models.helpers import REQUIRED_JSON_VERSION
+from openpilot.sunnypilot.system import opc4_model_choices
 
 FM_REF = "b74f5189a74446015c0cf78a4a9f0134a347ae3b"
 
@@ -185,3 +186,30 @@ class TestCarryOverPicks:
     carry_over_picks(params, {"qcom": _available_with_fm(), "chestnut": []}, {})
     assert params.get("ModelManager_DownloadRef") is None
     assert params.get(CARRY_OVER_KEY) is None
+
+  def test_a_stand_in_does_not_end_the_wait_for_the_pick(self):
+    slot = stored("stand-in", "NV", REQUIRED_JSON_VERSION)
+    params = FakeParams({QCOM: slot, CARRY_OVER_KEY: {"qcom": {"ref": FM_REF, "internalName": "FM", "fallback": "stand-in"}}})
+    carry_over_picks(params, {"qcom": _available_with_fm(), "chestnut": []}, {})
+    assert params.get("ModelManager_DownloadRef") == FM_REF
+    assert params.get(QCOM) == slot
+    # any other bundle in the slot is the pick itself or a newer one
+    params.put(QCOM, stored("aaaa", "C210M", REQUIRED_JSON_VERSION))
+    carry_over_picks(params, {"qcom": _available_with_fm(), "chestnut": []}, {})
+    assert params.get(CARRY_OVER_KEY) is None
+
+  def test_a_cleared_stand_in_does_not_replace_the_pick(self):
+    params = FakeParams({QCOM: stored("stand-in", "NV"),
+                         CARRY_OVER_KEY: {"qcom": {"ref": FM_REF, "internalName": "FM", "fallback": "stand-in"}}})
+    carry_over_picks(params, {"qcom": [], "chestnut": []}, cleared_by_validation(params))
+    assert params.get(CARRY_OVER_KEY) == {"qcom": {"ref": FM_REF, "internalName": "FM"}}
+
+  def test_a_pick_listed_again_is_queued_again(self, monkeypatch):
+    monkeypatch.setattr(opc4_model_choices, "relist_saved_pick",
+                        lambda source, refs: {"ref": FM_REF, "internalName": "FM"} if source == "qcom" else None)
+    for slot, pending in ((None, {}), (stored("stand-in", "NV", REQUIRED_JSON_VERSION), {"fallback": "stand-in"})):
+      default_bootstrap._carry_over_queued.clear()
+      params = FakeParams({QCOM: slot} if slot else {})
+      carry_over_picks(params, {"qcom": _available_with_fm(), "chestnut": []}, {})
+      assert params.get("ModelManager_DownloadRef") == FM_REF
+      assert params.get(CARRY_OVER_KEY) == {"qcom": {"ref": FM_REF, "internalName": "FM", **pending}}
