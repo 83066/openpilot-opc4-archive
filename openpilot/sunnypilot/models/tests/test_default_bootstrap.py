@@ -23,6 +23,9 @@ class FakeBundle:
     self.ref = ref
     self.displayName = display_name or internal_name
 
+  def to_dict(self):
+    return {"ref": self.ref, "internalName": self.internalName}
+
 
 class FakeParams:
   """dict-backed stand-in for the get/put surface the bootstrap uses"""
@@ -229,3 +232,15 @@ def test_the_queued_default_is_reported_as_automatic():
   params = FakeParams()
   assert maybe_apply_default_model(params, _available_with_fm()) == FM_REF
   assert maybe_apply_default_model(params, _available_with_fm()) is None
+
+def test_isolated_default_is_not_requeued_until_cooldown_ends(monkeypatch):
+  params = FakeParams()
+  bundles = _available_with_fm()
+  monkeypatch.setattr(default_bootstrap, "is_set_aside", lambda source, raw: source == "qcom" and raw["ref"] == FM_REF)
+  assert maybe_apply_default_model(params, bundles) is None
+  assert not params.get_bool("DefaultModelApplied")
+  carry_over_picks(params, {"qcom": bundles}, {"qcom": stored(FM_REF, "FM")})
+  assert params.get("ModelManager_DownloadRef") is None
+  assert FM_REF not in default_bootstrap._carry_over_queued
+  monkeypatch.setattr(default_bootstrap, "is_set_aside", lambda *_: False)
+  assert maybe_apply_default_model(params, bundles) == FM_REF

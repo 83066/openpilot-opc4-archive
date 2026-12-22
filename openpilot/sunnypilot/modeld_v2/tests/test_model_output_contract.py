@@ -60,6 +60,24 @@ def with_shape(name, shape, dtype=np.float32):
 
 
 class TestGoodOutputs(OpenpilotTestCase):
+  def test_saturated_disengagement_stays_finite(self):
+    state = PublishState()
+    outputs = model_outputs()
+    outputs["meta"][0, Meta.BRAKE_DISENGAGE] = 1.0
+    with np.errstate(divide="raise", invalid="raise"):
+      modeld.messages_from_output(outputs, lambda _: log.ModelDataV2.Action(), state, 40, 40, 40, 0., 1, 0.026, True, 0, Meta)
+    assert np.isfinite(state.disengage_buffer).all()
+    assert np.all(state.disengage_buffer[-ModelConstants.DISENGAGE_WIDTH:] == 1.)
+
+  def test_raw_predictions_are_optional(self, monkeypatch):
+    from openpilot.sunnypilot.modeld_v2 import fill_model_msg
+    monkeypatch.setattr(fill_model_msg, "SEND_RAW_PRED", True)
+    outputs = model_outputs()
+    assert not publish(outputs)[1].modelV2.rawPredictions
+    outputs["raw_pred"] = np.arange(4, dtype=np.float32)
+    assert publish(outputs)[1].modelV2.rawPredictions == outputs["raw_pred"].tobytes()
+
+
   @parameterized.expand([(layout, g, c) for layout in LAYOUTS for g in (9, 12) for c in (ModelConstants, SplitModelConstants)])
   def test_every_layout_is_accepted_and_fills_whole_messages(self, layout, generation, constants):
     for seed in (None, 1):

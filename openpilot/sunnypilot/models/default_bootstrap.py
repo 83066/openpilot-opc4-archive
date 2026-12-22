@@ -23,6 +23,7 @@ import hashlib
 from openpilot.common.swaglog import cloudlog
 from openpilot.cereal import custom
 from openpilot.sunnypilot import jetlink_adapter
+from openpilot.sunnypilot.system.opc4_model_choices import is_set_aside
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle
 
 # Firehose Model in sunnypilot's driving_models manifest. Matched by short name rather than
@@ -53,7 +54,7 @@ def maybe_apply_default_model(params, available_bundles: list["custom.ModelManag
 
   # offline or manifest not fetched yet: retry next loop
   bundle = find_default_bundle(available_bundles)
-  if bundle is None:
+  if bundle is None or is_set_aside("qcom", bundle.to_dict()):
     return None
 
   params.put("ModelManager_DownloadRef", bundle.ref)
@@ -118,6 +119,8 @@ def carry_over_picks(params, source_bundles: dict[str, list["custom.ModelManager
       del pending[source]
       changed = True
     elif match.ref not in _carry_over_queued and params.get("ModelManager_DownloadRef") is None:
+      if source == "qcom" and is_set_aside(source, match.to_dict()):
+        continue
       _carry_over_queued.add(match.ref)
       params.put("ModelManager_DownloadRef", match.ref)
       cloudlog.warning(f"Carrying the {source} pick {match.displayName} over to the new catalog (queued ref {match.ref})")

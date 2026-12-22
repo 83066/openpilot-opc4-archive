@@ -31,7 +31,7 @@ def all_finite(outputs) -> bool:
     return False
   for v in outputs.values():
     if isinstance(v, np.ndarray):
-      if not np.issubdtype(v.dtype, np.number) or not np.all(np.isfinite(v)):
+      if v.dtype.kind not in "iufc" or not np.isfinite(v).all():
         return False
   return True
 
@@ -67,24 +67,32 @@ class BadModelOutput(RuntimeError):
   """The model ran, but its output cannot be driven on or published."""
 
 
+def _shape_problem(name, arr, shape) -> str | None:
+  if not isinstance(arr, np.ndarray):
+    return f"{name} is missing"
+  if arr.dtype.kind != 'f':
+    return f"{name} is {arr.dtype}"
+  if arr.shape != shape:
+    return f"{name} has shape {arr.shape}, not {shape}"
+  return None
+
+
 def output_problem(outputs) -> str | None:
   """Why this output cannot be used, or None. Cheap enough for every frame."""
   if not isinstance(outputs, dict) or not outputs:
     return "no output"
-  expected = REQUIRED_SHAPES | {k: v for k, v in OPTIONAL_SHAPES.items() if k in outputs}
+  for name, shape in REQUIRED_SHAPES.items():
+    if (problem := _shape_problem(name, outputs.get(name), shape)) is not None:
+      return problem
+  for name, shape in OPTIONAL_SHAPES.items():
+    if name in outputs and (problem := _shape_problem(name, outputs[name], shape)) is not None:
+      return problem
   if 'sim_pose' in outputs:
-    expected['sim_pose_stds'] = OPTIONAL_SHAPES['sim_pose']
-  for name in (*expected, 'meta'):
-    arr = outputs.get(name)
-    if not isinstance(arr, np.ndarray):
-      return f"{name} is missing"
-    if not np.issubdtype(arr.dtype, np.floating):
-      return f"{name} is {arr.dtype}"
-    if name == 'meta':
-      if arr.ndim != 2 or arr.shape[0] != 1 or arr.shape[1] < META_MIN_WIDTH:
-        return f"meta has shape {arr.shape}"
-    elif arr.shape != expected[name]:
-      return f"{name} has shape {arr.shape}, not {expected[name]}"
+    if (problem := _shape_problem('sim_pose_stds', outputs.get('sim_pose_stds'), OPTIONAL_SHAPES['sim_pose'])) is not None:
+      return problem
+  meta = outputs.get('meta')
+  if not isinstance(meta, np.ndarray) or meta.dtype.kind != 'f' or meta.ndim != 2 or meta.shape[0] != 1 or meta.shape[1] < META_MIN_WIDTH:
+    return "missing or invalid meta"
   return None if all_finite(outputs) else "not finite"
 
 
@@ -165,7 +173,7 @@ class ChestnutRecovery:
         with self._lock:
           self._ready = big_model
         return
-    self._log(f"chestnut recovery gave up after {MAX_ATTEMPTS} probes; small model until restart")
+    self._log(f"chestnut recovery gave up after {MAX_ATTEMPTS} probes; GPU unavailable until restart")
 
   def take_ready(self):
     """Called every frame by the driving loop: the healthy big model once, else None."""

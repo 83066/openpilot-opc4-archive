@@ -46,7 +46,7 @@ from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 
-from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
+from openpilot.sunnypilot.modeld_v2.fill_model_msg import SEND_RAW_PRED, fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants, meta_constants_of
@@ -212,6 +212,8 @@ class ModelState(ModelStateBase):
         raise RuntimeError("model output not finite")
       sliced = {k: model_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_outputs(sliced)
+      if SEND_RAW_PRED:
+        outputs["raw_pred"] = model_output.copy()
       if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
         (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
           model_output[self.vision_output_slices['hidden_state']]
@@ -219,6 +221,8 @@ class ModelState(ModelStateBase):
       vision_output = raw_outputs[0].numpy().flatten()
       vision_sliced = {k: vision_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_vision_outputs(vision_sliced)
+      if SEND_RAW_PRED:
+        raw_parts = [vision_output]
 
       if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
         (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
@@ -226,6 +230,8 @@ class ModelState(ModelStateBase):
 
       for i, policy_slices in enumerate(self._policy_slices_list):
         policy_output = raw_outputs[i + 1].numpy().flatten()
+        if SEND_RAW_PRED:
+          raw_parts.append(policy_output)
         policy_sliced = {k: policy_output[np.newaxis, v] for k, v in policy_slices.items()}
         parsed = self.parser.parse_policy_outputs(policy_sliced)
         if 'off' in self._policy_keys[i] and self._has_on_policy:
@@ -235,6 +241,8 @@ class ModelState(ModelStateBase):
 
         outputs.update(parsed)
 
+      if SEND_RAW_PRED:
+        outputs["raw_pred"] = np.concatenate(raw_parts)
       if 'planplus' in outputs and 'plan' in outputs:
         outputs['plan'] = outputs['plan'] + outputs['planplus']
 
@@ -583,6 +591,10 @@ def main(demo=False):
       meta_extra = meta_main
 
     if (back := recovery.take_ready()) is not None:
+      if model is None:
+        # No frames were published during the outage. Discard pre-gap smoothing and confidence history.
+        prev_action = log.ModelDataV2.Action()
+        publish_state = PublishState()
       model = back
       params.put_bool("ChestnutActive", True)
       if chestnut_state is not None:
@@ -590,6 +602,11 @@ def main(demo=False):
       run_count = 0
       running_model.set(model, small_backup_ready=small_model is not None)
       cloudlog.warning(f"chestnut recovered, back on the big model (recovery {recovery.recoveries})")
+
+    if model is None:
+      # Only the recovery worker may use the failed GPU. Keep draining camera frames without publishing.
+      last_vipc_frame_id = meta_main.frame_id
+      continue
 
     sm.update(0)
     desire = DH.desire
@@ -653,6 +670,8 @@ def main(demo=False):
                        run_count % round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None)
       model_execution_time = time.perf_counter() - mt1
+      if model_output is None and CHESTNUT and model.chestnut:
+        raise RuntimeError("Chestnut returned no inference output")
       if jetlink_adapter.handed_over(model):
         run_count, frame_drop_ratio = 0, 0.
       messages = None
@@ -681,18 +700,18 @@ def main(demo=False):
         continue
       if not model.chestnut:
         raise
-      cloudlog.exception("big model failed, fall back to small")
+      cloudlog.exception("Chestnut failed, starting background recovery")
       params.put_bool("ChestnutActive", False)
-      if small_model is None:
-        running_model.clear()
-        cloudlog.error("big model failed and no verified small backup is available")
-        raise
-      recovery.failed(model)  # re-tested in the background; back on the big model as soon as it is healthy
-      model = small_model
       if chestnut_state is not None:
         chestnut_state.big = False
-      running_model.set(model, fallback_reason="chestnut_failed", small_backup_ready=True)
+      recovery.failed(model)
+      model = small_model
       run_count = 0
+      if model is None:
+        running_model.clear()
+        cloudlog.error("No verified small backup: model messages suspended pending GPU recovery")
+      else:
+        running_model.set(model, fallback_reason="chestnut_failed", small_backup_ready=True)
 
     if messages is not None:
       prev_action, modelv2_send, drivingdata_send, posenet_send = messages

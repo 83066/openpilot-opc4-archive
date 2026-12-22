@@ -138,7 +138,7 @@ class TestModeldLoop(OpenpilotTestCase):
   def test_a_bad_output_from_the_big_model_switches_to_the_small_one_and_back(self, tmp_path, monkeypatch):
     nan = {**GOOD, "plan": np.full_like(GOOD["plan"], np.nan)}
     without = {k: v for k, v in GOOD.items() if k != "plan_stds"}
-    for bad in (RuntimeError("AMD failed"), {**GOOD, "lane_lines": np.zeros((1, 1), np.float32)},
+    for bad in (None, RuntimeError("AMD failed"), {**GOOD, "lane_lines": np.zeros((1, 1), np.float32)},
                 {**GOOD, "action": np.zeros((1, 2, 2), np.float32)}, without, nan, {}):
       frames, failures = self.drive(monkeypatch, tmp_path, 8, small=[GOOD], big=[GOOD, GOOD, bad, GOOD], ready_after=2)
       assert failures == ["big"], bad
@@ -170,3 +170,24 @@ class TestModeldLoop(OpenpilotTestCase):
       raise AssertionError("went on")
     except RuntimeError as e:
       assert "QCOM" in str(e)
+
+  def test_no_backup_waits_for_verified_gpu_without_reusing_frames(self, tmp_path, monkeypatch):
+    for bad in (None, RuntimeError("USB lost")):
+      frames, failures = self.drive(monkeypatch, tmp_path, 7, small=None, big=[GOOD, bad, GOOD], ready_after=2)
+      assert failures == ["big"]
+      assert frames == [(1, "big"), (5, "big"), (6, "big"), (7, "big")]
+      assert self.models[True].runs == 5
+      assert json.loads(self.state.read_text())["small_backup_ready"] is False
+
+  def test_persistent_gpu_failure_clears_state_and_suppresses_output(self, tmp_path, monkeypatch):
+    frames, failures = self.drive(monkeypatch, tmp_path, 12, small=None, big=[GOOD, None])
+    assert frames == [(1, "big")] and failures == ["big"]
+    assert self.models[True].runs == 2
+    assert not self.state.exists()
+    assert [c.args[1] for c in self.params.put_bool.call_args_list if c.args[0] == "ChestnutActive"][-1] is False
+
+  def test_repeated_loss_and_recovery_without_backup(self, tmp_path, monkeypatch):
+    frames, failures = self.drive(monkeypatch, tmp_path, 8, small=None,
+                                  big=[GOOD, None, GOOD, RuntimeError("USB timeout"), GOOD], ready_after=1)
+    assert frames == [(1, "big"), (4, "big"), (7, "big"), (8, "big")]
+    assert failures == ["big", "big"]

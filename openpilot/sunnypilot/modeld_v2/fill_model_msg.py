@@ -181,7 +181,10 @@ def fill_model_msg(base_msg: capnp._DynamicStructBuilder, extended_msg: capnp._D
     steer_override_probs = net_output_data['meta'][0,model_meta.STEER_OVERRIDE]
     any_disengage_probs = 1-((1-brake_disengage_probs)*(1-gas_disengage_probs)*(1-steer_override_probs))
     # independent disengage prob for each 2s slice
-    ind_disengage_probs = np.r_[any_disengage_probs[0], np.diff(any_disengage_probs) / (1 - any_disengage_probs[:-1])]
+    # Once disengagement is certain the conditional probability is undefined. Keep that slice conservative.
+    remaining = 1 - any_disengage_probs[:-1]
+    conditional = np.divide(np.diff(any_disengage_probs), remaining, out=np.ones_like(remaining), where=remaining > 0)
+    ind_disengage_probs = np.r_[any_disengage_probs[0], conditional]
     # rolling buf for 2, 4, 6, 8, 10s
     publish_state.disengage_buffer[:-ModelConstants.DISENGAGE_WIDTH] = publish_state.disengage_buffer[ModelConstants.DISENGAGE_WIDTH:]
     publish_state.disengage_buffer[-ModelConstants.DISENGAGE_WIDTH:] = ind_disengage_probs
@@ -197,8 +200,8 @@ def fill_model_msg(base_msg: capnp._DynamicStructBuilder, extended_msg: capnp._D
     modelV2.confidence = ConfidenceClass.red
 
   # raw prediction if enabled
-  if SEND_RAW_PRED:
-    modelV2.rawPredictions = net_output_data['raw_pred'].tobytes()
+  if SEND_RAW_PRED and isinstance(raw := net_output_data.get('raw_pred'), np.ndarray):
+    modelV2.rawPredictions = raw.tobytes()
 
 def fill_pose_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, np.ndarray],
                   vipc_frame_id: int, vipc_dropped_frames: int, timestamp_eof: int, live_calib_seen: bool) -> None:
