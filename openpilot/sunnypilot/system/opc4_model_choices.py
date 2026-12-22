@@ -489,8 +489,6 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
     if held is not None:
       # asked for the big one too: its files are hashed here once if they changed, and not in the manager's loop
       intact = isinstance(held, dict) and _bundle_files_ready(held, root)
-      if source == "chestnut":
-        continue
       if intact:
         if _failed_run(lg, source, held) is not None:
           fallback = next(iter(_runnable_fallbacks(lg, source, root, exclude_ref=held.get("ref"))), None)
@@ -498,9 +496,11 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
             params.put(key, fallback, block=True)
             restored.append(source)
           elif _is_set_aside(lg, source, held):
-            # empty, the slot runs the built-in Default, or with a big model gets another one (_ensure_backup_small_model)
+            # empty, the slot runs the built-in Default, or gets a working backup/default from manager
             params.remove(key)
             carry_changed |= carry_over.pop(source, None) is not None
+        continue
+      if source == "chestnut":
         continue
     saved = data.get(source)
     saved = saved if isinstance(saved, dict) else {}
@@ -508,7 +508,7 @@ def restore_model_choices(params, path: Path = CHOICES_PATH, model_root: str | P
     if not isinstance(pick, dict) or not pick.get("ref"):
       pick = None
     if pick is not None and _bundle_files_ready(pick, root):
-      if source == "qcom" and _failed_run(lg, source, pick) is not None:
+      if _failed_run(lg, source, pick) is not None:
         # Keep the user's desired pick in opc4_model_choices.json, but prefer a verified backup over
         # repeatedly booting onto a model whose exact files already failed runtime verification.
         fallback = next(iter(_runnable_fallbacks(lg, source, root, exclude_ref=pick["ref"])), None)

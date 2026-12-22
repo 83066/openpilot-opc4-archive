@@ -135,6 +135,8 @@ class ChestnutRecovery:
     self._lock = threading.Lock()
     self._ready = None
     self._thread: threading.Thread | None = None
+    self._failed_big = None
+    self._gave_up = False
     self.attempts = 0
     self.recoveries = 0
     self._relapses = 0
@@ -142,46 +144,86 @@ class ChestnutRecovery:
 
   @property
   def busy(self) -> bool:
-    return self._thread is not None and self._thread.is_alive()
+    with self._lock:
+      return self._thread is not None and self._thread.is_alive()
+
+  @property
+  def has_failed_big(self) -> bool:
+    with self._lock:
+      return self._failed_big is not None
 
   def failed(self, big_model) -> None:
     """The driving loop just dropped big_model: start re-testing it."""
-    if self.busy:
-      return
     with self._lock:
+      if self._thread is not None and self._thread.is_alive():
+        return
       self._ready = None
-    self.attempts = 0
-    relapsed = self._recovered_at is not None and time.monotonic() - self._recovered_at < RELAPSE_S
-    self._relapses = self._relapses + 1 if relapsed else 0
-    if self._start_thread:
-      self._thread = threading.Thread(target=self.run, args=(big_model,), name="chestnut_recovery", daemon=True)
-      self._thread.start()
+      self._failed_big = big_model
+      self._gave_up = False
+      self.attempts = 0
+      relapsed = self._recovered_at is not None and time.monotonic() - self._recovered_at < RELAPSE_S
+      self._relapses = self._relapses + 1 if relapsed else 0
+      if not self._start_thread:
+        return
+      thread = threading.Thread(target=self.run, args=(big_model,), name="chestnut_recovery", daemon=True)
+      self._thread = thread
+    thread.start()
+
+  def restart_if_gave_up(self) -> bool:
+    """Restart background recovery after USB reconnect if an earlier recovery gave up."""
+    with self._lock:
+      if not self._gave_up or self._failed_big is None or (self._thread is not None and self._thread.is_alive()):
+        return False
+      big_model = self._failed_big
+      self._gave_up = False
+      self._relapses = 0
+      self._ready = None
+      self.attempts = 0
+      if not self._start_thread:
+        return True
+      thread = threading.Thread(target=self.run, args=(big_model,), name="chestnut_recovery", daemon=True)
+      self._thread = thread
+    self._log("chestnut USB reconnected; restarting recovery probes")
+    thread.start()
+    return True
 
   def run(self, big_model) -> None:
     _background_priority()
-    for i in range(MAX_ATTEMPTS):
-      self._sleep(BACKOFF_S[min(i + self._relapses, len(BACKOFF_S) - 1)])
-      self.attempts = i + 1
-      st = time.monotonic()
-      try:
-        ok = self._probe(big_model)
-      except Exception as e:  # any GPU error is a failed probe
-        ok = False
-        self._log(f"chestnut recovery probe {i + 1} raised: {e}")
-      self._log(f"chestnut recovery probe {i + 1}: {'healthy' if ok else 'failed'} in {time.monotonic() - st:.2f} s")
-      if ok:
+    with self._lock:
+      relapses = self._relapses
+    try:
+      for i in range(MAX_ATTEMPTS):
+        self._sleep(BACKOFF_S[min(i + relapses, len(BACKOFF_S) - 1)])
         with self._lock:
-          self._ready = big_model
-        return
-    self._log(f"chestnut recovery gave up after {MAX_ATTEMPTS} probes; GPU unavailable until restart")
+          self.attempts = i + 1
+        st = time.monotonic()
+        try:
+          ok = self._probe(big_model)
+        except Exception as e:  # any GPU error is a failed probe
+          ok = False
+          self._log(f"chestnut recovery probe {i + 1} raised: {e}")
+        self._log(f"chestnut recovery probe {i + 1}: {'healthy' if ok else 'failed'} in {time.monotonic() - st:.2f} s")
+        if ok:
+          with self._lock:
+            self._ready = big_model
+            self._gave_up = False
+          return
+      with self._lock:
+        self._gave_up = True
+      self._log(f"chestnut recovery gave up after {MAX_ATTEMPTS} probes; waiting for USB reconnect or restart")
+    finally:
+      with self._lock:
+        if self._thread is threading.current_thread():
+          self._thread = None
 
   def take_ready(self):
     """Called every frame by the driving loop: the healthy big model once, else None."""
-    if self._ready is None:
-      return None
     with self._lock:
+      if self._ready is None:
+        return None
       big, self._ready = self._ready, None
-    if big is not None:
+      self._failed_big = None
+      self._gave_up = False
       self.recoveries += 1
       self._recovered_at = time.monotonic()
-    return big
+      return big

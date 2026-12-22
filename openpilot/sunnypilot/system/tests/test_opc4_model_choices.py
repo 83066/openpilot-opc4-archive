@@ -481,3 +481,25 @@ class TestOpc4ModelChoices(unittest.TestCase):
     choices.restore_model_choices(params, self.path, model_root=root)
     self.assertEqual(params.get(QCOM)["ref"], "only")
     self.assertIsNone(choices.failed_pick("qcom", self.path))
+
+  def test_chestnut_failed_model_uses_backup_and_quarantine(self):
+    root = self.path.parent / "models"
+    params = FakeParams()
+    self._pick(params, "chestnut", self._bundle("big_ok"))
+    choices.record_run("chestnut", "big_ok", True, self.path)
+    self._pick(params, "chestnut", self._bundle("big_bad"))
+    choices.record_run("chestnut", "big_bad", False, self.path)
+    self.assertEqual(choices.restore_model_choices(params, self.path, model_root=root), ["chestnut"])
+    self.assertEqual(params.get(CHESTNUT)["ref"], "big_ok")
+    self.assertEqual(choices.saved_bundle("chestnut", self.path)["ref"], "big_bad")
+
+    c2 = self.path.parent / "c2.json"
+    p2 = FakeParams()
+    p2.put(CHESTNUT, self._bundle("big_only"))
+    (root / "big_only.pkl").write_bytes(b"ok")
+    choices.record_manual_choice(p2, "chestnut", c2, model_root=root)
+    choices.record_run("chestnut", "big_only", False, c2)
+    choices.record_run("chestnut", "big_only", False, c2)
+    choices.restore_model_choices(p2, c2, model_root=root)
+    self.assertIsNone(p2.get(CHESTNUT))
+    self.assertEqual(choices.saved_bundle("chestnut", c2)["ref"], "big_only")

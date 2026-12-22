@@ -93,9 +93,17 @@ class TestModeldLoop(OpenpilotTestCase):
       recoveries = 0
       def __init__(self, *_, **__):
         self.failed_model, self.waited = None, 0
+      @property
+      def busy(self):
+        return self.failed_model is not None
+      @property
+      def has_failed_big(self):
+        return self.failed_model is not None
       def failed(self, model):
         failures.append(model.model_ref)
         self.failed_model, self.waited = model, 0
+      def restart_if_gave_up(self):
+        return False
       def take_ready(self):
         self.waited += 1
         if self.failed_model is None or ready_after is None or self.waited <= ready_after:
@@ -191,3 +199,18 @@ class TestModeldLoop(OpenpilotTestCase):
                                   big=[GOOD, None, GOOD, RuntimeError("USB timeout"), GOOD], ready_after=1)
     assert frames == [(1, "big"), (4, "big"), (7, "big"), (8, "big")]
     assert failures == ["big", "big"]
+
+  def test_backup_small_model_exception_does_not_kill_gpu_recovery(self, tmp_path, monkeypatch):
+    frames, failures = self.drive(monkeypatch, tmp_path, 7,
+                                  small=[RuntimeError("QCOM backup failed")],
+                                  big=[GOOD, RuntimeError("AMD USB glitch"), GOOD], ready_after=2)
+    assert failures == ["big"]
+    assert frames == [(1, "big"), (5, "big"), (6, "big"), (7, "big")]
+
+  def test_consecutive_bad_outputs_without_backup_escalate_to_recovery(self, tmp_path, monkeypatch):
+    bad = {**GOOD, "plan": np.zeros((1, 34, 15), np.float32)}
+    frames, failures = self.drive(monkeypatch, tmp_path, 10, small=None,
+                                  big=[GOOD, bad, bad, bad, bad, bad, GOOD], ready_after=1)
+    assert failures == ["big"]
+    assert frames[0] == (1, "big")
+    assert any(f[1] == "big" and f[0] > 6 for f in frames)

@@ -208,28 +208,41 @@ class ModelState(ModelStateBase):
 
     if self._combined_model_type == 'supercombo':
       model_output = raw_outputs.numpy().flatten()
-      if self.chestnut and not np.all(np.isfinite(model_output)):
-        raise RuntimeError("model output not finite")
+      if not np.isfinite(model_output).all():
+        if self.chestnut:
+          raise RuntimeError("model output not finite")
+        raise BadModelOutput("small model raw output not finite")
       sliced = {k: model_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_outputs(sliced)
       if SEND_RAW_PRED:
-        outputs["raw_pred"] = model_output.copy()
+        outputs["raw_pred"] = np.ascontiguousarray(model_output, dtype=np.float32)
       if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
         (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
           model_output[self.vision_output_slices['hidden_state']]
     else:
       vision_output = raw_outputs[0].numpy().flatten()
+      if not np.isfinite(vision_output).all():
+        if self.chestnut:
+          raise RuntimeError("vision output not finite")
+        raise BadModelOutput("small model vision output not finite")
       vision_sliced = {k: vision_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_vision_outputs(vision_sliced)
       if SEND_RAW_PRED:
         raw_parts = [vision_output]
+
+      policy_outputs = [raw_outputs[i + 1].numpy().flatten() for i in range(len(self._policy_slices_list))]
+      for policy_output in policy_outputs:
+        if not np.isfinite(policy_output).all():
+          if self.chestnut:
+            raise RuntimeError("policy output not finite")
+          raise BadModelOutput("small model policy output not finite")
 
       if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
         (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
           vision_output[self.vision_output_slices['hidden_state']]
 
       for i, policy_slices in enumerate(self._policy_slices_list):
-        policy_output = raw_outputs[i + 1].numpy().flatten()
+        policy_output = policy_outputs[i]
         if SEND_RAW_PRED:
           raw_parts.append(policy_output)
         policy_sliced = {k: policy_output[np.newaxis, v] for k, v in policy_slices.items()}
@@ -242,7 +255,7 @@ class ModelState(ModelStateBase):
         outputs.update(parsed)
 
       if SEND_RAW_PRED:
-        outputs["raw_pred"] = np.concatenate(raw_parts)
+        outputs["raw_pred"] = np.ascontiguousarray(np.concatenate(raw_parts), dtype=np.float32)
       if 'planplus' in outputs and 'plan' in outputs:
         outputs['plan'] = outputs['plan'] + outputs['planplus']
 
@@ -556,6 +569,9 @@ def main(demo=False):
     return chestnut_recovery.probe(big, clear_error, time.perf_counter)
   recovery = chestnut_recovery.ChestnutRecovery(probe_big, log=cloudlog.warning)
   bad_frames = 0  # in a row, with no other model to switch to
+  none_frames = 0  # consecutive None outputs from small model (not jetlink handover)
+  BAD_FRAMES_ESCALATE = 5
+  prev_chestnut_present = CHESTNUT
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -590,6 +606,13 @@ def main(demo=False):
       buf_extra = buf_main
       meta_extra = meta_main
 
+    sm.update(0)
+    if CHESTNUT and sm.updated["deviceState"]:
+      cur_chestnut_present = bool(sm["deviceState"].chestnutPresent)
+      if cur_chestnut_present and not prev_chestnut_present and hasattr(recovery, "restart_if_gave_up"):
+        recovery.restart_if_gave_up()
+      prev_chestnut_present = cur_chestnut_present
+
     if (back := recovery.take_ready()) is not None:
       if model is None:
         # No frames were published during the outage. Discard pre-gap smoothing and confidence history.
@@ -600,6 +623,8 @@ def main(demo=False):
       if chestnut_state is not None:
         chestnut_state.big = True
       run_count = 0
+      bad_frames = 0
+      none_frames = 0
       running_model.set(model, small_backup_ready=small_model is not None)
       cloudlog.warning(f"chestnut recovered, back on the big model (recovery {recovery.recoveries})")
 
@@ -608,7 +633,6 @@ def main(demo=False):
       last_vipc_frame_id = meta_main.frame_id
       continue
 
-    sm.update(0)
     desire = DH.desire
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
@@ -675,7 +699,13 @@ def main(demo=False):
       if jetlink_adapter.handed_over(model):
         run_count, frame_drop_ratio = 0, 0.
       messages = None
-      if model_output is not None:
+      if model_output is None:
+        if not model.chestnut:
+          none_frames += 1
+          if none_frames >= model.constants.MODEL_FREQ:
+            raise BadModelOutput(f"small model returned no inference output for {none_frames} frames")
+      else:
+        none_frames = 0
         if not sm['carControl'].latActive:
           prev_action.desiredCurvature = sm['controlsState'].curvature
 
@@ -687,18 +717,39 @@ def main(demo=False):
         messages = messages_from_output(model_output, get_action, publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                                         frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen,
                                         vipc_dropped_frames, meta_constants_of(model, meta_constants))
-      bad_frames = 0
+        bad_frames = 0
     except Exception as e:
       messages = None
-      if isinstance(e, BadModelOutput) and (not model.chestnut or small_model is None):
-        # nothing to switch to: publish nothing, which selfdrived reports as a missing model, and keep trying.
-        # Exiting would end the drive's model for good, and with it a big model on its way back
-        if bad_frames % model.constants.MODEL_FREQ == 0:
-          cloudlog.error(f"model frame dropped ({bad_frames + 1} in a row): {e}")
-        bad_frames += 1
-        last_vipc_frame_id = meta_main.frame_id
-        continue
+      chestnut_recovering = bool(CHESTNUT and (getattr(recovery, "busy", False) or getattr(recovery, "has_failed_big", False)))
+      if isinstance(e, BadModelOutput):
+        if model.chestnut and small_model is None and bad_frames + 1 < BAD_FRAMES_ESCALATE:
+          if bad_frames % model.constants.MODEL_FREQ == 0:
+            cloudlog.error(f"model frame dropped ({bad_frames + 1} in a row): {e}")
+          bad_frames += 1
+          last_vipc_frame_id = meta_main.frame_id
+          continue
+        if not model.chestnut:
+          if bad_frames % model.constants.MODEL_FREQ == 0:
+            cloudlog.error(f"model frame dropped ({bad_frames + 1} in a row): {e}")
+          bad_frames += 1
+          if chestnut_recovering and bad_frames >= BAD_FRAMES_ESCALATE:
+            cloudlog.error("Backup small model persistently unusable; suspending messages pending GPU recovery")
+            small_model = None
+            model = None
+            running_model.clear()
+            bad_frames = 0
+          last_vipc_frame_id = meta_main.frame_id
+          continue
       if not model.chestnut:
+        if chestnut_recovering:
+          # Protect the main loop and background GPU recovery worker when the backup small model fails.
+          cloudlog.exception("Backup small model failed while Chestnut is recovering; suspending messages")
+          small_model = None
+          model = None
+          running_model.clear()
+          bad_frames = 0
+          last_vipc_frame_id = meta_main.frame_id
+          continue
         raise
       cloudlog.exception("Chestnut failed, starting background recovery")
       params.put_bool("ChestnutActive", False)
@@ -707,6 +758,8 @@ def main(demo=False):
       recovery.failed(model)
       model = small_model
       run_count = 0
+      bad_frames = 0
+      none_frames = 0
       if model is None:
         running_model.clear()
         cloudlog.error("No verified small backup: model messages suspended pending GPU recovery")

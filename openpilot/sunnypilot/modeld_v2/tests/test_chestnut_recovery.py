@@ -85,9 +85,21 @@ class TestRecovery(unittest.TestCase):
     self.assertTrue(rec.busy)
     self.assertIsNone(rec.take_ready())     # the driving loop carries on with the small model meanwhile
     rec.failed(big)                          # a second failure report while busy starts nothing new
+    thread = rec._thread
     gate.set()
-    rec._thread.join(2)
+    thread.join(2)
     self.assertIs(rec.take_ready(), big)
+
+  def test_restart_if_gave_up_after_usb_reconnect(self):
+    rec, _, _ = self.make([False] * cr.MAX_ATTEMPTS + [True])
+    big = object()
+    rec.failed(big)
+    rec.run(big)
+    self.assertIsNone(rec.take_ready())
+    self.assertTrue(rec.restart_if_gave_up())
+    rec.run(big)
+    self.assertIs(rec.take_ready(), big)
+    self.assertFalse(rec.restart_if_gave_up())
 
   def test_run_timeout_well_above_a_healthy_run(self):
     self.assertGreaterEqual(cr.RUN_TIMEOUT_MS, 5 * 30)
