@@ -40,12 +40,13 @@ class RoadSpeedLayout(NavScroller):
     self.sync = toggle("sync", "原车巡航同步", "需要车辆总线和匹配的 Panda 固件。停车开启，下一行程生效。可能上调原车设定速度。")
     self.ceiling = BigButton("提速上限", description="点击以 5 km/h 递增，130 后回到 30。\n只限制提速。")
     self.ceiling.set_click_callback(lambda: self.save("maximum", 30 if self.cfg["maximum"] >= 130 else self.cfg["maximum"]+5))
-    self.offset = BigButton("限速偏移", description="点击在 0 / +5 / +10 km/h 间切换。\n硬性封顶 +10 km/h，对齐特斯拉车机上限。")
+    self.offset = BigButton("限速偏移", description="点击在 0 / +5 / +10 km/h 间切换。\n偏移最多 10 km/h。仅限制 OP 目标，原车设定可能不同。")
     self.offset.set_click_callback(
       lambda: self.save("offset", road.OFFSETS[(road.OFFSETS.index(self.cfg["offset"]) + 1) % len(road.OFFSETS)]
                         if self.cfg["offset"] in road.OFFSETS else 0)
     )
-    self.info = {k: BigButton(title) for k, title in (("limit", "当前限速"), ("source", "限速来源"), ("car", "原车 CAN"),
+    self.info = {k: BigButton(title) for k, title in (("stock_kph", "原车巡航设定"), ("set_kph", "OP 巡航设定"),
+                                                    ("plan_kph", "规划目标"), ("reason", "限制原因"), ("limit", "当前限速"), ("source", "限速来源"), ("car", "原车 CAN"),
                                                     ("map", "地图限速"), ("data", "数据状态"), ("wheel", "滚轮反馈"),
                                                     ("sync", "原车同步状态"), ("ack", "同步反馈"), ("margin", "预告余量"),
                                                     ("ahead", "前方地图限速"), ("distance", "剩余距离"), ("raw", "原始距离"),
@@ -57,7 +58,7 @@ class RoadSpeedLayout(NavScroller):
       choice("source", "限速来源", road.SOURCES, "默认仅原车 CAN（国内高德/视觉融合限速），也可与 C4 地图对比。"),
       self.verify, self.offset, self.ceiling,
       toggle("ahead", "前方提前减速", "原车或地图优先时，计算前方降速距离。"),
-      toggle("manual", "手动调速优先", "调速后暂停调速，可点恢复。\n支持原车滚轮时，1.5 秒内反向滚动并收到双向反馈也可恢复。"),
+      toggle("manual", "手动调速优先", "手动降速后暂停提速，仍按道路降速。自动模式上调至限速目标并确认后恢复。\n支持原车滚轮时，1.5 秒内反向滚动并收到双向反馈也可恢复。"),
       toggle("protect", "限速异常保护", "两来源冲突时禁止提速。\n过期数据始终剔除。"),
       self.sync, *self.info.values(),
     ])
@@ -77,20 +78,11 @@ class RoadSpeedLayout(NavScroller):
     self.next_refresh = 0.
 
   def save(self, key, value):
+    if key == "sync" and value and not ui_state.is_offroad():
+      self.refresh()
+      return
     try:
       road.write(road.CONFIG, {**self.cfg, key: value})
-      if key == "enabled" and value:
-        try:
-          from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
-          if tcfg.load_config().get("sla_mode", 0) != 0:
-            tcfg.set_level("sla_mode", 0)
-        except Exception:
-          pass
-        try:
-          if ui_state.params.get("SpeedLimitMode", return_default=True) == 2:
-            ui_state.params.put("SpeedLimitMode", 1)
-        except Exception:
-          pass
     except OSError:
       self.action.set_value("保存失败")
     self.cfg = road.config()
@@ -114,6 +106,7 @@ class RoadSpeedLayout(NavScroller):
       return
     self.next_refresh = time.monotonic() + .3
     now = time.monotonic_ns()
+    self.sync.set_enabled(ui_state.is_offroad() or self.cfg["sync"])
     data = road.status(now)
     if data.get("cfg") != self.cfg or not self.cfg["enabled"]:
       data = {}
@@ -124,10 +117,15 @@ class RoadSpeedLayout(NavScroller):
     self.confirm.set_enabled(state == "waiting" and bool(self.token))
     self.resume.set_enabled(state == "manual" and bool(self.token))
     self.action.set_value(road.STATES.get(state, "等待数据" if self.cfg["enabled"] else "已关闭"))
-    for key in ("target", "car", "map", "limit"):
+    reasons = {"plan_stale": "等待规划数据", "lower": "其他巡航限制", "braking": "减速中或数据无效",
+               "sccVision": "视觉弯道", "sccMap": "地图弯道", "speedLimitAssist": "原有限速辅助",
+               "setpoint": "巡航设定较低", "maximum": "提速上限"}
+    reason = data.get("reason")
+    self.info["reason"].set_value(reasons.get(reason, road.STATES.get(reason, "--")))
+    for key in ("target", "car", "map", "limit", "stock_kph", "set_kph", "plan_kph"):
       button = self.target if key == "target" else self.info[key]
       value = data.get(key)
-      button.set_value(f"{value} km/h" if type(value) is int else "--")
+      button.set_value(f"{value:g} km/h" if type(value) in (int, float) else "--")
     self.info["source"].set_value(road.ORIGINS.get(data.get("source"), "--"))
     self.info["data"].set_value("来源冲突" if data.get("conflict") else "有效" if data.get("limit") else "无有效限速")
     sync_status = road.SYNC_STATES.get(data.get("sync_state"), "等待数据") if self.cfg["sync"] else "已关闭"

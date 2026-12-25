@@ -425,6 +425,8 @@ class TestForwardAvoidanceRadar(unittest.TestCase):
     sm.valid = {"lateralManeuverPlan": False, "radarState": True}
     sm.alive = {"radarState": True}
     sm.freq_ok = {"radarState": True}
+    for field in (sm.valid, sm.alive, sm.freq_ok):
+      field.update(modelV2=True, carState=True)
     model = SimpleNamespace(
       meta=SimpleNamespace(laneChangeState=log.LaneChangeState.off),
       laneLines=[SimpleNamespace(y=[-2.3]), SimpleNamespace(y=[-1.9]),
@@ -434,7 +436,7 @@ class TestForwardAvoidanceRadar(unittest.TestCase):
     )
     radar = SimpleNamespace(leadOne=SimpleNamespace(present=True, dRel=20.0, yRel=-1.0, vRel=-4.0))
     sm.data = {
-      "carState": SimpleNamespace(vEgo=10.0, leftBlinker=False, rightBlinker=False,
+      "carState": SimpleNamespace(canValid=True, vEgo=10.0, leftBlinker=False, rightBlinker=False,
                                   leftBlindspot=False, rightBlindspot=False, steeringPressed=False),
       "modelV2": model,
       "radarState": radar,
@@ -448,6 +450,16 @@ class TestForwardAvoidanceRadar(unittest.TestCase):
       ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
       self.assertEqual(ctrl.side_avoid._bias, 0.0)
       field["radarState"] = True
+    for field in (sm.valid, sm.alive, sm.freq_ok):
+      ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+      self.assertLess(ctrl.side_avoid._bias, 0.)
+      field["modelV2"] = False
+      ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+      self.assertEqual(ctrl.side_avoid._bias, 0.)
+      field["modelV2"] = True
+    radar.radarErrors = SimpleNamespace(canError=True)
+    ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+    self.assertEqual(ctrl.side_avoid._bias, 0.)
     del sm.data["radarState"]
     ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
     self.assertEqual(ctrl.side_avoid._bias, 0.0)

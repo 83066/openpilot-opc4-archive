@@ -426,6 +426,7 @@ class SideAvoidanceOffsetController:
     self._enabled = get_side_avoid_enabled()
     self._cfg_cnt = 0
     self._bias = 0.0
+    self._p4_bias = False
     self._p4_last_read = 0.0
     self._p4_cache: dict | None = None
 
@@ -436,12 +437,15 @@ class SideAvoidanceOffsetController:
 
   def reset(self):
     self._bias = 0.0
+    self._p4_bias = False
+    self._p4_cache = None
 
   @staticmethod
   def _extract_forward_lead(CS, model_v2, radar_state):
     """Return closest qualifying (d_rel, y_right, v_rel) in modelV2 device frame (+y = RIGHT, -y = LEFT), or None."""
     candidates = []
-    if radar_state is not None:
+    errors = getattr(radar_state, "radarErrors", None)
+    if radar_state is not None and not (errors and (errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary)):
       l1 = getattr(radar_state, "leadOne", None)
       if l1 is not None and getattr(l1, "present", False):
         # radarState.yRel is +LEFT; negate to +RIGHT device convention
@@ -454,7 +458,7 @@ class SideAvoidanceOffsetController:
             candidates.append((float(l_item.x[0]), float(l_item.y[0]), float(l_item.v[0]) - float(CS.vEgo)))
     best = None
     for d_rel, y_right, v_rel in candidates:
-      if not (OBS_MIN_DIST_M <= d_rel <= OBS_MAX_DIST_M):
+      if not (OBS_MIN_DIST_M <= d_rel <= OBS_MAX_DIST_M and math.isfinite(v_rel)):
         continue
       if not (OBS_MIN_Y_M <= abs(y_right) <= OBS_MAX_Y_M):
         continue
@@ -485,8 +489,15 @@ class SideAvoidanceOffsetController:
       dists.append(-float(ys[0]) if escape_left else float(ys[0]))
     if not dists:
       return None
+    if not all(math.isfinite(d) for d in dists):
+      return 0.0
     min_d = min(dists)
     return min_d if min_d > 0.0 else 0.0
+
+  @staticmethod
+  def _trusted_edge(model_v2, idx):
+    stds = getattr(model_v2, "roadEdgeStds", None)
+    return bool(stds and len(stds) > idx and 0. <= float(stds[idx]) <= OBS_EDGE_MAX_STD)
 
   @classmethod
   def _escape_side_clearance_m(cls, model_v2, escape_left: bool, max_x_m: float = 0.0) -> float:
@@ -497,7 +508,7 @@ class SideAvoidanceOffsetController:
     if lane_lines and len(lane_lines) >= 4:
       idx = 1 if escape_left else 2
       prob = float(lane_probs[idx]) if (lane_probs and len(lane_probs) > idx) else 0.0
-      if prob >= OBS_LANE_MIN_PROB:
+      if OBS_LANE_MIN_PROB <= prob <= 1.:
         dist = cls._min_boundary_dist(lane_lines[idx], escape_left, max_x_m)
         if dist is not None:
           bounds.append(dist)
@@ -505,8 +516,11 @@ class SideAvoidanceOffsetController:
     if road_edges and len(road_edges) >= 2:
       eidx = 0 if escape_left else 1
       edist = cls._min_boundary_dist(road_edges[eidx], escape_left, max_x_m)
-      if edist is not None:
+      if edist is not None and cls._trusted_edge(model_v2, eidx):
         bounds.append(edist)
+      elif edist is not None and edist < OBS_HALF_CAR_W_M + OBS_LANE_MARGIN_M + SIDE_AVOID_MAX_OFFSET_M:
+        # An uncertain close edge may veto a shift, never establish free space.
+        return 0.0
     if not bounds:
       return 0.0
     return min(bounds) - OBS_HALF_CAR_W_M - OBS_LANE_MARGIN_M
@@ -544,10 +558,8 @@ class SideAvoidanceOffsetController:
     road_edges = getattr(model_v2, "roadEdges", None)
     if not road_edges or len(road_edges) < 2:
       return 0.0
-    edge_stds = getattr(model_v2, "roadEdgeStds", None)
-    left_ok = (not edge_stds or len(edge_stds) < 2 or float(edge_stds[0]) <= OBS_EDGE_MAX_STD)
-    right_ok = (not edge_stds or len(edge_stds) < 2 or float(edge_stds[1]) <= OBS_EDGE_MAX_STD)
-
+    left_ok = self._trusted_edge(model_v2, 0)
+    right_ok = self._trusted_edge(model_v2, 1)
     left_pinch, left_x = self._road_edge_pinch(road_edges[0], is_left=True) if left_ok else (False, 0.0)
     right_pinch, right_x = self._road_edge_pinch(road_edges[1], is_left=False) if right_ok else (False, 0.0)
     # Only shift when exactly ONE side pinches (if both narrow, stay centered)
@@ -637,16 +649,15 @@ class SideAvoidanceOffsetController:
     peer = p4_peer if p4_peer is not None else self._read_p4_peer_cached(time.monotonic())
     if not peer:
       return 0.0
-    if p4_peer is not None and ("ts" in peer or "front_ts" in peer):
-      if not _p4_front_fresh(time.monotonic(), peer.get("ts"), peer.get("front_ts")):
-        return 0.0
+    if not isinstance(peer, dict) or not _p4_front_fresh(time.monotonic(), peer.get("ts"), peer.get("front_ts")):
+      return 0.0
     left_cm = _p4_probe_cm(peer.get("front_left_corner_cm"))
     right_cm = _p4_probe_cm(peer.get("front_right_corner_cm"))
     if left_cm < 0 or right_cm < 0:
       return 0.0
     # A close corner counts only when the adjacent inner probe also sees the object (no single-probe nudges)
-    left_close = (1 <= left_cm <= P4_NARROW_CLOSE_CM) and bool(peer.get("front_left_corner_confirmed"))
-    right_close = (1 <= right_cm <= P4_NARROW_CLOSE_CM) and bool(peer.get("front_right_corner_confirmed"))
+    left_close = (1 <= left_cm <= P4_NARROW_CLOSE_CM) and peer.get("front_left_corner_confirmed") is True
+    right_close = (1 <= right_cm <= P4_NARROW_CLOSE_CM) and peer.get("front_right_corner_confirmed") is True
     if left_close == right_close:
       return 0.0
     if left_close:
@@ -662,7 +673,7 @@ class SideAvoidanceOffsetController:
   def update(self, CS, model_v2, lat_active: bool, base_curvature: float, dt: float = 0.01, radar_state=None, p4_peer: dict | None = None) -> float:
     self._refresh_config()
     if not self._enabled or not lat_active:
-      self._bias = 0.0
+      self.reset()
       return base_curvature
 
     v_kph = CS.vEgo * CV.MS_TO_KPH
@@ -671,22 +682,41 @@ class SideAvoidanceOffsetController:
     both_bsm = CS.leftBlindspot and CS.rightBlindspot
     one_side_only = (CS.leftBlindspot != CS.rightBlindspot)
 
-    target_bias = 0.0
-    highway_bsm = (v_kph >= SIDE_AVOID_MIN_V_KPH and one_side_only)
-    v_ego = max(float(CS.vEgo), 1.0)
-    if highway_bsm or v_kph >= SIDE_AVOID_MIN_V_KPH:
-      ramp_rate = min(SIDE_AVOID_RAMP_RATE, SIDE_AVOID_MAX_LAT_JERK / (v_ego * v_ego))
-    else:
-      ramp_rate = OBS_AVOID_RAMP_RATE
-    if lc_off and no_blinker and not CS.steeringPressed and not both_bsm and abs(base_curvature) < SIDE_AVOID_MAX_BASE_CURV:
-      if highway_bsm:
-        # Highway adjacent blindspot nudge: -curvature = left, +curvature = right
-        target_bias = self._compute_highway_bsm_bias(CS, model_v2)
-      else:
-        target_bias = self._compute_forward_obstacle_bias(CS, model_v2, radar_state, v_kph)
-        if target_bias == 0.0:
-          target_bias = self._compute_p4_narrow_corner_bias(CS, v_kph, p4_peer=p4_peer)
+    # Drop an unsafe additive command here. The downstream curvature/angle
+    # limiters still bound the physical steering transition.
+    if (not lc_off or not no_blinker or CS.steeringPressed or both_bsm or
+        not abs(base_curvature) < SIDE_AVOID_MAX_BASE_CURV or not math.isfinite(v_kph)):
+      self.reset()
+      return base_curvature
 
+    highway_bsm = v_kph >= SIDE_AVOID_MIN_V_KPH and one_side_only
+    v_ego = max(float(CS.vEgo), 1.0)
+    ramp_rate = (min(SIDE_AVOID_RAMP_RATE, SIDE_AVOID_MAX_LAT_JERK / v_ego**2)
+                 if v_kph >= SIDE_AVOID_MIN_V_KPH else OBS_AVOID_RAMP_RATE)
+    from_p4 = False
+    if highway_bsm:
+      target_bias = self._compute_highway_bsm_bias(CS, model_v2)
+    else:
+      target_bias = self._compute_forward_obstacle_bias(CS, model_v2, radar_state, v_kph)
+      if target_bias == 0.0:
+        target_bias = self._compute_p4_narrow_corner_bias(CS, v_kph, p4_peer=p4_peer)
+        from_p4 = target_bias != 0.
+        if from_p4 and self._escape_side_clearance_m(model_v2, target_bias < 0., 16.) < OBS_MIN_OFFSET_M:
+          target_bias = 0.
+          from_p4 = False
+
+    if self._bias:
+      left = self._bias < 0.
+      occupied = CS.leftBlindspot if left else CS.rightBlindspot
+      unsafe = occupied or self._bias * target_bias < 0 or (self._p4_bias and not from_p4)
+      if not target_bias and not unsafe:
+        unsafe = self._escape_side_clearance_m(model_v2, left, max(16., v_ego * 1.8)) < OBS_MIN_OFFSET_M
+      if unsafe or (highway_bsm and not target_bias):
+        self.reset()
+        return base_curvature
+      if target_bias and abs(target_bias) < abs(self._bias):
+        self._bias = target_bias
+    self._p4_bias = from_p4
     max_step = ramp_rate * dt
     if target_bias > self._bias:
       self._bias = min(target_bias, self._bias + max_step)

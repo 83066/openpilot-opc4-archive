@@ -25,7 +25,7 @@ class TestRoadControl(unittest.TestCase):
                                  teslaCapabilitiesKnown=True, teslaLongConfigured=True, powerSaveEnabled=False,
                                  faultStatus="none", hardfaultReset=False, nmiReset=False,
                                  controlsAllowedLongitudinal=True, safetyRxChecksInvalid=False, heartbeatLost=False)]
-    self.sm["longitudinalPlanSP"] = NS(roadSpeedCeilingKph=130.)
+    self.sm["longitudinalPlanSP"] = NS(roadSpeedCeilingKph=130., aTarget=0., vTarget=50./3.6)
     self.sm.valid = dict.fromkeys(self.sm, True)
     self.ctrl = RoadSpeed.__new__(RoadSpeed)
     self.ctrl.has_bus = True
@@ -82,7 +82,7 @@ class TestRoadControl(unittest.TestCase):
     self.assertEqual(cap, 30.)
     for _ in range(15):
       self.assertEqual(self.tick(70, 79), (30., []))
-    self.assertEqual(self.tick(70, 78, 63), (78., []))
+    self.assertEqual(self.tick(70, 78, 63), (30., []))
     self.assertEqual(self.ctrl.row["state"], "manual")
     self.cc.enabled = False
     self.tick()
@@ -99,7 +99,7 @@ class TestRoadControl(unittest.TestCase):
     for _ in range(5):
       self.tick(40)
     self.assertEqual(self.tick(40), (40, [63]))
-    self.assertEqual(self.tick(40, 51, 1), (51, []))
+    self.assertEqual(self.tick(40, 51, 1), (40, []))
     self.assertEqual(self.ctrl.row["state"], "manual")
 
   def test_confirm(self):
@@ -152,9 +152,9 @@ class TestRoadControl(unittest.TestCase):
     self.assertEqual(self.ctrl.row["sync_state"], "fault")
 
   def test_short_notice(self):
-    row = {"state": "ahead", "source": "ahead", "conflict": False, "ahead": 30, "target": 30, "speed_kph": 130., "distance": 450.}
+    row = {"preview_ready": True, "effective_limit": 30, "state": "ahead", "source": "ahead", "conflict": False, "ahead": 30, "target": 30, "speed_kph": 130., "distance": 450.}
     self.assertTrue(road.short_notice(row, True, self.cfg))
-    for change in ({"distance": 900.}, {"conflict": True}, {"state": "manual"}, {"speed_kph": 30.}):
+    for change in ({"distance": 900.}, {"conflict": True}, {"preview_ready": False}, {"speed_kph": 30.}):
       self.assertFalse(road.short_notice(row | change, True, self.cfg))
     msg = dict(row, ns=self.now, warning=True)
     self.assertEqual(road.warning_limit(msg, self.now), 30)
@@ -218,7 +218,7 @@ class TestRoadControl(unittest.TestCase):
       self.tick(limit=0 if latch == "lost" else 80, speed=51, lateral=latch == "lateral")
       self.assertTrue(self.ctrl.policy.manual)
     for _ in range(20):
-      self.assertEqual(self.tick(speed=51), (51., []))
+      self.assertEqual(self.tick(speed=51), (50., []))
     self.assertEqual(self.ctrl.row["state"], "manual")
 
   def test_split_feedback_recovers_without_retry(self):
@@ -241,32 +241,22 @@ class TestRoadControl(unittest.TestCase):
       self.assertFalse(self.tick(speed=51)[1])
     self.assertTrue(self.ctrl.sync_fault)
 
-  def test_engage_auto_sync_with_offset_and_gentle_downhill_accel(self):
-    # Scheme A + Mode 1: car-only, offset=+5, maximum=120, gentle cruise-hold accel (-0.1) still raises on engage
+  def test_engage_sync_waits_for_braking_to_end(self):
     self.cfg = dict(road.DEFAULTS, enabled=True, offset=5)
     self.ctrl.reset()
     self.cc.actuators.accel = -0.1
-    for _ in range(10):
-      self.assertEqual(self.tick(limit=80, speed=50), (50, []))
+    for _ in range(11):
+      self.assertFalse(self.tick(limit=80, speed=50)[1])
+    self.cc.actuators.accel = 0.
     self.assertEqual(self.tick(limit=80, speed=50), (85, [1]))
-    # Active braking (-1.0) still blocks upward tick
-    self.ctrl.reset()
-    self.cc.actuators.accel = -1.0
-    for _ in range(15):
-      self.assertEqual(self.tick(limit=80, speed=50)[1], [])
 
-  def test_disable_duplicate_limiters(self):
-    class FakeParams:
-      def __init__(self):
-        self.vals = {"SpeedLimitMode": 2}
-      def get(self, k, return_default=False):
-        return self.vals.get(k)
-      def put(self, k, v):
-        self.vals[k] = v
-
-    params = FakeParams()
-    with patch("openpilot.selfdrive.controls.lib.tesla_custom_config.load_config", return_value={"sla_mode": 2}), \
+  def test_no_persistent_sla_override(self):
+    from unittest.mock import MagicMock
+    params = MagicMock()
+    with patch("openpilot.cereal.messaging.SubMaster"), patch.object(road, "config", return_value=self.cfg), \
          patch("openpilot.selfdrive.controls.lib.tesla_custom_config.set_level") as set_level:
-      RoadSpeed._disable_duplicate_limiters(params)
-    set_level.assert_called_once_with("sla_mode", 0)
-    self.assertEqual(params.vals["SpeedLimitMode"], 1)
+      for mode in (0, 1, 2, 3):
+        params.get.return_value = mode
+        RoadSpeed(NS(flags=0), params)
+    set_level.assert_not_called()
+    params.put.assert_not_called()

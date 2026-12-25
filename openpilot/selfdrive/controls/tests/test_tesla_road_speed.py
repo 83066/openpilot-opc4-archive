@@ -60,10 +60,10 @@ def test_lower_constraints():
     assert max(simulate(mode)[110:]) < .3
 
 
-def approach(distance=600., delay=8, phase=0, hi=130, lo=30, baseline=False, late_feedback=False, warnings=None):
+def approach(distance=600., delay=8, phase=0, hi=130, lo=30, baseline=False, late_feedback=False, warnings=None, offset=0):
   source = inputs.TestRoadControl()
   source.setUp()
-  source.cfg.update(sync=late_feedback, mode=2)
+  source.cfg.update(sync=late_feedback, mode=2, offset=offset)
   sent = []
   v, a = hi / 3.6, 0.
   cp = structs.CarParams(brand="tesla", openpilotLongitudinalControl=True, longitudinalActuatorDelay=delay*.05)
@@ -81,7 +81,9 @@ def approach(distance=600., delay=8, phase=0, hi=130, lo=30, baseline=False, lat
   road.speedLimitValid = road.speedLimitAheadValid = True
   road.speedLimit, road.speedLimitAhead = v, lo / 3.6
   history, pending = [], [0.] * delay
-  with patch.object(lp, "launch_trace"), patch("time.time", return_value=100.):
+  with (patch.object(lp, "launch_trace"), patch("time.time", return_value=100.),
+        patch("openpilot.selfdrive.controls.lib.tesla_drive_assist.get_p4_enabled", return_value=False),
+        patch.object(planner.lead_pullaway.p4_radar, "_ensure_socket", side_effect=AssertionError("P4 disabled"))):
     for i in range(3000):
       if i % 2 == 0:
         now = source.now + 100_000_000
@@ -98,7 +100,7 @@ def approach(distance=600., delay=8, phase=0, hi=130, lo=30, baseline=False, lat
           assert late_feedback and not sent and ticks == [63]
           sent.append(i)
         if sent:
-          assert cap == lo
+          assert cap == lo + offset
         sm["carStateSP"].roadSpeedCapKph = cap
         sm["carStateSP"].roadSpeedAheadDistance = 0. if baseline else source.ctrl.ahead_distance()
       now = source.now + i % 2 * 50_000_000
@@ -108,6 +110,7 @@ def approach(distance=600., delay=8, phase=0, hi=130, lo=30, baseline=False, lat
       md.position.x = [v * j * .1 for j in range(33)]
       with patch.object(lp.time, "monotonic_ns", return_value=now):
         planner.update(sm)
+      assert planner.mpc.solution_status == 0
       history.append(float(planner.output_a_target))
       pending.append(history[-1])
       a = pending.pop(0)
@@ -189,3 +192,34 @@ def test_city_braking_cannot_start_or_deepen_from_preview_continuation():
   assert cruise(-1.4, False) > -1.4
   assert cruise(-1.4, True, 0.) == cruise(-1.4, False)
   assert cruise(-1.4, True, 300.) == cruise(-1.4, False)
+
+
+def test_offset_preview_closed_loop():
+  reference = approach(distance=350., hi=120, lo=70)
+  assert reference[0] <= 71.
+  for offset in (5, 10):
+    assert approach(distance=350., hi=120, lo=70-offset, offset=offset) == reference
+
+
+def test_late_motorway_limits_without_p4():
+  # 1 Hz map with different arrival phases. An impossibly short approach
+  # should warn immediately, not skip confirmation or exceed preview authority.
+  for distance, low, high in ((200., 94., 98.), (300., 69., 74.)):
+    for phase in (0, 6, 14):
+      warnings = []
+      speed, minimum = approach(distance, phase=phase, hi=120, lo=60, offset=10, warnings=warnings)
+      assert warnings[0] == distance
+      assert low <= speed <= high
+      assert minimum == -1.6
+
+
+def test_motorway_continuation_only_preserves_own_braking_when_needed():
+  def cruise(previous, continuing, distance):
+    return lp.get_cruise_accel(70/3.6, 28., previous, -2., .05,
+                               ahead_m=distance, road_cap=70/3.6, continuing_preview=continuing)
+
+  assert cruise(-1.6, True, 100.) == -1.6
+  assert cruise(-1.6, False, 100.) > -1.6
+  assert cruise(-1.55, True, 100.) == -1.55
+  for distance in (0., float("nan"), 400.):
+    assert cruise(-1.6, True, distance) == cruise(-1.6, False, distance)

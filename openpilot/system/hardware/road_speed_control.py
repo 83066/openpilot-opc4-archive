@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 import time
 
-from openpilot.common.road_limits import MapLimitReader, recent
+from openpilot.common.road_limits import MapLimitReader, PREVIEW_MAX_DECEL, recent
 
 SHADOW_DISABLED = Path("/data/road_speed_shadow.disabled")
 SHADOW_STATUS = Path("/dev/shm/road_speed_shadow.json")
@@ -96,6 +96,13 @@ def config():
         (v in range(30, 131, 5) if k == "maximum" else (0 <= v <= MAX_OFFSET_KPH if k == "offset" else 0 <= v <= 3))
     ):
       result[k] = v
+  # Loading an incomplete legacy file must not silently opt a driver into wheel control.
+  if result["enabled"] and type(raw.get("sync")) is not bool:
+    result["sync"] = False
+  if result["enabled"] and (type(raw.get("mode")) is not int or raw["mode"] not in range(4)):
+    result["mode"] = 0
+  if result["enabled"] and (type(raw.get("maximum")) is not int or raw["maximum"] not in range(30, 131, 5)):
+    result["maximum"] = 80
   result["manual"] = result["protect"] = True
   return result
 
@@ -182,23 +189,39 @@ SYNC_STATES = {"disabled": "已关闭", "bus": "未识别车辆总线", "restart
                "limited": "规划限制提速", "neutral": "等待滚轮回中", "fault": "反馈异常·本次仅降速"}
 
 
+def active_preview(row):
+  # Policy targets include the offset. The posted limit remains separate for display.
+  return bool(row.get("source") == "ahead" and not row.get("conflict") and row.get("preview_ready", False)
+          and row.get("ahead") and row.get("target") == row.get("effective_limit") and row.get("distance"))
+
+
 def short_notice(row, active, cfg, elapsed=0.):
   """Warn before confirmation on a short approach. Never promote an unconfirmed limit to control."""
-  pending = (row["state"] == "stable" and row.get("set_kph") and row["ahead"] and
+  pending = (row["state"] in ("stable", "manual") and row.get("set_kph") and row["ahead"] and
              row["ahead"] < row["set_kph"] and row["speed_kph"] >= 90.)
   if not (active and cfg["mode"] and cfg["ahead"] and row["source"] == "ahead" and not row["conflict"]
-          and (pending or (row["state"] in ("ahead", "hold") and row["target"] == row["ahead"]))):
+          and (pending or active_preview(row))):
     return False
-  speed, end = row["speed_kph"] / 3.6, row["ahead"] / 3.6
+  speed, end = row["speed_kph"] / 3.6, row.get("effective_limit", row["ahead"]) / 3.6
   # Estimate the transition back to normal cruise braking around 20-25 m/s.
   # Charge actuator and ramp delay only once per confirmed approach.
   if speed <= end + 1. or not row["distance"]:
     return False
   split = min(speed, max(23., end + 7.5))
-  braking = (speed**2 - split**2) / (2 * 1.6) + (split**2 - end**2) / (2 * 1.1)
+  braking = (speed**2 - split**2) / (2 * PREVIEW_MAX_DECEL) + (split**2 - end**2) / (2 * 1.1)
   # The map period is already partially spent while waiting for confirmation.
   reserve = speed * (2.25 + max(0., 1. - elapsed) if pending else .5 + max(0., 1.75 - elapsed))
   return 0. < row["distance"] < braking + reserve
+
+
+def preview_shortfall_m(row):
+  """Best-case distance deficit at the preview brake limit, excluding ramp and lag.
+  Diagnostic only. A zero deficit does not guarantee timely deceleration.
+  """
+  if not active_preview(row):
+    return 0.
+  speed, end = row["speed_kph"] / 3.6, row["effective_limit"] / 3.6
+  return max(0., (speed**2 - end**2) / (2. * PREVIEW_MAX_DECEL) - row["distance"])
 
 
 def warning_limit(data, now):
@@ -212,6 +235,7 @@ class SpeedPolicy:
   def __init__(self):
     self.cfg = self.current = self.last_set = None
     self.manual = False
+    self.manual_token = self.manual_request = self.confirmed_limit = None
     self.last = self.wheel_seen = 0
     self.map_reader = MapLimitReader()
     self.previous_distance = 0.
@@ -268,6 +292,7 @@ class SpeedPolicy:
     if self.cfg != cfg or not recent(now, self.last, .6):
       self.withdraw_raise()
       self.preview = self.preview_limit = self.preview_margin = None
+      self.confirmed_limit = self.manual_request = self.manual_token = None
       self.cfg = cfg.copy()
       confirm = None
     self.last = now
@@ -289,45 +314,59 @@ class SpeedPolicy:
       self.preview = self.preview_limit = self.preview_margin = None
     offset = max(0, min(MAX_OFFSET_KPH, int(cfg.get("offset", 0))))
     effective_target = min(130, target + offset) if target else None
-    row = {"ns": now, "initial_margin_m": self.preview_margin, "car": car, "map": mapped, "ahead": ahead, "distance": distance, "source": origin,
+    row = {"ns": now, "effective_limit": effective_target, "preview_ready": False, "initial_margin_m": self.preview_margin, "car": car, "map": mapped, "ahead": ahead, "distance": distance, "source": origin,
            "limit": target, "offset": offset, "set_kph": setting, "speed_kph": round(speed*3.6, 1), "conflict": conflict, "wheel": wheel}
 
     def result(state):
       if state not in ("waiting", "manual"):
         self.token = None
       target = None if state in ("idle", "off", "display") else self.current
+      if self.manual and target is not None:
+        self.manual_token = self.manual_token or f"manual-{now}"
+        return dict(row, state="manual", target=target, token=self.manual_token)
       return dict(row, state=state, target=target, token=self.token)
 
     if not cfg["enabled"] or cfg["mode"] == 0:
       self.current = self.last_set = self.before_raise = None
       self.manual = False
+      self.confirmed_limit = self.manual_token = self.manual_request = None
       self.reset_confirmation()
       return result("off" if not cfg["enabled"] else "display")
     if setting is None:
       # Invalid samples and pedal overrides do not authorize leaving a manual hold.
       self.withdraw_raise()
       self.matched_ns = 0
+      self.confirmed_limit = self.manual_request = self.manual_token = None
       self.feedback = None
       return result("idle")
     if self.current is None:
       self.current = setting
     changed = self.last_set is not None and setting != self.last_set
     if changed or wheel:
-      self.before_raise = None
-      self.reset_confirmation()
-      if cfg["manual"] and (changed or wheel != "resume"):
-        self.manual = True
-      self.current = setting if self.manual else min(self.current, setting)
+      self.before_raise = self.manual_token = self.manual_request = self.token = None
+      # Scroll repeats must not keep resetting a pending reduction.
+      if not effective_target or effective_target >= self.current:
+        self.reset_confirmation()
+      self.manual = cfg["manual"] and wheel != "resume"
+      # A physical scroll can always lower the plan. A higher setting needs a
+      # fresh, independently confirmed ceiling, even during a manual hold.
+      previous = self.current
+      self.current = min(previous, setting)
+      if (self.manual and wheel == "matched" and self.last_set is not None and setting > self.last_set
+          and effective_target and not conflict and not self.preview and cfg["mode"] == 2):
+        if self.confirmed_limit is not None and setting > previous:
+          self.current = max(self.current, min(setting, self.confirmed_limit, effective_target, cfg["maximum"]))
+        self.manual_request = (effective_target, origin)
     self.last_set = setting
-    if not cfg["manual"] or wheel == "resume":
+    if self.manual and (not cfg["manual"] or (self.manual_token and self.manual_token == confirm)):
       self.manual = False
-    if self.manual:
-      if not self.token or confirm != self.token:
-        self.token = self.token or f"manual-{now}"
-        return result("manual")
-      self.manual = False
-      self.token = None
+      self.manual_token = self.manual_request = None
+      self.reset_confirmation()
       confirm = None
+    if not effective_target or conflict or self.preview:
+      self.confirmed_limit = None
+    if not effective_target or conflict or self.preview or self.manual_request != (effective_target, origin):
+      self.manual_request = None
     if not effective_target:
       self.withdraw_raise()
       return result("conflict" if conflict else "missing")
@@ -341,18 +380,38 @@ class SpeedPolicy:
     stamps = (car_ns, map_ns) if origin == "both" else (car_ns,) if origin == "car" else (map_ns,)
     if key != self.pending:
       self.pending, self.since, self.token, self.first = key, now, None, stamps
+    # Confirm signs separately from the current setting. Otherwise "hold" can
+    # accept a stale limit on the very next wheel movement.
+    new_span = min(stamp - initial for stamp, initial in zip(stamps, self.first, strict=True))
+    elapsed = now - self.since
+    persistent = elapsed >= 1_000_000_000 and new_span >= 900_000_000
+    downward = elapsed >= 500_000_000 and new_span > 0
+    if origin == "ahead" and not preview_confirmed:
+      return result("stable")
+    row["preview_ready"] = origin == "ahead" and downward
+    if not conflict and not self.preview and ((downward and effective_target <= self.current) or persistent):
+      self.confirmed_limit = effective_target
+    if self.manual:
+      if downward and effective_target < self.current:
+        self.current = effective_target
+      if persistent and self.manual_request is not None:
+        # A confirmed scroll before the first stable sign can still select a
+        # lower manual speed. Never replay that request against a later sign.
+        self.manual_request = None
+        if setting >= effective_target:
+          self.manual = False
+          self.manual_token = None
+        elif setting > self.current:
+          self.current = max(self.current, min(setting, cfg["maximum"]))
+      if self.manual:
+        return result("manual")
     proposed = min(effective_target, cfg["maximum"]) if effective_target > self.current else effective_target
     row["proposed"] = proposed
     if effective_target > self.current and (cfg["mode"] == 1 or proposed < self.current or self.preview):
       return result("blocked")
     if proposed == self.current:
       return result("hold")
-    # Count independent observations, never multiple polls of one cached map or CAN frame.
-    min_span = 900_000_000 if proposed > self.current else 1
-    new_samples = all(stamp - initial >= min_span for stamp, initial in zip(stamps, self.first, strict=True))
-    if origin == "ahead" and not preview_confirmed:
-      return result("stable")
-    if not new_samples or now - self.since < (1_000_000_000 if proposed > self.current else 500_000_000):
+    if not (persistent if proposed > self.current else downward):
       return result("stable")
     if proposed > self.current and cfg["mode"] == 3:
       if not self.token or confirm != self.token:

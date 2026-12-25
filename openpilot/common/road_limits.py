@@ -4,6 +4,9 @@ import time
 from typing import NamedTuple
 
 
+PREVIEW_MAX_DECEL = 1.6  # m/s², magnitude of the motorway preview contribution only
+
+
 class MapLimits(NamedTuple):
   status: str
   current: float = 0.  # m/s
