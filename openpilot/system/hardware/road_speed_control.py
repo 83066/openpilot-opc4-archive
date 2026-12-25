@@ -14,12 +14,15 @@ CONFIRM = Path("/dev/shm/road_speed_confirm.json")
 ROOT = Path("/data/road_speed_control")
 MAX_OFFSET_KPH = 10
 OFFSETS = (0, 5, 10)
-DEFAULTS = {"enabled": False, "sync": True, "mode": 2, "source": 3, "offset": 0,
+DEFAULTS = {"enabled": False, "sync": True, "mode": 2, "source": 3, "offset": 0, "style": 1,
             "ahead": True, "manual": True, "protect": True, "maximum": 120}
+STYLES = ["舒适", "标准", "灵敏"]
+# Extra dwell only on upward steps. The original minimum interval remains in force.
+UP_INTERVAL_NS = (1_000_000_000, 750_000_000, 500_000_000)
 MODES = ["仅显示", "仅降速", "自动升降", "提速需确认"]
 SOURCES = ["原车优先", "地图优先", "双源一致", "仅原车"]
 ORIGINS = {"car": "原车 CAN", "map": "地图", "both": "双源一致", "ahead": "前方地图"}
-STATES = {"off": "已关闭", "display": "仅显示", "idle": "等待巡航", "missing": "数据不足", "stable": "确认限速中",
+STATES = {"tracking": "短时距离估算", "preview_hold": "预告中断 · 保持限速", "off": "已关闭", "display": "仅显示", "idle": "等待巡航", "missing": "数据不足", "stable": "确认限速中",
           "conflict": "来源冲突", "manual": "手动优先", "waiting": "等待确认", "down": "降速", "up": "提速",
           "hold": "维持目标", "ahead": "提前减速", "blocked": "禁止提速"}
 
@@ -93,7 +96,7 @@ def config():
     v = raw.get(k)
     if type(v) is type(default) and (
         type(v) is bool or
-        (v in range(30, 131, 5) if k == "maximum" else (0 <= v <= MAX_OFFSET_KPH if k == "offset" else 0 <= v <= 3))
+        (v in range(30, 131, 5) if k == "maximum" else (0 <= v <= MAX_OFFSET_KPH if k == "offset" else 0 <= v <= (2 if k == "style" else 3)))
     ):
       result[k] = v
   # Loading an incomplete legacy file must not silently opt a driver into wheel control.
@@ -238,6 +241,10 @@ class SpeedPolicy:
     self.manual_token = self.manual_request = self.confirmed_limit = None
     self.last = self.wheel_seen = 0
     self.map_reader = MapLimitReader()
+    self.disputed = False
+    self.agreement = None
+    self.tracked = None
+    self.last_speed = 0.
     self.previous_distance = 0.
     self.feedback = self.cluster = self.last_feedback = None
     self.feedback_ns = 0
@@ -287,8 +294,24 @@ class SpeedPolicy:
         return "resume" if gesture else "matched"
     return event
 
+  def _conflict(self, cfg, car, mapped, car_ns, map_ns):
+    # A missing source cannot resolve the last disagreement. Require a full
+    # second of matching readings, with independent updates from both sources.
+    if cfg["source"] == 3:
+      return False
+    if car and mapped and car != mapped:
+      self.disputed = True
+    if not car or car != mapped:
+      self.agreement = None
+    elif self.disputed:
+      if not self.agreement or self.agreement[0] != car:
+        self.agreement = car, car_ns, map_ns
+      if min(car_ns - self.agreement[1], map_ns - self.agreement[2]) >= 1_000_000_000:
+        self.disputed = False
+    return self.disputed
+
   def step(self, now, cfg, car, mapped, speed, setting, ahead=None, distance=None, confirm=None,
-           *, car_ns=None, map_ns=None, wheel=None, preview_confirmed=True, sync_pending=False):
+           *, car_ns=None, map_ns=None, wheel=None, preview_confirmed=True, sync_pending=False, map_status="aligned"):
     # For direct simulations each step supplies a new observation unless stamps are provided.
     car_ns = now if car_ns is None else car_ns
     map_ns = now if map_ns is None else map_ns
@@ -296,7 +319,16 @@ class SpeedPolicy:
       car = None
     if not recent(now, map_ns, 2.):
       mapped = ahead = None
+    dt = (now - self.last) * 1e-9
+    if self.tracked and 0. < dt <= .6:
+      self.tracked["remaining"] -= .5 * (speed + self.last_speed) * dt
+    self.last_speed = speed
     if self.cfg != cfg or not recent(now, self.last, .6):
+      self.agreement = None
+      if not cfg["enabled"] or not cfg["mode"] or not cfg["ahead"]:
+        self.tracked = None
+      elif self.tracked and not 0 < dt <= .6:
+        self.tracked["stamp"] = 0
       self.withdraw_raise()
       self.preview = self.preview_limit = self.preview_margin = None
       self.confirmed_limit = self.manual_request = self.manual_token = None
@@ -304,12 +336,49 @@ class SpeedPolicy:
       confirm = None
     self.last = now
     target, origin = resolve(cfg["source"], car, mapped)
-    conflict = bool(car and mapped and car != mapped and cfg["source"] != 3)
+    conflict = self._conflict(cfg, car, mapped, car_ns, map_ns)
+    mismatch = bool(car and mapped and car != mapped)
+    # A map on a different road cannot lower the cruise setting either.
+    if mismatch and cfg["source"] == 1:
+      target, origin = car, "car"
+    if self.disputed and not car and cfg["source"] != 3:
+      target = None
+    if not mapped and not car:
+      conflict = False  # report missing while retaining dispute memory
+    tracking = False
+    hold = False
+    if self.tracked:
+      event = self.tracked
+      left = event["remaining"]
+      if target and target <= event["limit"] and (not mismatch or origin == "car"):
+        # Do not clear on one sample. Let a lower sign enter normal confirmation.
+        ahead = distance = None
+      elif (preview_confirmed and ahead and ahead < event["limit"] and not mismatch and not conflict
+            and map_status == "aligned" and target and distance and distance <= approach_distance(speed, ahead)):
+        # A new, stricter verified approach still needs its own confirmation below.
+        pass
+      elif (left <= 0 or ahead != event["limit"] or not preview_confirmed or mismatch or
+            not distance or abs(distance - left) > max(12., speed * .5)):
+        # Dead-reckon only a short interruption of an established approach.
+        # Reject contradictory geometry immediately. A longer loss retains
+        # the cap but never supplies stale distance to the cruise brake law.
+        hold = True
+        if (left > 0 and not mismatch and not conflict and recent(now, event["stamp"], 3.)
+            and map_status in ("current", "map_stale", "gps_stale", "fix", "recovering", "aligned")
+            and (not ahead or (ahead == event["limit"] and distance and abs(distance - left) <= max(12., speed * .5)))):
+          ahead, distance = event["limit"], left
+          tracking = True
+        else:
+          ahead = distance = None
     # Retain the first warning distance separately from the shrinking distance during braking.
     # A map preview is a reduction only. Car-only and dual-source modes
     # require agreement on the current road, never a map fallback for a raise.
-    preview_allowed = cfg["source"] in (0, 1) or (car is not None and car == mapped)
-    if (cfg["ahead"] and preview_allowed and mapped and target and ahead and ahead < min(mapped, target)
+    preview_allowed = (not conflict and not mismatch and map_status == "aligned"
+                       and (cfg["source"] in (0, 1) or (car is not None and car == mapped)))
+    if tracking:
+      self.preview = target = ahead
+      origin = "ahead"
+    elif (cfg["ahead"] and preview_allowed and mapped and target and ahead and ahead < min(mapped, target)
         and distance is not None and 0 < distance < 10000):
       needed = approach_distance(speed, ahead)
       if self.preview_limit != ahead or distance > self.previous_distance + max(15., speed):
@@ -326,6 +395,8 @@ class SpeedPolicy:
     effective_target = min(130, target + offset) if target else None
     row = {"ns": now, "effective_limit": effective_target, "preview_ready": False, "initial_margin_m": self.preview_margin, "car": car, "map": mapped, "ahead": ahead, "distance": distance, "source": origin,
            "limit": target, "offset": offset, "set_kph": setting, "speed_kph": round(speed*3.6, 1), "conflict": conflict, "wheel": wheel}
+
+    row.update(tracking=tracking, preview_hold=hold)
 
     def result(state):
       if state not in ("waiting", "manual"):
@@ -362,7 +433,7 @@ class SpeedPolicy:
       # fresh, independently confirmed ceiling, even during a manual hold.
       previous = self.current
       self.current = min(previous, setting)
-      if (self.manual and wheel == "matched" and self.last_set is not None and setting > self.last_set
+      if (self.manual and not self.tracked and car and wheel == "matched" and self.last_set is not None and setting > self.last_set
           and effective_target and not conflict and not self.preview and cfg["mode"] == 2):
         if self.confirmed_limit is not None and setting > previous:
           self.current = max(self.current, min(setting, self.confirmed_limit, effective_target, cfg["maximum"]))
@@ -373,20 +444,29 @@ class SpeedPolicy:
       self.manual_token = self.manual_request = None
       self.reset_confirmation()
       confirm = None
-    if not effective_target or conflict or self.preview:
+    if not effective_target or conflict or self.preview or hold or not car:
       self.confirmed_limit = None
-    if not effective_target or conflict or self.preview or self.manual_request != (effective_target, origin):
+    if not effective_target or conflict or self.preview or hold or not car or self.manual_request != (effective_target, origin):
       self.manual_request = None
+    if hold:
+      if not tracking:
+        self.reset_confirmation()
+      self.confirmed_limit = self.manual_request = None
+      if tracking and self.current == effective_target:
+        row["preview_ready"] = True
+      return result("tracking" if tracking else "preview_hold")
     if not effective_target:
       self.withdraw_raise()
       return result("conflict" if conflict else "missing")
+    if not car and self.before_raise is not None:
+      self.withdraw_raise()
     if conflict and cfg["protect"]:
       if self.before_raise is not None:
         self.withdraw_raise()
-      if effective_target >= self.current:
+      if effective_target >= self.current and (not car or car != mapped):
         self.reset_confirmation()
         return result("conflict")
-    key = (effective_target, origin, conflict)
+    key = (effective_target, origin, conflict and car != mapped)
     stamps = (car_ns, map_ns) if origin == "both" else (car_ns,) if origin == "car" else (map_ns,)
     if key != self.pending:
       self.pending, self.since, self.token, self.first = key, now, None, stamps
@@ -399,6 +479,12 @@ class SpeedPolicy:
     if origin == "ahead" and not preview_confirmed:
       return result("stable")
     row["preview_ready"] = origin == "ahead" and downward
+    if self.tracked and origin != "ahead" and downward and target <= self.tracked["limit"]:
+      self.tracked = None
+    if row["preview_ready"] and self.current >= effective_target:
+      self.tracked = dict(limit=ahead, remaining=distance, stamp=map_ns)
+    if effective_target > self.current and (conflict or not car or self.tracked):
+      return result("conflict" if conflict else "blocked")
     if not conflict and not self.preview and ((downward and effective_target <= self.current) or persistent):
       self.confirmed_limit = effective_target
     if self.manual:
@@ -462,7 +548,7 @@ def sample(sm, gps, now, can, policy, cfg, *, live=None, sync_pending=False):
   wheel = policy.observe_wheel(now, can, round(cluster) if active and 0 < cluster <= 200 else None)
   row = policy.step(now, cfg, can.value(now) if valid else None, mapped, speed, setting, ahead, distance, token,
                    car_ns=can.limit_ns, map_ns=sm.logMonoTime["liveMapDataSP"], wheel=wheel, preview_confirmed=snapshot.confirmed,
-                   sync_pending=sync_pending)
+                   sync_pending=sync_pending, map_status=snapshot.status)
   if wheel:
     policy.last_feedback, policy.feedback_ns = wheel, now
   row["wheel_status"] = policy.last_feedback if recent(now, policy.feedback_ns, 2.) else None

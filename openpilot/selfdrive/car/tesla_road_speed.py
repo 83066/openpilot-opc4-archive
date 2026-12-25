@@ -210,7 +210,8 @@ class RoadSpeed:
     return float(self.row["distance"]) if self.active and road.active_preview(self.row) else 0.
 
   def _raise_allowed(self, cc):
-    return (self.plan_accel is not None and math.isfinite(self.plan_accel) and self.plan_accel >= 0.
+    return (self.plan_target is not None and self.plan_target > 0. and self.can.stock_setting is not None and self.plan_target + .5 >= self.can.stock_setting
+            and self.plan_accel is not None and math.isfinite(self.plan_accel) and self.plan_accel >= 0.
             and math.isfinite(cc.actuators.accel) and cc.actuators.accel >= 0.
             and not getattr(cc.cruiseControl, "override", False))
 
@@ -232,7 +233,9 @@ class RoadSpeed:
     if not abs(cs.cruiseState.speed * 3.6 - current) < .1:
       return
     direction = 1 if target > current else -1
-    if direction > 0 and (self.planner_limit < current + 1 or row["cfg"]["mode"] < 2 or target > row["cfg"]["maximum"] or
+    if direction > 0 and now - self.last_tx < road.UP_INTERVAL_NS[row["cfg"].get("style", 1)]:
+      return
+    if direction > 0 and (not row["car"] or self.planner_limit < current + 1 or row["cfg"]["mode"] < 2 or target > row["cfg"]["maximum"] or
                           self.policy.before_raise is None or not self._raise_allowed(cc)):
       return
     data = bytearray(can.template)

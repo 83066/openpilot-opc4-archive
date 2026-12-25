@@ -70,10 +70,10 @@ class TestSpeedPolicy(unittest.TestCase):
   def test_approach(self):
     self.assertEqual(self.tick(setting=80, ahead=40, distance=200)["target"], 80)
     self.assertEqual(self.tick(setting=80, n=4, ahead=40, distance=90)["target"], 40)
-    self.assertEqual(self.tick(setting=80, n=6)["state"], "waiting")
+    self.assertEqual(self.tick(setting=80, n=6)["state"], "tracking")
     self.cfg["source"] = 3
     row = self.tick(setting=80, ahead=40, distance=20, n=8)
-    self.assertEqual((row["target"], row["state"]), (40, "hold"))
+    self.assertEqual((row["target"], row["state"]), (40, "preview_hold"))
     self.target = r.SpeedPolicy()
     self.assertEqual(self.tick(setting=80, ahead=40, distance=20, n=8)["target"], 40)
     self.cfg["ahead"] = False
@@ -140,7 +140,7 @@ class TestSpeedPolicy(unittest.TestCase):
   def test_frozen_source_cannot_confirm(self):
     self.cfg["mode"] = 2
     self.assertEqual(self.tick(None, 80, setting=45, map_ns=self.now, n=9)["target"], 45)
-    self.assertEqual(self.tick(None, 80, setting=45)["target"], 80)
+    self.assertEqual(self.tick(None, 80, setting=45)["target"], 45)
     self.assertEqual(self.tick(None, None, setting=45)["target"], 45)
     self.cfg["source"] = 2
     self.assertEqual(self.tick(setting=45, map_ns=self.now, n=8)["target"], 45)
@@ -215,7 +215,7 @@ class TestSpeedPolicy(unittest.TestCase):
     self.cfg["mode"] = 2
     self.tick(None, 80, 45)
     self.assertEqual(self.tick(None, 80, 45, 7, map_ns=self.now+100_000_000)["target"], 45)
-    self.assertEqual(self.tick(None, 80, 45)["target"], 80)
+    self.assertEqual(self.tick(None, 80, 45)["state"], "blocked")
 
   def test_late_notice_distinguished_from_normal_approach(self):
     for initial, late in [(600, True), (900, False)]:

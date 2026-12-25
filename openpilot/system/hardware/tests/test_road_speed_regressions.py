@@ -195,3 +195,78 @@ def test_cap_reached_without_wheel_sync_is_not_an_inflight_raise():
     row = policy.step(10**10+i*10**8, cfg, sign, None, (40 if i < 23 else 70)/3.6, 90)
     if i >= 23:
       assert row["target"] == 70
+
+
+@pytest.mark.parametrize("source", [0, 1, 2])
+def test_disagreement_survives_single_source_loss(source):
+  t = control()
+  cfg = dict(t.cfg, source=source, offset=0)
+  p = t.ctrl.policy
+  for i in range(60):
+    car = 60 if i < 10 else None if i < 40 else 80
+    mapped = 110 if i < 30 else None if i < 40 else 80
+    row = p.step(t.now+i*10**8, cfg, car, mapped, 60/3.6, 60)
+    assert row["target"] == (60 if i < 50 else 80)
+
+
+@pytest.mark.parametrize("speed", [0., 30., float("inf"), float("nan"), -1.])
+def test_bad_or_lower_plan_never_sends_up(speed):
+  t = control()
+  t.follow_planner = False
+  t.sm["longitudinalPlanSP"].vTarget = speed / 3.6
+  for _ in range(20):
+    assert not t.tick(80, 50)[1]
+
+
+@pytest.mark.parametrize("style,interval", [(0, 10), (1, 8), (2, 5)])
+def test_style_only_delays_upward_sync(style, interval):
+  t = control()
+  t.cfg.update(style=style, source=3)
+  speed, sent = 60, []
+  for i in range(40):
+    cap, ticks = t.tick(80, speed)
+    if ticks:
+      assert ticks == [1]
+      sent.append(i)
+      speed += 1
+  assert sent[:3] == [10, 10 + interval, 10 + 2 * interval]
+  for _ in range(6):
+    cap, ticks = t.tick(40, speed)
+  assert cap == 50 and ticks == [63]
+
+
+def test_held_preview_cannot_mask_a_lower_car_sign():
+  t = control()
+  cfg = dict(t.cfg, source=3)
+  for i in range(30):
+    row = t.ctrl.policy.step(t.now+i*10**8, cfg, 120 if i < 20 else 40, 120, 30., 120,
+                             60 if i < 10 else None, 300-i*3 if i < 10 else None)
+    if i >= 6:
+      assert row["target"] <= 70
+  assert row["target"] == 50
+
+
+def test_matching_map_cannot_continue_wheel_raise_when_vehicle_sign_drops():
+  t = control()
+  gps, mapped = t.sm["gpsLocation"], t.sm["liveMapDataSP"]
+  gps.hasFix, gps.horizontalAccuracy, gps.unixTimestampMillis = True, 4., 100000
+  mapped.speedLimitValid, mapped.speedLimitAheadValid, mapped.speedLimit = True, False, 80/3.6
+  with patch("time.time", return_value=100.):
+    for _ in range(11):
+      cap, ticks = t.tick(80, 60)
+    assert ticks == [1]
+    t.tick(80, 61)
+    for _ in range(30):
+      assert t.tick(0, 61) == (61., [])
+
+
+def test_can_sign_only_releases_tracked_cap_after_confirmation():
+  p = road.SpeedPolicy()
+  cfg = dict(road.DEFAULTS, enabled=True)
+  for i in range(80):
+    car = 60 if i == 20 or 45 <= i < 55 else 120
+    row = p.step(10**10+i*10**8, cfg, car, None if i >= 12 else 120, 30., 120,
+                 60 if i < 12 else None, 70-i*3 if i < 12 else None)
+    if 6 <= i < 65:
+      assert row["target"] == 60
+  assert row["target"] == 120

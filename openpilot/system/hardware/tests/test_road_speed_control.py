@@ -17,7 +17,7 @@ class Inputs(dict):
 class TestRoadControl(unittest.TestCase):
   def setUp(self):
     self.now = 10**10
-    self.cfg = dict(road.DEFAULTS, enabled=True, sync=True, mode=2, source=0, maximum=80)
+    self.cfg = dict(road.DEFAULTS, enabled=True, sync=True, mode=2, source=0, maximum=80, style=2)
     self.cs = NS(vEgo=14., canValid=True, brakePressed=False, gasPressed=False, cruiseState=NS(enabled=True))
     self.cc = NS(enabled=True, longActive=True, cruiseControl=NS(cancel=False), actuators=NS(accel=0.))
     self.sm = Inputs(carControl=self.cc, gpsLocation=NS(hasFix=False, horizontalAccuracy=0.), liveMapDataSP=NS())
@@ -36,6 +36,8 @@ class TestRoadControl(unittest.TestCase):
   def tick(self, limit=80, speed=50, tick=0, lateral=False, control=True, confirm=None, stock=None):
     self.now += 100_000_000
     self.sm.logMonoTime = dict.fromkeys(self.sm, self.now)
+    if getattr(self, "follow_planner", True):
+      self.sm["longitudinalPlanSP"].vTarget = speed / 3.6
     self.cs.vCruise = self.cs.vCruiseCluster = speed
     self.cs.cruiseState.speed = speed / 3.6
     self.ctrl.settings = self.cfg, {"ns": self.now, "token": confirm}, self.now
