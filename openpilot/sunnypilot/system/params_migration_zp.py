@@ -20,6 +20,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.source_auto import 
 E2E_ASSISTS_MIGRATED = "ExperimentalAssistsDefaultOn"
 E2E_ASSISTS = ("ExperimentalModeSetSpeed",)
 OLD_LANE_CENTER_READOUT = "BlendfulReadout"
+ROAD_SPEED_UNIFIED_MARKER = Path("/data/opc4_speed_limit_unified_v1")
 
 
 def _migrate_e2e_assists_on(params: Params) -> None:
@@ -62,8 +63,47 @@ def _fold_speed_limit_sources(params: Params) -> None:
     cloudlog.exception("params_migration_zp: SpeedLimitPolicy fold failed, retrying next boot")
 
 
+def _migrate_tesla_road_speed_once(params: Params, marker_path: Path = ROAD_SPEED_UNIFIED_MARKER) -> bool:
+  """One-time migration to unified Tesla CAN road-speed auto-sync (Scheme A + Mode 1).
+  Turns off duplicate legacy limiters and enables Tesla road-speed auto-raise once;
+  writes a marker so subsequent boots and future updates never overwrite user choices."""
+  if marker_path.exists():
+    return False
+  try:
+    from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
+    from openpilot.system.hardware import road_speed_control as road
+
+    if params is not None and params.get("SpeedLimitMode", return_default=True) == 2:
+      params.put("SpeedLimitMode", 1, block=True)
+    if tcfg.load_config().get("sla_mode", 0) != 0:
+      tcfg.set_level("sla_mode", 0)
+
+    existing = road.config()
+    unified = {
+      **existing,
+      "enabled": True,
+      "sync": True,
+      "mode": 2,
+      "source": 3,
+      "offset": existing.get("offset", 0),
+      "maximum": max(120, existing.get("maximum", 120)) if existing.get("maximum", 120) in range(30, 131, 5) else 120,
+      "manual": True,
+      "protect": True,
+    }
+    road.write(road.CONFIG, unified)
+    tmp = marker_path.with_suffix(".tmp")
+    tmp.write_text("1\n", encoding="utf-8")
+    tmp.replace(marker_path)
+    cloudlog.info("params_migration_zp: migrated to unified Tesla road-speed auto-sync")
+    return True
+  except Exception:
+    cloudlog.exception("params_migration_zp: tesla road-speed migration skipped/failed, retrying next boot")
+    return False
+
+
 def run_migration_zp(params: Params) -> None:
   _migrate_e2e_assists_on(params)
   _migrate_lane_center_ui(params)
   _fold_speed_limit_sources(params)
+  _migrate_tesla_road_speed_once(params)
   seed_car_defaults_offroad(params)
