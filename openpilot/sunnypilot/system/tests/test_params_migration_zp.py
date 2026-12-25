@@ -99,33 +99,27 @@ class TestSpeedLimitSourceFold(OpenpilotTestCase):
 
 
 class TestTeslaRoadSpeedUnifiedMigration(OpenpilotTestCase):
-  """One-time migration disables duplicate limiters and enables Tesla CAN road-speed auto-sync once."""
-
-  def test_migrates_once_and_never_overwrites_after_marker(self, tmp_path):
+  def test_boot_preserves_road_speed_and_all_sla_modes(self):
+    from tempfile import TemporaryDirectory
     from unittest.mock import patch
     from openpilot.system.hardware import road_speed_control as road
-    from openpilot.sunnypilot.system.params_migration_zp import _migrate_tesla_road_speed_once
+    from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
 
     params = Params()
-    params.put("SpeedLimitMode", 2, block=True)
-    cfg_path = tmp_path / "road_speed_control.json"
-    marker = tmp_path / "opc4_speed_limit_unified_v1"
-
-    with patch.object(road, "CONFIG", cfg_path), \
-         patch("openpilot.selfdrive.controls.lib.tesla_custom_config.load_config", return_value={"sla_mode": 2}), \
-         patch("openpilot.selfdrive.controls.lib.tesla_custom_config.set_level") as set_level:
-      assert _migrate_tesla_road_speed_once(params, marker_path=marker) is True
-      assert params.get("SpeedLimitMode") == 1
-      set_level.assert_called_once_with("sla_mode", 0)
-      migrated = road.config()
-      assert (migrated["enabled"], migrated["sync"], migrated["mode"], migrated["source"], migrated["maximum"]) == (True, True, 2, 3, 120)
-      assert marker.exists()
-
-      # Subsequent boots / updates must NEVER overwrite user's later manual choices
-      params.put("SpeedLimitMode", 2, block=True)
-      road.write(cfg_path, {**migrated, "enabled": False, "maximum": 90, "offset": 5})
-      assert _migrate_tesla_road_speed_once(params, marker_path=marker) is False
-      assert params.get("SpeedLimitMode") == 2
-      assert road.config()["enabled"] is False
-      assert road.config()["maximum"] == 90
-      assert road.config()["offset"] == 5
+    with (TemporaryDirectory() as directory,
+          patch.object(road, "CONFIG", Path(directory) / "road.json"),
+          patch("openpilot.selfdrive.controls.lib.tesla_custom_config.set_level") as set_level):
+      run_migration_zp(params)
+      assert not road.CONFIG.exists() and not road.config()["enabled"]
+      for mode in (Mode.off, Mode.information, Mode.warning, Mode.assist):
+        params.put("SpeedLimitMode", int(mode), block=True)
+        for enabled in (True, False):
+          cfg = dict(road.DEFAULTS, enabled=enabled, sync=False, maximum=80, offset=5, mode=3, source=0)
+          road.write(road.CONFIG, cfg)
+          with patch.object(road, "write", side_effect=OSError("read-only")) as write:
+            run_migration_zp(params)
+            run_migration_zp(params)
+            write.assert_not_called()
+          assert params.get("SpeedLimitMode") == mode
+          assert road.config() == cfg
+      set_level.assert_not_called()

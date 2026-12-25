@@ -68,7 +68,7 @@ class TestRoadControl(unittest.TestCase):
       self.assertEqual(self.tick(100, 51)[1], [])
     self.assertTrue(self.ctrl.sync_fault)
     self.assertEqual(self.ctrl.row["state"], "blocked")
-    self.assertEqual(self.ctrl.cap, 50.)
+    self.assertEqual(self.ctrl.cap, 51.)  # first step acknowledged, second timed out
 
   def test_timeout_and_late_feedback_preserve_lower_caps(self):
     for i in range(20):

@@ -73,7 +73,10 @@ class TestSpeedPolicy(unittest.TestCase):
     self.assertEqual(self.tick(setting=80, n=6)["state"], "waiting")
     self.cfg["source"] = 3
     row = self.tick(setting=80, ahead=40, distance=20, n=8)
-    self.assertEqual((row["target"], row["state"]), (40, "waiting"))
+    self.assertEqual((row["target"], row["state"]), (40, "hold"))
+    self.target = r.SpeedPolicy()
+    self.assertEqual(self.tick(setting=80, ahead=40, distance=20, n=8)["target"], 40)
+    self.cfg["ahead"] = False
     self.target = r.SpeedPolicy()
     self.assertEqual(self.tick(setting=80, ahead=40, distance=20, n=8)["target"], 80)
 

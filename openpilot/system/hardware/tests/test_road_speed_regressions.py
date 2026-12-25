@@ -109,3 +109,89 @@ def test_shortfall_is_diagnostic_only_and_uses_effective_target():
   assert road.preview_shortfall_m(row) == pytest.approx(29.07, abs=.01)
   for change in (dict(preview_ready=False), dict(conflict=True), dict(target=60), dict(distance=300.), dict(speed_kph=70.)):
     assert road.preview_shortfall_m(row | change) == 0.
+
+
+@pytest.mark.parametrize("lost_samples", [1, 6, 60])
+def test_car_sign_loss_after_complete_sync(lost_samples):
+  t = control()
+  t.cfg["source"] = 3
+  speed = 60
+  for _ in range(170):
+    cap, ticks = t.tick(80, speed)
+    if ticks:
+      assert ticks == [1]
+      speed += 1
+  assert speed == cap == 90 and t.ctrl.pending is None
+  for _ in range(lost_samples):
+    assert t.tick(0, speed) == (90, [])
+  for _ in range(15):
+    assert t.tick(80, speed) == (90, [])
+  for _ in range(6):
+    cap, ticks = t.tick(60, speed)
+  assert (cap, ticks) == (70, [63])
+
+
+def test_partial_stock_response_cannot_commit_an_increase():
+  t = control()
+  t.cs.vEgo = 90 / 3.6
+  for _ in range(11):
+    cap, ticks = t.tick(80, 89)
+  assert ticks == [1]
+  t.tick(80, 90, stock=89)
+  assert t.ctrl.feedback_status == "partial"
+  assert t.tick(0, 90, stock=89) == (89, [])
+
+
+def test_loss_during_raise_preserves_only_acknowledged_steps():
+  t = control()
+  for _ in range(11):
+    cap, ticks = t.tick(80, 60)
+  assert ticks == [1]
+  t.tick(80, 61)
+  assert t.tick(0, 61) == (61, [])
+  for _ in range(10):
+    assert t.tick(80, 61) == (61, [])
+  assert t.tick(80, 61) == (90, [1])
+
+
+@pytest.mark.parametrize("source", (2, 3))
+def test_preview_independent_of_current_source_but_requires_match(source):
+  for mapped, enabled, confirmed, expected in ((120, True, True, 70), (100, True, True, 120),
+                                               (120, False, True, 120), (120, True, False, 120)):
+    policy = road.SpeedPolicy()
+    cfg = dict(road.DEFAULTS, enabled=True, source=source, ahead=enabled, offset=10)
+    for i in range(12):
+      row = policy.step(10**10 + i*10**8, cfg, 120, mapped, 120/3.6, 120, 60, 300-i*3, preview_confirmed=confirmed)
+    assert row["target"] == expected
+    assert road.active_preview(row) == (expected == 70)
+
+
+def test_silent_can_after_sync_and_no_gps():
+  t = control()
+  t.cfg.update(source=3)
+  for _ in range(11):
+    cap, ticks = t.tick(80, 89)
+  assert ticks == [1]
+  assert t.tick(80, 90) == (90, [])
+  observe = t.ctrl.can.observe
+
+  def drop_sign(event):
+    if event.can[0].address != 0x39B:
+      observe(event)
+
+  with patch.object(t.ctrl.can, "observe", side_effect=drop_sign):
+    for _ in range(70):
+      assert t.tick(110, 90) == (90, [])
+    assert t.ctrl.row["state"] == "missing"
+  for _ in range(6):
+    cap, ticks = t.tick(60, 90)
+  assert (cap, ticks) == (70, [63])
+
+
+def test_cap_reached_without_wheel_sync_is_not_an_inflight_raise():
+  cfg = dict(road.DEFAULTS, enabled=True, source=3, sync=False)
+  policy = road.SpeedPolicy()
+  for i, sign in enumerate([40]*10 + [70]*20 + [None]*15):
+    row = policy.step(10**10+i*10**8, cfg, sign, None, (40 if i < 23 else 70)/3.6, 90)
+    if i >= 23:
+      assert row["target"] == 70

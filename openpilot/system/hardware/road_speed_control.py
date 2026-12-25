@@ -251,6 +251,13 @@ class SpeedPolicy:
     self.since = 0
     self.first = ()
 
+  def acknowledge_setting(self, setting, direction):
+    self.last_set = setting
+    if direction > 0 and self.before_raise is not None:
+      # Only a complete stock + cruise + OP acknowledgement commits a step.
+      # Partial feedback and requests still in flight must remain reversible.
+      self.before_raise = None if setting >= self.current else max(self.before_raise, setting)
+
   def withdraw_raise(self):
     if self.current is not None:
       self.current = min(self.current, self.last_set, self.before_raise or self.current)
@@ -281,7 +288,7 @@ class SpeedPolicy:
     return event
 
   def step(self, now, cfg, car, mapped, speed, setting, ahead=None, distance=None, confirm=None,
-           *, car_ns=None, map_ns=None, wheel=None, preview_confirmed=True):
+           *, car_ns=None, map_ns=None, wheel=None, preview_confirmed=True, sync_pending=False):
     # For direct simulations each step supplies a new observation unless stamps are provided.
     car_ns = now if car_ns is None else car_ns
     map_ns = now if map_ns is None else map_ns
@@ -299,7 +306,10 @@ class SpeedPolicy:
     target, origin = resolve(cfg["source"], car, mapped)
     conflict = bool(car and mapped and car != mapped and cfg["source"] != 3)
     # Retain the first warning distance separately from the shrinking distance during braking.
-    if (cfg["ahead"] and cfg["source"] in (0, 1) and mapped and target and ahead and ahead < min(mapped, target)
+    # A map preview is a reduction only. Car-only and dual-source modes
+    # require agreement on the current road, never a map fallback for a raise.
+    preview_allowed = cfg["source"] in (0, 1) or (car is not None and car == mapped)
+    if (cfg["ahead"] and preview_allowed and mapped and target and ahead and ahead < min(mapped, target)
         and distance is not None and 0 < distance < 10000):
       needed = approach_distance(speed, ahead)
       if self.preview_limit != ahead or distance > self.previous_distance + max(15., speed):
@@ -410,6 +420,10 @@ class SpeedPolicy:
     if effective_target > self.current and (cfg["mode"] == 1 or proposed < self.current or self.preview):
       return result("blocked")
     if proposed == self.current:
+      # A cap can rise below an already higher driver setting without any
+      # wheel traffic. Retire the rollback point once the vehicle gets there.
+      if persistent and not sync_pending and setting >= proposed and speed * 3.6 >= proposed - .5:
+        self.before_raise = None
       return result("hold")
     if not (persistent if proposed > self.current else downward):
       return result("stable")
@@ -423,7 +437,7 @@ class SpeedPolicy:
     return result("up" if up else "ahead" if self.preview else "down")
 
 
-def sample(sm, gps, now, can, policy, cfg, *, live=None):
+def sample(sm, gps, now, can, policy, cfg, *, live=None, sync_pending=False):
   def fresh(name, ttl):
     return sm.valid[name] and recent(now, sm.logMonoTime[name], ttl)
 
@@ -447,7 +461,8 @@ def sample(sm, gps, now, can, policy, cfg, *, live=None):
   cluster = getattr(cs, "vCruiseCluster", 0.)
   wheel = policy.observe_wheel(now, can, round(cluster) if active and 0 < cluster <= 200 else None)
   row = policy.step(now, cfg, can.value(now) if valid else None, mapped, speed, setting, ahead, distance, token,
-                   car_ns=can.limit_ns, map_ns=sm.logMonoTime["liveMapDataSP"], wheel=wheel, preview_confirmed=snapshot.confirmed)
+                   car_ns=can.limit_ns, map_ns=sm.logMonoTime["liveMapDataSP"], wheel=wheel, preview_confirmed=snapshot.confirmed,
+                   sync_pending=sync_pending)
   if wheel:
     policy.last_feedback, policy.feedback_ns = wheel, now
   row["wheel_status"] = policy.last_feedback if recent(now, policy.feedback_ns, 2.) else None

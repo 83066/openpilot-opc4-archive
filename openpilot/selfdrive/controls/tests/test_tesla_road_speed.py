@@ -60,10 +60,10 @@ def test_lower_constraints():
     assert max(simulate(mode)[110:]) < .3
 
 
-def approach(distance=600., delay=8, phase=0, hi=130, lo=30, baseline=False, late_feedback=False, warnings=None, offset=0):
+def approach(distance=600., delay=8, phase=0, hi=130, lo=30, baseline=False, late_feedback=False, warnings=None, offset=0, source_mode=0):
   source = inputs.TestRoadControl()
   source.setUp()
-  source.cfg.update(sync=late_feedback, mode=2, offset=offset)
+  source.cfg.update(sync=late_feedback, mode=2, offset=offset, source=source_mode)
   sent = []
   v, a = hi / 3.6, 0.
   cp = structs.CarParams(brand="tesla", openpilotLongitudinalControl=True, longitudinalActuatorDelay=delay*.05)
@@ -207,7 +207,7 @@ def test_late_motorway_limits_without_p4():
   for distance, low, high in ((200., 94., 98.), (300., 69., 74.)):
     for phase in (0, 6, 14):
       warnings = []
-      speed, minimum = approach(distance, phase=phase, hi=120, lo=60, offset=10, warnings=warnings)
+      speed, minimum = approach(distance, phase=phase, hi=120, lo=60, offset=10, warnings=warnings, source_mode=3)
       assert warnings[0] == distance
       assert low <= speed <= high
       assert minimum == -1.6

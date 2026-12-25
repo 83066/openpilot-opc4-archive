@@ -57,7 +57,7 @@ class RoadSpeedLayout(NavScroller):
       choice("mode", "控制模式", road.MODES, "仅显示、仅降速、自动升降或确认提速。"),
       choice("source", "限速来源", road.SOURCES, "默认仅原车 CAN（国内高德/视觉融合限速），也可与 C4 地图对比。"),
       self.verify, self.offset, self.ceiling,
-      toggle("ahead", "前方提前减速", "原车或地图优先时，计算前方降速距离。"),
+      toggle("ahead", "前方提前减速", "地图预告只用于降速。仅原车或双源一致时，当前道路限速须与地图一致。"),
       toggle("manual", "手动调速优先", "手动降速后暂停提速，仍按道路降速。自动模式上调至限速目标并确认后恢复。\n支持原车滚轮时，1.5 秒内反向滚动并收到双向反馈也可恢复。"),
       toggle("protect", "限速异常保护", "两来源冲突时禁止提速。\n过期数据始终剔除。"),
       self.sync, *self.info.values(),

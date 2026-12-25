@@ -147,7 +147,7 @@ class RoadSpeed:
           self.feedback_status = "mismatch"
           self.pending = None
         elif setting == expected and stock == expected and abs(cruise - expected) < .1:
-          self.policy.last_set = expected
+          self.policy.acknowledge_setting(expected, direction)
           self.feedback_ns = now
           self.feedback_status = "recovered" if self.feedback_status == "partial" else "ok"
           self.pending = None
@@ -163,7 +163,8 @@ class RoadSpeed:
       if active and 0 < cs.vCruise <= 200 and self.policy.current is not None:
         self.policy.last_set = round(cs.vCruise)
         self.policy.current = min(self.policy.current, self.policy.last_set)
-    row = road.sample(self.maps, self.gps, now, self.can, self.policy, effective, live=(cs, healthy, active, confirm))
+    row = road.sample(self.maps, self.gps, now, self.can, self.policy, effective, live=(cs, healthy, active, confirm),
+                      sync_pending=self.pending is not None)
     self.active = active and row["set_kph"] is not None
     if self.active or cfg["mode"] == 0 or (not engaged and healthy):
       self.cap = float(row["target"] or 0.)
