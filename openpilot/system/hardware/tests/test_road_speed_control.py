@@ -17,7 +17,7 @@ class Inputs(dict):
 class TestRoadControl(unittest.TestCase):
   def setUp(self):
     self.now = 10**10
-    self.cfg = dict(road.DEFAULTS, enabled=True, sync=True, mode=2)
+    self.cfg = dict(road.DEFAULTS, enabled=True, sync=True, mode=2, source=0, maximum=80)
     self.cs = NS(vEgo=14., canValid=True, brakePressed=False, gasPressed=False, cruiseState=NS(enabled=True))
     self.cc = NS(enabled=True, longActive=True, cruiseControl=NS(cancel=False), actuators=NS(accel=0.))
     self.sm = Inputs(carControl=self.cc, gpsLocation=NS(hasFix=False, horizontalAccuracy=0.), liveMapDataSP=NS())
@@ -240,3 +240,33 @@ class TestRoadControl(unittest.TestCase):
     for _ in range(30):
       self.assertFalse(self.tick(speed=51)[1])
     self.assertTrue(self.ctrl.sync_fault)
+
+  def test_engage_auto_sync_with_offset_and_gentle_downhill_accel(self):
+    # Scheme A + Mode 1: car-only, offset=+5, maximum=120, gentle cruise-hold accel (-0.1) still raises on engage
+    self.cfg = dict(road.DEFAULTS, enabled=True, offset=5)
+    self.ctrl.reset()
+    self.cc.actuators.accel = -0.1
+    for _ in range(10):
+      self.assertEqual(self.tick(limit=80, speed=50), (50, []))
+    self.assertEqual(self.tick(limit=80, speed=50), (85, [1]))
+    # Active braking (-1.0) still blocks upward tick
+    self.ctrl.reset()
+    self.cc.actuators.accel = -1.0
+    for _ in range(15):
+      self.assertEqual(self.tick(limit=80, speed=50)[1], [])
+
+  def test_disable_duplicate_limiters(self):
+    class FakeParams:
+      def __init__(self):
+        self.vals = {"SpeedLimitMode": 2}
+      def get(self, k, return_default=False):
+        return self.vals.get(k)
+      def put(self, k, v):
+        self.vals[k] = v
+
+    params = FakeParams()
+    with patch("openpilot.selfdrive.controls.lib.tesla_custom_config.load_config", return_value={"sla_mode": 2}), \
+         patch("openpilot.selfdrive.controls.lib.tesla_custom_config.set_level") as set_level:
+      RoadSpeed._disable_duplicate_limiters(params)
+    set_level.assert_called_once_with("sla_mode", 0)
+    self.assertEqual(params.vals["SpeedLimitMode"], 1)

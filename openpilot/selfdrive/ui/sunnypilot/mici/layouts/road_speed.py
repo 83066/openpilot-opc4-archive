@@ -40,6 +40,11 @@ class RoadSpeedLayout(NavScroller):
     self.sync = toggle("sync", "原车巡航同步", "需要车辆总线和匹配的 Panda 固件。停车开启，下一行程生效。可能上调原车设定速度。")
     self.ceiling = BigButton("提速上限", description="点击以 5 km/h 递增，130 后回到 30。\n只限制提速。")
     self.ceiling.set_click_callback(lambda: self.save("maximum", 30 if self.cfg["maximum"] >= 130 else self.cfg["maximum"]+5))
+    self.offset = BigButton("限速偏移", description="点击在 0 / +5 / +10 km/h 间切换。\n硬性封顶 +10 km/h，对齐特斯拉车机上限。")
+    self.offset.set_click_callback(
+      lambda: self.save("offset", road.OFFSETS[(road.OFFSETS.index(self.cfg["offset"]) + 1) % len(road.OFFSETS)]
+                        if self.cfg["offset"] in road.OFFSETS else 0)
+    )
     self.info = {k: BigButton(title) for k, title in (("limit", "当前限速"), ("source", "限速来源"), ("car", "原车 CAN"),
                                                     ("map", "地图限速"), ("data", "数据状态"), ("wheel", "滚轮反馈"),
                                                     ("sync", "原车同步状态"), ("ack", "同步反馈"), ("margin", "预告余量"),
@@ -49,8 +54,8 @@ class RoadSpeedLayout(NavScroller):
       toggle("enabled", "限速辅助", "全控下实际改变巡航目标，默认关闭。"),
       self.target, self.action, self.confirm, self.resume,
       choice("mode", "控制模式", road.MODES, "仅显示、仅降速、自动升降或确认提速。"),
-      choice("source", "限速来源", road.SOURCES, "比较原车 CAN 与 C4 地图。"),
-      self.verify, self.ceiling,
+      choice("source", "限速来源", road.SOURCES, "默认仅原车 CAN（国内高德/视觉融合限速），也可与 C4 地图对比。"),
+      self.verify, self.offset, self.ceiling,
       toggle("ahead", "前方提前减速", "原车或地图优先时，计算前方降速距离。"),
       toggle("manual", "手动调速优先", "调速后暂停调速，可点恢复。\n支持原车滚轮时，1.5 秒内反向滚动并收到双向反馈也可恢复。"),
       toggle("protect", "限速异常保护", "两来源冲突时禁止提速。\n过期数据始终剔除。"),
@@ -68,11 +73,24 @@ class RoadSpeedLayout(NavScroller):
     self.verify.set_enabled(self.cfg["mode"] >= 2)
     self.verify.set_checked(self.cfg["mode"] == 3)
     self.ceiling.set_value(f'{self.cfg["maximum"]} km/h')
+    self.offset.set_value(f'+{self.cfg["offset"]} km/h' if self.cfg["offset"] else "0 km/h")
     self.next_refresh = 0.
 
   def save(self, key, value):
     try:
       road.write(road.CONFIG, {**self.cfg, key: value})
+      if key == "enabled" and value:
+        try:
+          from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
+          if tcfg.load_config().get("sla_mode", 0) != 0:
+            tcfg.set_level("sla_mode", 0)
+        except Exception:
+          pass
+        try:
+          if ui_state.params.get("SpeedLimitMode", return_default=True) == 2:
+            ui_state.params.put("SpeedLimitMode", 1)
+        except Exception:
+          pass
     except OSError:
       self.action.set_value("保存失败")
     self.cfg = road.config()

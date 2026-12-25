@@ -363,10 +363,18 @@ class AutoLaneChangeSmoothController:
 
 
 # 6. Side-Vehicle / Truck Gentle Lane Offset + In-Lane Offset Obstacle Avoidance
+# Openpilot desired_curvature sign convention (controlsd.py / latcontrol_angle.py):
+#   angle_steers_des = VM.get_steer_from_curvature(-desired_curvature, ...)
+#   -> NEGATIVE curvature (-) steers LEFT (+steeringAngleDeg)
+#   -> POSITIVE curvature (+) steers RIGHT (-steeringAngleDeg)
 SIDE_AVOID_MIN_V_KPH = 60.0        # highway / expressway adjacent blindspot nudge
 SIDE_AVOID_MAX_BASE_CURV = 0.004   # straight / gentle curve only
-SIDE_AVOID_CURV_BIAS = 0.00045     # subtle ~15-20 cm nudge away from occupied adjacent lane
-SIDE_AVOID_RAMP_RATE = 0.00045     # m^-1 / s (smooth ~1.0-1.3s ramp in/out)
+SIDE_AVOID_MIN_OFFSET_M = 0.10     # require >= 10 cm escape-side room before shifting
+SIDE_AVOID_MAX_OFFSET_M = 0.25     # subtle max in-lane highway shift (~25 cm)
+SIDE_AVOID_MAX_LAT_ACCEL = 0.18    # m/s^2 cap on added lateral accel across all speeds
+SIDE_AVOID_MAX_LAT_JERK = 0.20     # m/s^3 cap on lateral jerk when ramping in/out
+SIDE_AVOID_CURV_BIAS = 0.00045     # absolute curvature ceiling (low-speed bound)
+SIDE_AVOID_RAMP_RATE = 0.00035     # m^-1 / s base ramp rate (further capped by lat jerk)
 
 # In-lane forward offset obstacle avoidance (radar/vision lead + laneLines/roadEdges + Tesla BSM)
 OBS_MIN_V_KPH = 20.0               # city arterial / expressway
@@ -381,6 +389,7 @@ OBS_HALF_CAR_W_M = 0.96            # Model Y half body width (~1.92 m / 2)
 OBS_LANE_MARGIN_M = 0.30           # minimum clearance to lane line / road edge
 OBS_MIN_OFFSET_M = 0.12            # don't bother nudging if < 12 cm room
 OBS_MAX_OFFSET_M = 0.35            # hard cap: 35 cm max in-lane shift (never cross lane line)
+OBS_MAX_LAT_ACCEL = 0.35           # m/s^2 cap on added lateral accel for obstacle avoidance
 OBS_MAX_CURV_BIAS = 0.00120        # responsive yet gentle curvature cap (~1/830 m)
 OBS_AVOID_RAMP_RATE = 0.00100      # m^-1 / s (~0.8-1.0s ramp so shift completes well before obstacle)
 OBS_LEAD_MIN_PROB = 0.40
@@ -556,9 +565,11 @@ class SideAvoidanceOffsetController:
     if avail_m < OBS_MIN_OFFSET_M:
       return 0.0
     offset_m = min(avail_m, OBS_MAX_OFFSET_M)
-    lookahead_m = max(16.0, float(CS.vEgo) * 1.5)
-    curv = min(2.0 * offset_m / (lookahead_m * lookahead_m), OBS_MAX_CURV_BIAS)
-    return curv if escape_left else -curv
+    v_ego = max(float(CS.vEgo), 1.0)
+    lookahead_m = max(16.0, v_ego * 1.5)
+    curv = min(2.0 * offset_m / (lookahead_m * lookahead_m), OBS_MAX_LAT_ACCEL / (v_ego * v_ego), OBS_MAX_CURV_BIAS)
+    # Openpilot desired_curvature: negative (-) steers LEFT, positive (+) steers RIGHT
+    return -curv if escape_left else curv
 
   def _compute_forward_obstacle_bias(self, CS, model_v2, radar_state, v_kph: float) -> float:
     if not (OBS_MIN_V_KPH <= v_kph <= OBS_MAX_V_KPH):
@@ -568,7 +579,7 @@ class SideAvoidanceOffsetController:
       return self._compute_road_edge_intrusion_bias(CS, model_v2, v_kph)
     d_rel, y_right, _v_rel = lead
 
-    # Obstacle on RIGHT (+y_right) -> escape LEFT (+curvature); on LEFT (-y_right) -> escape RIGHT (-curvature)
+    # Obstacle on RIGHT (+y_right) -> escape LEFT (-curvature); on LEFT (-y_right) -> escape RIGHT (+curvature)
     escape_left = y_right > 0.0
     if escape_left and CS.leftBlindspot:
       return 0.0
@@ -579,9 +590,27 @@ class SideAvoidanceOffsetController:
     if avail_m < OBS_MIN_OFFSET_M:
       return 0.0
     offset_m = min(avail_m, OBS_MAX_OFFSET_M)
-    lookahead_m = max(16.0, float(CS.vEgo) * 1.5)
-    curv = min(2.0 * offset_m / (lookahead_m * lookahead_m), OBS_MAX_CURV_BIAS)
-    return curv if escape_left else -curv
+    v_ego = max(float(CS.vEgo), 1.0)
+    lookahead_m = max(16.0, v_ego * 1.5)
+    curv = min(2.0 * offset_m / (lookahead_m * lookahead_m), OBS_MAX_LAT_ACCEL / (v_ego * v_ego), OBS_MAX_CURV_BIAS)
+    return -curv if escape_left else curv
+
+  def _compute_highway_bsm_bias(self, CS, model_v2) -> float:
+    """Speed- and clearance-aware highway adjacent-blindspot nudge (never shifts into a close guardrail/edge)."""
+    escape_left = bool(CS.rightBlindspot and not CS.leftBlindspot)
+    v_ego = max(float(CS.vEgo), 1.0)
+    lookahead_m = max(25.0, v_ego * 1.8)
+    avail_m = self._escape_side_clearance_m(model_v2, escape_left, max_x_m=lookahead_m)
+    if avail_m < SIDE_AVOID_MIN_OFFSET_M:
+      return 0.0
+    offset_m = min(avail_m, SIDE_AVOID_MAX_OFFSET_M)
+    curv = min(
+      2.0 * offset_m / (lookahead_m * lookahead_m),
+      SIDE_AVOID_MAX_LAT_ACCEL / (v_ego * v_ego),
+      SIDE_AVOID_CURV_BIAS,
+    )
+    # Openpilot desired_curvature: negative (-) steers LEFT, positive (+) steers RIGHT
+    return -curv if escape_left else curv
 
   def _read_p4_peer_cached(self, now: float) -> dict | None:
     if not 0 <= now - self._p4_last_read < 0.2:
@@ -623,11 +652,11 @@ class SideAvoidanceOffsetController:
     if left_close:
       right_clear = right_cm >= P4_NARROW_CLEAR_CM
       if right_clear and not CS.rightBlindspot:
-        return -P4_NARROW_CURV_BIAS  # nudge right
+        return P4_NARROW_CURV_BIAS   # nudge right (+desired_curvature -> -steeringAngleDeg)
     else:
       left_clear = left_cm >= P4_NARROW_CLEAR_CM
       if left_clear and not CS.leftBlindspot:
-        return P4_NARROW_CURV_BIAS   # nudge left
+        return -P4_NARROW_CURV_BIAS  # nudge left (-desired_curvature -> +steeringAngleDeg)
     return 0.0
 
   def update(self, CS, model_v2, lat_active: bool, base_curvature: float, dt: float = 0.01, radar_state=None, p4_peer: dict | None = None) -> float:
@@ -644,11 +673,15 @@ class SideAvoidanceOffsetController:
 
     target_bias = 0.0
     highway_bsm = (v_kph >= SIDE_AVOID_MIN_V_KPH and one_side_only)
-    ramp_rate = SIDE_AVOID_RAMP_RATE if highway_bsm else OBS_AVOID_RAMP_RATE
+    v_ego = max(float(CS.vEgo), 1.0)
+    if highway_bsm or v_kph >= SIDE_AVOID_MIN_V_KPH:
+      ramp_rate = min(SIDE_AVOID_RAMP_RATE, SIDE_AVOID_MAX_LAT_JERK / (v_ego * v_ego))
+    else:
+      ramp_rate = OBS_AVOID_RAMP_RATE
     if lc_off and no_blinker and not CS.steeringPressed and not both_bsm and abs(base_curvature) < SIDE_AVOID_MAX_BASE_CURV:
       if highway_bsm:
-        # Highway adjacent blindspot nudge: +curvature = left, -curvature = right
-        target_bias = -SIDE_AVOID_CURV_BIAS if CS.leftBlindspot else SIDE_AVOID_CURV_BIAS
+        # Highway adjacent blindspot nudge: -curvature = left, +curvature = right
+        target_bias = self._compute_highway_bsm_bias(CS, model_v2)
       else:
         target_bias = self._compute_forward_obstacle_bias(CS, model_v2, radar_state, v_kph)
         if target_bias == 0.0:

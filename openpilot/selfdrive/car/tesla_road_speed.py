@@ -15,11 +15,28 @@ class RoadSpeed:
     cfg = road.config()
     self.has_bus = bool(cp_sp.flags & TeslaFlagsSP.SPEED_WHEEL)
     self.sync = cfg["enabled"] and cfg["sync"] and self.has_bus
+    if cfg["enabled"]:
+      self._disable_duplicate_limiters(params)
     if self.sync:
       cp_sp.safetyParam |= TeslaSafetyFlagsSP.SPEED_WHEEL
     self.settings = cfg, {}, time.monotonic_ns()
     self.next_map = self.last_tx = 0
     self.reset()
+
+  @staticmethod
+  def _disable_duplicate_limiters(params):
+    """Scheme A: keep Tesla CAN RoadSpeed as the single active speed-limit controller."""
+    try:
+      from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
+      if tcfg.load_config().get("sla_mode", 0) != 0:
+        tcfg.set_level("sla_mode", 0)
+    except Exception:
+      pass
+    try:
+      if params is not None and params.get("SpeedLimitMode", return_default=True) == 2:
+        params.put("SpeedLimitMode", 1)
+    except Exception:
+      pass
 
   def reset(self):
     self.can = road.TeslaCAN()
@@ -207,7 +224,7 @@ class RoadSpeed:
       return
     direction = 1 if target > current else -1
     if direction > 0 and (self.planner_limit < current + 1 or row["cfg"]["mode"] < 2 or target > row["cfg"]["maximum"] or
-                          self.policy.before_raise is None or not cc.actuators.accel >= 0):
+                          self.policy.before_raise is None or cc.actuators.accel < -0.3):
       return
     data = bytearray(can.template)
     data[3] |= direction & 63

@@ -12,7 +12,10 @@ CONFIG = Path("/data/road_speed_control.json")
 STATUS = Path("/dev/shm/road_speed_control.json")
 CONFIRM = Path("/dev/shm/road_speed_confirm.json")
 ROOT = Path("/data/road_speed_control")
-DEFAULTS = {"enabled": False, "sync": False, "mode": 3, "source": 0, "ahead": True, "manual": True, "protect": True, "maximum": 80}
+MAX_OFFSET_KPH = 10
+OFFSETS = (0, 5, 10)
+DEFAULTS = {"enabled": False, "sync": True, "mode": 2, "source": 3, "offset": 0,
+            "ahead": True, "manual": True, "protect": True, "maximum": 120}
 MODES = ["仅显示", "仅降速", "自动升降", "提速需确认"]
 SOURCES = ["原车优先", "地图优先", "双源一致", "仅原车"]
 ORIGINS = {"car": "原车 CAN", "map": "地图", "both": "双源一致", "ahead": "前方地图"}
@@ -88,7 +91,10 @@ def config():
   result = DEFAULTS.copy()
   for k, default in DEFAULTS.items():
     v = raw.get(k)
-    if type(v) is type(default) and (type(v) is bool or (v in range(30, 131, 5) if k == "maximum" else 0 <= v <= 3)):
+    if type(v) is type(default) and (
+        type(v) is bool or
+        (v in range(30, 131, 5) if k == "maximum" else (0 <= v <= MAX_OFFSET_KPH if k == "offset" else 0 <= v <= 3))
+    ):
       result[k] = v
   result["manual"] = result["protect"] = True
   return result
@@ -281,8 +287,10 @@ class SpeedPolicy:
         target, origin = ahead, "ahead"
     else:
       self.preview = self.preview_limit = self.preview_margin = None
+    offset = max(0, min(MAX_OFFSET_KPH, int(cfg.get("offset", 0))))
+    effective_target = min(130, target + offset) if target else None
     row = {"ns": now, "initial_margin_m": self.preview_margin, "car": car, "map": mapped, "ahead": ahead, "distance": distance, "source": origin,
-           "limit": target, "set_kph": setting, "speed_kph": round(speed*3.6, 1), "conflict": conflict, "wheel": wheel}
+           "limit": target, "offset": offset, "set_kph": setting, "speed_kph": round(speed*3.6, 1), "conflict": conflict, "wheel": wheel}
 
     def result(state):
       if state not in ("waiting", "manual"):
@@ -320,22 +328,22 @@ class SpeedPolicy:
       self.manual = False
       self.token = None
       confirm = None
-    if not target:
+    if not effective_target:
       self.withdraw_raise()
       return result("conflict" if conflict else "missing")
     if conflict and cfg["protect"]:
       if self.before_raise is not None:
         self.withdraw_raise()
-      if target >= self.current:
+      if effective_target >= self.current:
         self.reset_confirmation()
         return result("conflict")
-    key = (target, origin, conflict)
+    key = (effective_target, origin, conflict)
     stamps = (car_ns, map_ns) if origin == "both" else (car_ns,) if origin == "car" else (map_ns,)
     if key != self.pending:
       self.pending, self.since, self.token, self.first = key, now, None, stamps
-    proposed = min(target, cfg["maximum"]) if target > self.current else target
+    proposed = min(effective_target, cfg["maximum"]) if effective_target > self.current else effective_target
     row["proposed"] = proposed
-    if target > self.current and (cfg["mode"] == 1 or proposed < self.current or self.preview):
+    if effective_target > self.current and (cfg["mode"] == 1 or proposed < self.current or self.preview):
       return result("blocked")
     if proposed == self.current:
       return result("hold")
