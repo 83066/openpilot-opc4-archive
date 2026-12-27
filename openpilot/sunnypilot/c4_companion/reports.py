@@ -67,7 +67,7 @@ def segments(root, current, route=None):
 def events(path, guard):
   import zstandard
   from openpilot.cereal import log
-  with path.open("rb") as f, zstandard.ZstdDecompressor(max_window_size=32768).stream_reader(f) as reader:
+  with path.open("rb") as f, zstandard.ZstdDecompressor(max_window_size=32 * 1024**2).stream_reader(f) as reader:
     while first := reader.read(4):
       guard()
       n = struct.unpack("<I", first)[0] + 1

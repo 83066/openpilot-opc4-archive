@@ -99,6 +99,14 @@ class TestReports(unittest.TestCase):
     with self.assertRaises(ValueError):
       manager.status(key)
 
+  def test_streaming_logger_window(self):
+    path = self.seg / "qlog.zst"
+    with path.open("wb") as f, zstandard.ZstdCompressor(level=1).stream_writer(f) as writer:
+      writer.write(frame("carState", 10))
+      writer.write(frame("sentinel", 11))
+    self.assertGreater(zstandard.get_frame_parameters(path.read_bytes()).window_size, 32768)
+    self.assertTrue(reports.inspect_segment(path, lambda: None)["complete"])
+
   def test_partial_logs(self):
     (self.seg / "qlog.zst").write_bytes(b"bad")
     self.body["end"] = 2
