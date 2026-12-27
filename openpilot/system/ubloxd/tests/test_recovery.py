@@ -41,5 +41,13 @@ class TestUbloxRecovery(unittest.TestCase):
     self.assertEqual(monitor.aids, 0)
 
 
+def test_serial_alive_missing_messages():
+  recovery = Recovery(0)
+  assert [t for t in range(300) if recovery.update(t, True)] == [30, 90, 270]
+  assert recovery.update(300, True, True, 6) is None
+  assert recovery.update(329, True) is None
+  assert recovery.update(330, True) == 'reinit'
+
+
 if __name__ == "__main__":
   unittest.main()

@@ -5,6 +5,8 @@ rate-limited cold reset."""
 
 class Recovery:
   def __init__(self, now):
+    self.last_message = self.message_retry = now
+    self.message_failures = 0
     self.last_data = self.last_fix = self.last_sat = now
     self.retry_at = self.aid_at = self.cold_at = now
     self.resets = self.aids = self.cold_resets = 0
@@ -23,6 +25,15 @@ class Recovery:
         self.retry_at = now + (30, 120, 600)[min(self.resets, 2)]
         self.resets += 1
         return "reinit"
+
+    # Valid UART traffic alone does not prove that NAV-PVT is being decoded.
+    if fix is not None:
+      self.last_message = self.message_retry = now
+      self.message_failures = 0
+    elif now - self.last_data < 1 and now - self.last_message >= 30 and now >= self.message_retry:
+      self.message_retry = now + (60, 180, 600)[min(self.message_failures, 2)]
+      self.message_failures += 1
+      return "reinit"
 
     if sats is not None and sats > 0:
       self.last_sat = now

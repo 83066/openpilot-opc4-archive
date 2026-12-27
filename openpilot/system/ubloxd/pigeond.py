@@ -11,7 +11,7 @@ from datetime import datetime, UTC
 from openpilot.cereal import log, messaging
 from openpilot.common.api import Api
 from openpilot.system.ubloxd.recovery import Recovery
-from openpilot.common.time_helpers import system_time_valid
+from openpilot.system.clock_guard import trusted as system_time_valid
 from openpilot.common.params import Params
 from openpilot.common.serial import Serial
 from openpilot.common.swaglog import cloudlog
@@ -352,19 +352,20 @@ def run_receiving(duration: int = 0):
         fix = gps.hasFix
         has_fix = bool(fix)
         sats = getattr(gps, "satelliteCount", None)
-    # UART chunks need not start on a frame boundary. A leading zero alone
-    # cannot distinguish a partial UBX frame from a stalled receiver.
+      if fix is None:
+        has_fix = False
+    # A leading zero alone does not imply a stalled UART.
     action = recovery.update(now, bool(dat and dat.count(0) != len(dat)), fix, sats)
     if action in ("reinit", "cold_reinit"):
       cold = action == "cold_reinit"
       if cold:
         cloudlog.warning("u-blox wedged at 0 satellites, power-cycling with coldstart reset")
       else:
-        cloudlog.warning("No usable u-blox serial data for 5 seconds, retrying receiver initialization")
+        cloudlog.warning("Missing u-blox serial data or decoded GPS messages, retrying receiver initialization")
       init(pigeon, cold_reset=cold)
       has_fix = False
       assist_attempted = False
-      recovery.last_data = last_almanac_save = time.monotonic()
+      recovery.last_message = recovery.last_data = last_almanac_save = time.monotonic()
       continue
     if action == "assist":
       cloudlog.warning("u-blox still searching for a fix, refreshing UTC without a receiver reset")
