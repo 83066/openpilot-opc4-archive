@@ -123,6 +123,8 @@ class Storage:
 
 
 def category(kind, detail):
+  if "WebSocketConnectionClosedException" in detail:
+    return "WebSocket 连接关闭"
   if "NameResolutionError" in detail:
     return "网络域名解析失败"
   if "WebSocketAddressException" in detail:
@@ -161,12 +163,25 @@ def identify(text):
   line = str(obj.get("lineno", ""))
   where = ":".join(frames[-1]) if frames else source + (":"+line if source and line.isdigit() else "")
   description = " · ".join(filter(None, (where, codes[-1] if codes else "")))
+  if "Failed to fetch prime" in detail:
+    description = "Prime · " + description
+  elif "Failed to fetch pairing provider" in detail:
+    description = "配对服务 · " + description
+  if "Read timed out" in detail:
+    kind = "云端读取超时"
+  daemon = obj.get("ctx", {})
+  if isinstance(daemon, dict) and daemon.get("daemon") in ("sunnylinkd", "athenad", "models_manager"):
+    description = daemon["daemon"] + " · " + description
   return category(kind or "程序报错", description), description
 
 
 class Faults:
   def __init__(self, path=Path("/data/c4_companion/faults.json")):
     self.path = path
+    try:
+      self.boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()[:12]
+    except OSError:
+      self.boot = secrets.token_hex(6)
     self.lock = threading.Lock()
     self.rows = deque(maxlen=80)
     self.dirty = False
@@ -186,17 +201,18 @@ class Faults:
       pass
 
   def add(self, kind, detail="", route=""):
-    now = time.time()
+    now, mono = time.time(), time.monotonic()
     with self.lock:
       for row in self.rows:
-        if (row["kind"], row["detail"], row["route"]) == (kind, detail, route) and 0 <= now-row["last"] < 120:
+        if (row["kind"], row["detail"], row["route"]) == (kind, detail, route) and row.get("boot") == self.boot and 0 <= mono-row["mono"] < 120:
           row["count"] += 1
           row["last"] = now
+          row["mono"] = mono
           self.rows.remove(row)
           self.rows.appendleft(row)
           self.dirty = True
           return
-      self.rows.appendleft(dict(kind=kind[:64], detail=detail[:128], route=route[:48], ts=now, last=now, count=1))
+      self.rows.appendleft(dict(kind=kind[:64], detail=detail[:128], route=route[:48], boot=self.boot, mono=mono, ts=now, last=now, count=1))
       self.dirty = True
 
   def snapshot(self):

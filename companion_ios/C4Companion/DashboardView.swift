@@ -21,8 +21,8 @@ struct DashboardView: View {
         }
         if store.parked && (store.status?.companionAPI ?? 0) >= 13 {
           NavigationLink { FaultHistoryView() } label: {
-            Label("故障记录 · \(store.status?.faultCount ?? 0) 条", systemImage:"stethoscope")
-            if let latest = store.status?.latestFault { Text(latest).font(.caption).foregroundStyle(.orange) }
+            Label("网络诊断与故障记录", systemImage:"stethoscope")
+            Text("历史 \(store.status?.faultCount ?? 0) 组").font(.caption).foregroundStyle(.secondary)
           }
         }
         if store.parked {

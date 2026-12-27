@@ -639,9 +639,51 @@ struct StorageView: View {
   }
 }
 
+private struct CloudHealth: Codable {
+  struct Event: Codable {
+    let seconds: Double
+    let label, interface: String
+  }
+  let stage, interface, boot: String?
+  let dns: [String:Bool]?
+  let events: [Event]?
+  let uptime: Double
+  let heartbeats: [String:Double]
+
+  func heartbeat(_ key:String) -> String {
+    guard let age = heartbeats[key] else { return "尚未收到心跳" }
+    return age <= 90 ? "心跳正常 · " + String(Int(age)) + " 秒前" : "心跳已过期"
+  }
+
+  func status(_ event:FaultArchive.Item) -> String? {
+    if event.kind.contains("WebSocket") {
+      let key = event.detail.contains("sunnylinkd") ? "sunny" :
+                event.detail.contains("athenad") ? "athena" : ""
+      let ages = key.isEmpty ? ["sunny","athena"].compactMap { heartbeats[$0] } : [heartbeats[key]].compactMap { $0 }
+      let fresh = ages.count == (key.isEmpty ? 2 : 1) && ages.allSatisfy { $0 <= 90 }
+      if fresh && event.boot == boot && ages.allSatisfy({ uptime - $0 > (event.mono ?? uptime) }) {
+        return "已恢复 · 已收到后续心跳"
+      }
+      return fresh ? "当前心跳正常" : "等待心跳确认"
+    }
+    if event.kind.contains("域名解析") {
+      let model = event.detail.contains("fetcher") || event.detail.contains("thread.py") || event.detail.contains("models_manager")
+      let keys = model ? ["models","mirror"] : ["comma"]
+      if keys.allSatisfy({ dns?[$0] == true }) {
+        return model ? "当前模型源探测正常" : "当前 API 解析正常"
+      }
+      return "等待域名验证"
+    }
+    return nil
+  }
+}
+
 private struct FaultArchive: Codable {
+  let network: CloudHealth?
   struct Item: Codable {
     let kind, detail, route: String
+    let boot: String?
+    let mono: Double?
     let ts, last: Double
     let count: Int
   }
@@ -663,11 +705,44 @@ struct FaultHistoryView: View {
           if let file { ShareLink(item:file) { Label("导出精简诊断报告",systemImage:"square.and.arrow.up") } }
           Text("保留最近 80 组异常，相同故障短时间内合并。报告附带导出时设备状态，不含视频、原始定位或完整行车日志。").font(.footnote)
         }
-        Section("历史故障") {
+        if let net = archive.network {
+          Section("网络诊断") {
+            LabeledContent("互联网接口",value:net.interface?.isEmpty == false ? (net.interface ?? "") : "暂无路由")
+            LabeledContent("域名解析",value:net.stage ?? "等待采样")
+            LabeledContent("手机直连",value:"已连接")
+            LabeledContent("P4 热点接口",value:archive.device.wlan1 == "up" ? "已启用" : "未就绪")
+            LabeledContent("Sunnylink",value:net.heartbeat("sunny"))
+            LabeledContent("Athena",value:net.heartbeat("athena"))
+            ForEach(["comma","athena","sunny","models","mirror"],id:\.self) { key in
+              let title = ["comma":"comma API","athena":"Athena","sunny":"Sunnylink","models":"GitHub","mirror":"jsDelivr"][key] ?? key
+              LabeledContent(title + " DNS",value:net.dns?[key].map { $0 ? "可解析" : "解析失败" } ?? "等待")
+            }
+          }
+          Section("启动与网络变化 · 开机后秒数") {
+            ForEach(Array((net.events ?? []).enumerated()),id:\.offset) { _, item in
+              LabeledContent(item.label + " " + item.interface, value:String(format:"%.1f s",item.seconds))
+            }
+            Text("下拉刷新。域名探测只验证解析，云端连接以心跳为准。").font(.footnote).foregroundStyle(.secondary)
+          }
+        }
+        if let net = archive.network, let boot = net.boot {
+          Section("本次启动") {
+            let count = archive.events.filter { $0.boot == boot }.count
+            LabeledContent("本次记录",value:"\(count) 组")
+            if count == 0 { Text("本次启动尚未记录异常。").foregroundStyle(.secondary) }
+          }
+        }
+        Section("全部故障记录") {
           if archive.events.isEmpty { Text("暂未记录异常") }
           ForEach(Array(archive.events.enumerated()),id:\.offset) { _, item in
             VStack(alignment:.leading,spacing:6) {
               LabeledContent(item.kind,value:"\(item.count) 次").font(.headline)
+              if let status = archive.network?.status(item) {
+                Text(status).foregroundStyle(.secondary)
+              }
+              if let boot = item.boot, let mono = item.mono {
+                Text((boot == archive.network?.boot ? "本次启动" : "历史启动 " + boot) + String(format:" · 最近 %.1f s",mono)).foregroundStyle(.secondary)
+              }
               Text(Date(timeIntervalSince1970:item.ts).formatted(date:.numeric,time:.standard))
               if item.count > 1 { Text("最近 " + Date(timeIntervalSince1970:item.last).formatted(date:.numeric,time:.standard)) }
               if !item.detail.isEmpty { Text(item.detail).font(.callout.monospaced()) }

@@ -39,6 +39,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
 from openpilot.common.hardware.usb import is_chestnut_usb_id
 from openpilot.sunnypilot.c4_companion import care, maintenance
+from openpilot.system.hardware import cloud_ready
 from openpilot.sunnypilot.c4_companion.reports import Reports, segments, inspect_segment
 from openpilot.sunnypilot.c4_companion.access import Access, byte_range, parked
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
@@ -308,7 +309,7 @@ def _build_status(params: Params) -> dict:
 
   return {
     "ok": True,
-    "ts": time.time(), "sample_mono": time.monotonic(), "companion_api": 13,
+    "ts": time.time(), "sample_mono": time.monotonic(), "companion_api": 14,
     "is_offroad": params.get_bool("IsOffroad"),
     "chestnut_present": bool(_USB.get("present")),
     "chestnut_active": params.get_bool("ChestnutActive"),
@@ -921,7 +922,10 @@ class CompanionHandler(BaseHTTPRequestHandler):
         return self._send_json(_storage())
       if path == "/api/faults":
         _require_maintenance()
-        return self._send_json(dict(events=FAULTS.snapshot(), device=maintenance.system_info(self.params, TOOLS)))
+        network = cloud_ready.diagnostics(self.params)
+        network["boot"] = FAULTS.boot
+        return self._send_json(dict(events=FAULTS.snapshot(), network=network,
+                                    device=maintenance.system_info(self.params, TOOLS)))
       if path == "/api/device":
         return self._send_json(maintenance.system_info(self.params, TOOLS))
       if path == "/api/driving":
