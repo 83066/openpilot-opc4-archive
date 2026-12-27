@@ -80,6 +80,8 @@ def main() -> NoReturn:
     if abs(gps_time.replace(tzinfo=datetime.UTC).timestamp() - time.time()) < 10:
       try:
         guard.GPS.touch()
+        guard.remember()
+        save = now + 300
       except OSError:
         cloudlog.exception("timed.gps_clock_marker")
 
