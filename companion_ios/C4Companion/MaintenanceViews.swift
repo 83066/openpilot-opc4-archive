@@ -553,3 +553,143 @@ private struct SpeedForm: View {
     }
   }
 }
+
+private struct StoragePlan: Decodable {
+  struct Group: Decodable { let count: Int; let size: Int64 }
+  let video, cache: Group
+  let token: String
+}
+
+private struct Cleared: Decodable {
+  let removed, skipped: Int
+  let freed: Int64
+}
+
+struct StorageView: View {
+  @EnvironmentObject var store: C4Store
+  @State private var plan: StoragePlan?
+  @State private var message = ""
+  @State private var busy = false
+  @State private var choice = ""
+  @State private var confirm = false
+  @State private var device = ""
+
+  var body: some View {
+    List {
+      Section {
+        if let s = store.status { LabeledContent("当前剩余", value: String(format:"%.1f GB",s.diskFreeGb)) }
+        if busy { ProgressView("正在处理，请保持停车") }
+        if !message.isEmpty { Text(message).font(.callout) }
+        Button("刷新可清理空间") { Task { await load() } }.disabled(busy)
+      }
+      if let plan, device == store.baseURL {
+        Section("可清理内容") {
+          row("行车记录仪录像", "video", plan.video)
+          row("已转换的 MP4 缓存", "cache", plan.cache)
+        }
+      }
+      Section("保留内容") {
+        Text("保留行驶日志、故障记录、模型和配置。跳过当前行程、有锁或标记保护的行程，以及最近两分钟内修改的文件。")
+        Text("录像包含前摄、广角、车内和低清预览。清理后无法恢复，重要片段请先保存。")
+      }.font(.footnote)
+    }
+    .navigationTitle("存储管理")
+    .task(id:store.baseURL) { await load() }
+    .confirmationDialog("确定永久删除所选文件？", isPresented:$confirm, titleVisibility:.visible) {
+      Button(choice == "video" ? "删除所有可清理录像" : "清除 MP4 缓存",role:.destructive) {
+        let group = choice
+        Task { await load(group) }
+      }
+      Button("取消",role:.cancel) {}
+    } message: {
+      if let plan {
+        let item = choice == "video" ? plan.video : plan.cache
+        Text("\(item.count) 个文件，约 \(sizeText(item.size))。删除后无法恢复。")
+      }
+    }
+  }
+
+  private func row(_ title:String, _ group:String, _ item:StoragePlan.Group) -> some View {
+    VStack(alignment:.leading,spacing:8) {
+      LabeledContent(title,value:sizeText(item.size))
+      Button("清理 \(item.count) 个文件",role:.destructive) { choice = group; confirm = true }
+        .disabled(item.count == 0 || busy || !store.parked)
+    }
+  }
+
+  private func load(_ group:String? = nil) async {
+    guard !busy else { return }
+    busy = true
+    defer { busy = false }
+    message = ""
+    do {
+      if let group {
+        guard let preview = plan, device == store.baseURL else { return }
+        plan = nil
+        let r: Cleared = try await store.companion("storage/clear",["group":group,"token":preview.token])
+        message = "已清理 \(r.removed) 个文件，共 \(sizeText(r.freed))，跳过 \(r.skipped) 个。"
+        await store.refreshStatus()
+      }
+      device = store.baseURL
+      plan = try await store.companion("storage")
+    } catch {
+      plan = nil
+      message += " " + error.localizedDescription + " 请刷新确认实际剩余空间。"
+    }
+  }
+}
+
+private struct FaultArchive: Codable {
+  struct Item: Codable {
+    let kind, detail, route: String
+    let ts, last: Double
+    let count: Int
+  }
+  let events: [Item]
+  let device: Device
+}
+
+struct FaultHistoryView: View {
+  @EnvironmentObject var store: C4Store
+  @State private var archive: FaultArchive?
+  @State private var file: URL?
+  @State private var message = ""
+
+  var body: some View {
+    List {
+      if !message.isEmpty { Text(message).foregroundStyle(.orange) }
+      if let archive {
+        Section {
+          if let file { ShareLink(item:file) { Label("导出精简诊断报告",systemImage:"square.and.arrow.up") } }
+          Text("保留最近 80 组异常，相同故障短时间内合并。报告附带导出时设备状态，不含视频、原始定位或完整行车日志。").font(.footnote)
+        }
+        Section("历史故障") {
+          if archive.events.isEmpty { Text("暂未记录异常") }
+          ForEach(Array(archive.events.enumerated()),id:\.offset) { _, item in
+            VStack(alignment:.leading,spacing:6) {
+              LabeledContent(item.kind,value:"\(item.count) 次").font(.headline)
+              Text(Date(timeIntervalSince1970:item.ts).formatted(date:.numeric,time:.standard))
+              if item.count > 1 { Text("最近 " + Date(timeIntervalSince1970:item.last).formatted(date:.numeric,time:.standard)) }
+              if !item.detail.isEmpty { Text(item.detail).font(.callout.monospaced()) }
+              if !item.route.isEmpty { Text(item.route).foregroundStyle(.secondary) }
+            }.font(.footnote).textSelection(.enabled)
+          }
+        }
+      } else if message.isEmpty { ProgressView() }
+    }
+    .navigationTitle("故障记录")
+    .task(id:store.baseURL) { await load() }
+    .refreshable { await load() }
+  }
+
+  private func load() async {
+    archive = nil
+    file = nil
+    message = ""
+    do {
+      let a: FaultArchive = try await store.companion("faults")
+      archive = a
+      file = try shareJSON(a,"C4-faults")
+    } catch { message = error.localizedDescription }
+  }
+}

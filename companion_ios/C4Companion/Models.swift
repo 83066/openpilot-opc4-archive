@@ -4,6 +4,8 @@ struct C4Status: Codable, Equatable {
   let ok: Bool
   let ts: Double
   let companionAPI: Int?
+  let faultCount: Int?
+  let latestFault: String?
   let driveSync: Bool?
   let isOffroad: Bool
   let chestnutPresent: Bool
@@ -22,6 +24,8 @@ struct C4Status: Codable, Equatable {
   enum CodingKeys: String, CodingKey {
     case ok, ts, gpu, p4
     case companionAPI = "companion_api"
+    case faultCount = "fault_count"
+    case latestFault = "latest_fault"
     case driveSync = "drive_sync"
     case isOffroad = "is_offroad"
     case chestnutPresent = "chestnut_present"

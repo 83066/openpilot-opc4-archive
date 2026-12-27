@@ -25,6 +25,7 @@ final class C4Store: ObservableObject {
 
   init() {
     let cfg = URLSessionConfiguration.default
+    cfg.httpMaximumConnectionsPerHost = 4
     cfg.timeoutIntervalForRequest = 4.0
     cfg.timeoutIntervalForResource = 120.0
     cfg.waitsForConnectivity = false
@@ -84,7 +85,8 @@ final class C4Store: ObservableObject {
     pollTask = Task {
       await refreshAll()
       while !Task.isCancelled && !paused {
-        try? await Task.sleep(nanoseconds: (tab == 0 || showingGPU) ? 3_000_000_000 : 15_000_000_000)
+        let seconds: UInt64 = !connected ? 10 : showingGPU ? 3 : tab == 0 ? 5 : 15
+        try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
         guard !Task.isCancelled, active, !paused else { return }
         if tab == 0 || showingGPU || !connected {
           await refreshStatus()
@@ -216,7 +218,12 @@ final class C4Store: ObservableObject {
     }
   }
 
+  private var refreshingEpoch: Int?
   func refreshStatus() async {
+    guard refreshingEpoch != generation else { return }
+    refreshingEpoch = generation
+    let requestGeneration = generation
+    defer { if refreshingEpoch == requestGeneration { refreshingEpoch = nil } }
     guard active, !paused, let url = URL(string: "\(baseURL)/api/status") else { return }
     statusID += 1
     let id = statusID, epoch = generation
@@ -475,6 +482,7 @@ final class C4Store: ObservableObject {
     downloadLabel = "正在封装并下载 \(label)..."
     downloadProgress = 0
     let cfg = URLSessionConfiguration.default
+    cfg.httpMaximumConnectionsPerHost = 4
     cfg.timeoutIntervalForRequest = 90
     cfg.timeoutIntervalForResource = 900
     let client = URLSession(configuration: cfg)

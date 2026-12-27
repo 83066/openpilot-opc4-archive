@@ -6,7 +6,7 @@ import subprocess
 import threading
 import time
 
-from openpilot.sunnypilot.c4_companion.reports import classify
+from openpilot.sunnypilot.c4_companion.care import identify
 
 LEASE = Path("/dev/shm/c4_gnss_test_until")
 BACKUP = Path("/data/c4_companion/driver-backup.json")
@@ -21,6 +21,7 @@ def gps_requested():
 
 class Instruments:
   def __init__(self):
+    self.faults = None
     self.lock = threading.RLock()
     self.until = self.start = self.last = self.sat_stamp = 0.
     self.used = self.visible = self.signal = self.accuracy = self.first = None
@@ -74,15 +75,21 @@ class Instruments:
                   signal=self.signal if sats else None, accuracy=self.accuracy if fresh and self.fixed else None,
                   first=self.first, lastUsed=self.used, lastVisible=self.visible, lastSignal=self.signal)
 
-  def event(self, kind):
+  def event(self, kind, detail=""):
     if kind:
       with self.lock:
         now = time.monotonic()
         if not any(r["kind"] == kind and 0 <= now-r["mono"] < 30 for r in self.events):
           self.events.append(dict(kind=kind, ts=time.time(), mono=now, route=self.route))
+          if self.faults and not detail:
+            self.faults.add(kind, "", self.route)
+        if self.faults and detail:
+          self.faults.add(kind, detail, self.route)
 
   def observe(self, msg):
-    self.event(classify(msg))
+    hit = identify(msg)
+    if hit:
+      self.event(*hit)
 
   def watch(self, messaging, ready, params, log):
     sm = messaging.SubMaster(["gpsLocationExternal", "managerState", "modelV2", "longitudinalPlan", "deviceState"])
@@ -113,7 +120,7 @@ class Instruments:
           if sm.updated["managerState"] and sm.valid["managerState"]:
             self.process_ts = now
             self.processes = {p.name: ("running" if p.running else "failed" if p.shouldBeRunning else "idle")
-                              for p in sm["managerState"].processes if p.name in ("plannerd","modeld","ubloxd","pigeond","timed","loggerd")}
+                              for p in sm["managerState"].processes if p.name in ("plannerd","modeld","ubloxd","pigeond","timed","loggerd","ui","controlsd","card","radard","pandad","hardwared")}
             for name, state in self.processes.items():
               if state == "failed":
                 self.event(name + " 未运行")

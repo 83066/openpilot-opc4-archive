@@ -19,6 +19,12 @@ struct DashboardView: View {
             Label("GPU 诊断与最近 30 分钟趋势", systemImage: "chart.xyaxis.line")
           }
         }
+        if store.parked && (store.status?.companionAPI ?? 0) >= 13 {
+          NavigationLink { FaultHistoryView() } label: {
+            Label("故障记录 · \(store.status?.faultCount ?? 0) 条", systemImage:"stethoscope")
+            if let latest = store.status?.latestFault { Text(latest).font(.caption).foregroundStyle(.orange) }
+          }
+        }
         if store.parked {
           if (store.status?.companionAPI ?? 0) >= 12 {
             NavigationLink { DeviceView() } label: {
@@ -264,12 +270,14 @@ struct DashboardView: View {
         value: s.map { "\($0.memUsedPct)%" } ?? "--",
         color: (s?.memUsedPct ?? 0) > 85 ? Theme.amber : Theme.blue
       )
+      NavigationLink { StorageView() } label: {
       metricTile(
         icon: "internaldrive.fill",
-        title: "剩余存储",
+        title: "剩余存储 ›",
         value: s.map { String(format: "%.1f GB", $0.diskFreeGb) } ?? "--",
         color: (s?.diskFreeGb ?? 10) < 3.0 ? Theme.red : Theme.accent
       )
+      }.buttonStyle(.plain).disabled(!store.parked || (s?.companionAPI ?? 0) < 13)
     }
   }
 

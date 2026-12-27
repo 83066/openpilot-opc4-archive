@@ -38,7 +38,7 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
 from openpilot.common.hardware.usb import is_chestnut_usb_id
-from openpilot.sunnypilot.c4_companion import maintenance
+from openpilot.sunnypilot.c4_companion import care, maintenance
 from openpilot.sunnypilot.c4_companion.reports import Reports, segments, inspect_segment
 from openpilot.sunnypilot.c4_companion.access import Access, byte_range, parked
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
@@ -68,8 +68,11 @@ _TELEM_CACHE: dict = {
 }
 
 
+STORAGE = care.Storage()
+FAULTS = care.Faults()
 REPORTS = Reports()
 TOOLS = maintenance.Instruments()
+TOOLS.faults = FAULTS
 ACCESS = Access()
 DIAG = Diagnostics()
 _STATE = (0., None)
@@ -305,7 +308,7 @@ def _build_status(params: Params) -> dict:
 
   return {
     "ok": True,
-    "ts": time.time(), "sample_mono": time.monotonic(), "companion_api": 12,
+    "ts": time.time(), "sample_mono": time.monotonic(), "companion_api": 13,
     "is_offroad": params.get_bool("IsOffroad"),
     "chestnut_present": bool(_USB.get("present")),
     "chestnut_active": params.get_bool("ChestnutActive"),
@@ -793,6 +796,21 @@ def _require_maintenance():
     raise PermissionError("请结束行程并关闭点火后操作")
 
 
+def _storage(body=None):
+  _require_maintenance()
+  if not _MUX_LOCK.acquire(False):
+    raise ValueError("录像正在处理，请稍后再试")
+  try:
+    if REPORTS.job.get("state") == "working":
+      raise ValueError("日志正在导出，请稍后再试")
+    return STORAGE.run(REALDATA_DIR, MP4_CACHE_DIR, _current_route, _require_maintenance, body)
+  finally:
+    if body is not None:
+      with _ROUTE_LOCK:
+        _ROUTES.clear()
+    _MUX_LOCK.release()
+
+
 def _driver_backup(body):
   path = maintenance.BACKUP
   if body.get("action") == "save":
@@ -899,6 +917,11 @@ class CompanionHandler(BaseHTTPRequestHandler):
       if path in ("/api/status", "/api/gpu"):
         return self._send_json(_snapshot(path, query))
       _require_parked()
+      if path == "/api/storage":
+        return self._send_json(_storage())
+      if path == "/api/faults":
+        _require_maintenance()
+        return self._send_json(dict(events=FAULTS.snapshot(), device=maintenance.system_info(self.params, TOOLS)))
       if path == "/api/device":
         return self._send_json(maintenance.system_info(self.params, TOOLS))
       if path == "/api/driving":
@@ -1025,13 +1048,17 @@ class CompanionHandler(BaseHTTPRequestHandler):
       body = json.loads(self.rfile.read(clen))
       if not isinstance(body, dict):
         raise ValueError("expected object")
-      with ACCESS.lock:
+      if not ACCESS.lock.acquire(False):
+        return self._send_json({"error": "设备正在处理其他操作，请稍后再试"}, 409)
+      try:
         if path in ("/api/pair/start", "/api/pair", "/api/unpair"):
           # Pairing code removed; keep endpoints as no-op for older iOS app builds.
           result = {"ok": True}
         else:
           _require_parked()
           result = self._write(path, body)
+      finally:
+        ACCESS.lock.release()
       self._send_json(result, 200)
     except PermissionError as e:
       self._send_json({"error": str(e)}, 423)
@@ -1042,6 +1069,8 @@ class CompanionHandler(BaseHTTPRequestHandler):
       self._send_json({"error": "write failed"}, 500)
 
   def _write(self, path, body):
+    if path == "/api/storage/clear":
+      return _storage(body)
     if path in ("/api/driving", "/api/gps", "/api/software", "/api/backup", "/api/logs/export", "/api/logs/cancel", "/api/system/reboot", "/api/system/onroad_cycle"):
       _require_maintenance()
       if path == "/api/gps":
@@ -1091,10 +1120,10 @@ def _snapshot(path, query):
     return base
   if time.monotonic() >= _DEMAND:
     _READY.clear()
-    _DEMAND = time.monotonic() + 5
+    _DEMAND = time.monotonic() + 7
     _WAKE.set()
   else:
-    _DEMAND = time.monotonic() + 5
+    _DEMAND = time.monotonic() + 7
   if not _READY.is_set():
     _READY.wait(1.5)
     if _parked() != off or (not off and not (ACCESS.sync and _STATE[1] is True and 0 <= _now() - _STATE[0] < 2)):
@@ -1105,6 +1134,11 @@ def _snapshot(path, query):
   if path == "/api/gpu":
     return DIAG.details()
   result = {**snap, **base}
+  if models_ready:
+    with FAULTS.lock:
+      result["fault_count"] = len(FAULTS.rows)
+      if FAULTS.rows:
+        result["latest_fault"] = FAULTS.rows[0]["kind"]
   if "p4" in snap and time.monotonic()-snap.get("sample_mono",0.) > .5:
     result["p4"] = dict(snap["p4"], front=None, rear=None)
   gpu = snap["gpu"]
@@ -1124,6 +1158,7 @@ def _sample_loop():
   global _SNAPSHOT
   while True:
     try:
+      FAULTS.flush()
       try:
         REPORTS.expire()
       except OSError:
@@ -1148,15 +1183,19 @@ def _sample_loop():
       _READY.set()
     except Exception:
       cloudlog.exception("companion sampler failed")
-    time.sleep(1)
+    time.sleep(1 if _SNAPSHOT.get("p4", {}).get("online") else 2)
 
 
 def _start_logs():
   sock = messaging.sub_sock("logMessage", conflate=False)
   while True:
     for msg in messaging.drain_sock(sock, wait_for_one=True):
-      DIAG.observe(str(msg.logMessage))
-      TOOLS.observe(str(msg.logMessage))
+      try:
+        text = str(msg.logMessage)
+        DIAG.observe(text)
+        TOOLS.observe(text)
+      except (ValueError, TypeError, AttributeError, RecursionError):
+        continue
 
 
 def _start_bonjour(port: int) -> subprocess.Popen | None:
@@ -1173,6 +1212,27 @@ def _start_bonjour(port: int) -> subprocess.Popen | None:
     return None
 
 
+class CompanionServer(ThreadingHTTPServer):
+  slots = threading.BoundedSemaphore(8)
+
+  def process_request(self, request, client_address):
+    if not self.slots.acquire(False):
+      self.shutdown_request(request)
+      return
+    try:
+      request.settimeout(15)
+      super().process_request(request, client_address)
+    except Exception:
+      self.slots.release()
+      raise
+
+  def process_request_thread(self, request, client_address):
+    try:
+      super().process_request_thread(request, client_address)
+    finally:
+      self.slots.release()
+
+
 def main() -> None:
   try:
     os.nice(10)
@@ -1184,7 +1244,7 @@ def main() -> None:
   for worker in (_telemetry_loop, _sample_loop, _start_logs):
     threading.Thread(target=worker, daemon=True).start()
   avahi = _start_bonjour(PORT)
-  server = ThreadingHTTPServer(("0.0.0.0", PORT), CompanionHandler)
+  server = CompanionServer(("0.0.0.0", PORT), CompanionHandler)
   cloudlog.warning(f"c4_companion listening on 0.0.0.0:{PORT}")
   try:
     server.serve_forever()
