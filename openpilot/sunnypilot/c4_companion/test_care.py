@@ -113,6 +113,12 @@ class TestCare(unittest.TestCase):
       self.assertEqual(self.api("faults")["events"], [row])
     self.assertIsNone(care.identify('{"levelnum":20,"msg":"libusb initialized"}'))
 
+  def test_status_and_network(self):
+    self.assertIsNone(care.identify('{"msg":"STATUS_PACKET","fault":"noError"}'))
+    self.assertIsNone(care.identify('{"msg":"noError","levelnum":20}'))
+    self.assertEqual(care.identify("NameResolutionError")[0], "网络域名解析失败")
+    self.assertEqual(care.identify("WebSocketAddressException")[0], "WebSocket 地址解析失败")
+
   def test_bounded(self):
     f = self.s.FAULTS
     for i in range(300):

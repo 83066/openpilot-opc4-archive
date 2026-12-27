@@ -122,9 +122,19 @@ class Storage:
     return dict(token=self.token, **{k: dict(count=len(v), size=sum(item[3] for item in v)) for k,v in self.plan.items()})
 
 
+def category(kind, detail):
+  if "NameResolutionError" in detail:
+    return "网络域名解析失败"
+  if "WebSocketAddressException" in detail:
+    return "WebSocket 地址解析失败"
+  return kind
+
+
 def identify(text):
   # Retain structured identifiers only. Raw log messages can contain location, tokens and user data.
   msg = text[:8192]
+  if "STATUS_PACKET" in msg:
+    return
   kind = classify(msg)
   if "libusb" in msg.lower() and not re.search(r"error|failed|timeout|-[0-9]", msg, re.I):
     kind = None
@@ -141,7 +151,7 @@ def identify(text):
   level = obj.get("levelnum", obj.get("levelno", 0))
   detail = str(obj.get("msg", msg)) + "\n" + str(obj.get("exc_info", ""))
   if not kind and not (isinstance(level, int) and level >= 40 or str(obj.get("level", "")).upper() in ("ERROR","CRITICAL")
-                       or re.search(r"\b(?:ERROR|CRITICAL|[A-Za-z]+Error|[A-Za-z]+Exception)\b", detail)):
+                       or re.search(r"\b(?:ERROR|CRITICAL|[A-Z][A-Za-z]*Error|[A-Z][A-Za-z]*Exception)\b", detail)):
     return
   source = str(obj.get("filename", "")).split("/")[-1]
   if not re.fullmatch(r"[\w.-]{1,58}", source):
@@ -150,7 +160,8 @@ def identify(text):
   codes = re.findall(r'\b[A-Za-z_]{1,45}(?:Error|Exception)\b|(?<!\d)-(?:71|7|110|19)\b', detail)
   line = str(obj.get("lineno", ""))
   where = ":".join(frames[-1]) if frames else source + (":"+line if source and line.isdigit() else "")
-  return kind or "程序报错", " · ".join(filter(None, (where, codes[-1] if codes else "")))
+  description = " · ".join(filter(None, (where, codes[-1] if codes else "")))
+  return category(kind or "程序报错", description), description
 
 
 class Faults:
@@ -164,7 +175,13 @@ class Faults:
       if path.stat().st_size <= 65536:
         rows = json.loads(path.read_bytes())
         if isinstance(rows, list) and all(isinstance(r, dict) and {"kind","detail","ts","count","last","route"} <= r.keys() for r in rows):
-          self.rows.extend(rows[:80])
+          for row in rows[:80]:
+            if not isinstance(row["detail"], str) or row["detail"].endswith(" · noError"):
+              self.dirty = True
+              continue
+            label = category(row["kind"], row["detail"])
+            self.dirty |= label != row["kind"]
+            self.rows.append(dict(row, kind=label))
     except (OSError, ValueError):
       pass
 
