@@ -48,6 +48,11 @@ def test_ntp_fallback_once(tmp_path, monkeypatch):
     run.assert_not_called()
     guard.NTP.unlink()
     guard.retry_ntp(tmp_path)
+    assert run.call_count == 2
+    install, restart = run.call_args_list
+    assert install.args[0][:3] == ["sudo", "-n", "/usr/bin/install"]
+    assert b"ntp.aliyun.com" in install.kwargs["input"]
+    assert restart.args[0][-1] == "systemd-timesyncd.service"
+    guard.FALLBACK.touch()
     guard.retry_ntp(tmp_path)
-    run.assert_called_once()
-    assert "ntp.aliyun.com" in guard.FALLBACK.read_text()
+    assert run.call_count == 2

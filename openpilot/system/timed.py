@@ -19,7 +19,7 @@ def set_time(new_time):
 
   cloudlog.debug(f"Setting time to {new_time}")
   try:
-    subprocess.run(["date", "-u", "-s", str(new_time)], check=True, timeout=3)
+    subprocess.run(["sudo", "-n", "/usr/bin/date", "-u", "-s", str(new_time)], check=True, timeout=3)
   except (OSError, subprocess.SubprocessError):
     cloudlog.exception("timed.failed_setting_time")
 

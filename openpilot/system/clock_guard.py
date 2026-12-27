@@ -39,11 +39,12 @@ def retry_ntp(systemd=Path("/run/systemd/system")):
   # packet validation, server rotation, backoff and network changes.
   if FALLBACK.exists() or NTP.exists() or not systemd.exists():
     return
-  FALLBACK.parent.mkdir(parents=True, exist_ok=True)
-  with FALLBACK.open("x") as f:
-    f.write("[Time]\nNTP=ntp.aliyun.com ntp.tencent.com ntp.ntsc.ac.cn\n")
+  config = b"[Time]\nNTP=ntp.aliyun.com ntp.tencent.com ntp.ntsc.ac.cn\n"
+  # AGNOS runs timed as comma. Use fixed arguments and never prompt or run a shell.
+  subprocess.run(["sudo", "-n", "/usr/bin/install", "-D", "-m", "0644", "/dev/stdin", str(FALLBACK)],
+                 input=config, timeout=3, check=True)
   if not NTP.exists():
-    subprocess.run(["systemctl", "--no-block", "try-restart", "systemd-timesyncd.service"], timeout=3, check=True)
+    subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "--no-block", "try-restart", "systemd-timesyncd.service"], timeout=3, check=True)
 
 
 class FixClock:
